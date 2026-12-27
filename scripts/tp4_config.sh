@@ -49,9 +49,31 @@ if [[ "${NC_NO_LOCAL:-0}" != "1" && -f "${ROOT}/.env" ]]; then
   unset _nc_line _nc_key _nc_val
 fi
 
-# 3. Model defaults (FITQ=1: Mia-AiLab/NemoChonk-Flash-422B-A24B-Preview-FITQ2-3.5bpw, TP=2 default;
-#                    DERISKED=0: mistralai/NemoChonk-Flash-422B-A24B-Preview;
-#                    DERISKED=1: Blackfrost-Research/NemoChonk-Flash-422B-A24B-Derisked)
+# 3. Model defaults
+#    QUANT=lossless|fitq|derisked (convenience alias for FITQ / DERISKED)
+#      - lossless (default): mistralai/NemoChonk-Flash-422B-A24B-Preview (TP=4)
+#      - fitq / fitq2 / 3.5bpw: Mia-AiLab/NemoChonk-Flash-422B-A24B-Preview-FITQ2-3.5bpw
+#      - derisked: Blackfrost-Research/NemoChonk-Flash-422B-A24B-Derisked
+if [[ -n "${QUANT:-}" ]]; then
+  case "${QUANT,,}" in
+    lossless|mxfp4|fp4|default)
+      FITQ=0
+      DERISKED=0
+      ;;
+    fitq|fitq2|3.5bpw|fitq2-3.5bpw)
+      FITQ=1
+      DERISKED=0
+      ;;
+    derisked)
+      FITQ=0
+      DERISKED=1
+      ;;
+    *)
+      printf '[flash-tp4] ERROR: Invalid QUANT=%q (expected lossless, fitq, or derisked)\n' "${QUANT}" >&2
+      exit 1
+      ;;
+  esac
+fi
 FITQ="${FITQ:-0}"
 DERISKED="${DERISKED:-0}"
 if [[ "${FITQ}" == "1" ]]; then
@@ -62,11 +84,27 @@ if [[ "${FITQ}" == "1" ]]; then
   NFS_DOCKER_CONTAINER="${NFS_DOCKER_CONTAINER:-nemochonk-flash-fitq-nfs}"
   NFS_PORT="${NFS_PORT:-2053}"
   NFS_EXPORT_ID="${NFS_EXPORT_ID:-153}"
-  MAX_SEQ_LEN="${MAX_SEQ_LEN:-131072}"
-  MAX_SLOTS="${MAX_SLOTS:-4}"
-  MAX_BATCH="${MAX_BATCH:-4096}"
   MEM_NEED_GIB="${MEM_NEED_GIB:-92}"
   SKIP_PCA="${SKIP_PCA:-0}"
+  MODEL_DISK_GIB="${MODEL_DISK_GIB:-185}"
+  MODEL_SIZE_LABEL="${MODEL_SIZE_LABEL:-~170 GiB}"
+  if [[ "${TP}" == "4" ]]; then
+    MAX_SEQ_LEN="${MAX_SEQ_LEN:-1048576}"
+    MAX_SLOTS="${MAX_SLOTS:-16}"
+    HTTP_WORKERS="${HTTP_WORKERS:-2}"
+    MAX_BATCH="${MAX_BATCH:-10240}"
+    export NC_KV_POOL_PAGES="${NC_KV_POOL_PAGES:-23296}"
+    export NC_SPARK_MEM_RESERVE_GIB="${NC_SPARK_MEM_RESERVE_GIB:-7}"
+    export NC_FITQ2_TP2_VISION_RANK1="${NC_FITQ2_TP2_VISION_RANK1:-1}"
+  else
+    MAX_SEQ_LEN="${MAX_SEQ_LEN:-1048576}"
+    MAX_SLOTS="${MAX_SLOTS:-4}"
+    HTTP_WORKERS="${HTTP_WORKERS:-2}"
+    MAX_BATCH="${MAX_BATCH:-16384}"
+    export NC_KV_POOL_PAGES="${NC_KV_POOL_PAGES:-6400}"
+    export NC_SPARK_MEM_RESERVE_GIB="${NC_SPARK_MEM_RESERVE_GIB:-5}"
+    export NC_FITQ2_TP2_VISION_RANK1="${NC_FITQ2_TP2_VISION_RANK1:-1}"
+  fi
 else
 case "${DERISKED}" in
   0)
@@ -84,6 +122,8 @@ case "${DERISKED}" in
     exit 1
     ;;
 esac
+  MODEL_DISK_GIB="${MODEL_DISK_GIB:-260}"
+  MODEL_SIZE_LABEL="${MODEL_SIZE_LABEL:-~241 GiB}"
   MAX_SEQ_LEN="${MAX_SEQ_LEN:-1048576}"
   MAX_SLOTS="${MAX_SLOTS:-16}"
   HTTP_WORKERS="${HTTP_WORKERS:-2}"

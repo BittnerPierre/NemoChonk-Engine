@@ -9,22 +9,27 @@
 # with the compiled build/nemochonk_engine binary synced directly (<1s per rebuild).
 #
 # Usage:
-#   ./start-flash-tp4.sh              Start (or restart) TP=4 cluster on spark5..spark8
-#   ./start-flash-tp4.sh restart      Same as ./start-flash-tp4.sh
-#   ./start-flash-tp4.sh status       Show NFS sidecar, download progress, ranks 0..3, /health
-#   ./start-flash-tp4.sh nfs-setup    Start/verify spark5 NFS-Ganesha + spark6..8 NFS volumes only
-#   ./start-flash-tp4.sh download     Start/check background max-speed HF download into ~/models/hf
-#   DRY_RUN=1 ./start-flash-tp4.sh    Print resolved cluster plan & docker commands without changes
-#   ./start-flash-tp4.sh -h|--help    Show this help
+#   ./start-flash-tp4.sh                    Start TP=4 lossless (default)
+#   ./start-flash-tp4.sh lossless           Same as above (explicit)
+#   ./start-flash-tp4.sh fitq               Start TP=4 FITQ-2 3.5 bpw (also: fitq2, 3.5bpw)
+#   ./start-flash-tp4.sh derisked           Start TP=4 Derisked checkpoint
+#   ./start-flash-tp4.sh restart            Restart using selected quant/mode
+#   ./start-flash-tp4.sh status             Show NFS sidecar, download progress, ranks, /health
+#   ./start-flash-tp4.sh nfs-setup          Start/verify NFS-Ganesha + worker NFS volumes only
+#   ./start-flash-tp4.sh download [quant]   Start/check background max-speed HF download
+#   DRY_RUN=1 ./start-flash-tp4.sh          Print resolved cluster plan & docker commands
+#   ./start-flash-tp4.sh -h|--help          Show this help
 #
 # Common overrides (exported env > scripts/local.sh > .env > scripts/tp4_config.sh defaults):
+#   QUANT=lossless|fitq|derisked  (lossless is default; shorthand for FITQ/DERISKED)
+#   AUTO_DOWNLOAD=1|0             (default: 1 — auto-download missing weights on start)
 #   DERISKED=0|1   (0: mistralai/NemoChonk-Flash-422B-A24B-Preview,
 #                   1: Blackfrost-Research/NemoChonk-Flash-422B-A24B-Derisked)
 #   MODEL_DIR=~/models/hf/NemoChonk-Flash-422B-A24B-Preview
 #   WORKER1=spark6 WORKER2=spark7 WORKER3=spark8
 #   MASTER_ADDR=10.80.0.5 MASTER_PORT=29591 NCCL_PORT=29592
 #   NFS_PORT=2052 NFS_DOCKER=auto WORKER_WEIGHTS=nfs
-#   HOST=0.0.0.0 PORT=8888 MAX_SEQ_LEN=524288 MAX_SLOTS=8 MTP_STEPS=3
+#   HOST=0.0.0.0 PORT=8888 MAX_SEQ_LEN=1048576 MAX_SLOTS=16 HTTP_WORKERS=2 MTP_STEPS=3
 #   GDP_QUANT=mxfp8 TRUNK_QUANT=mxfp8 LM_HEAD_QUANT=mxfp8
 #   MEM_NEED_GIB=76 MEM_CHECK=1 SMOKE_TEST=1 SKIP_TP_FLAG_CHECK=0
 set -euo pipefail
@@ -34,6 +39,29 @@ ROOT="$(cd -- "$(dirname -- "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd -P)"
 usage() {
   awk 'NR > 1 && /^#/ { sub(/^# ?/, ""); print; next } NR > 1 { exit }' "$0"
 }
+
+# Pre-parse optional quant selector before sourcing tp4_config.sh
+case "${1:-}" in
+  lossless|mxfp4|fp4)
+    export QUANT="lossless"
+    shift
+    ;;
+  fitq|fitq2|3.5bpw|fitq2-3.5bpw)
+    export QUANT="fitq"
+    shift
+    ;;
+  derisked)
+    export QUANT="derisked"
+    shift
+    ;;
+  download)
+    case "${2:-}" in
+      lossless|mxfp4|fp4) export QUANT="lossless" ;;
+      fitq|fitq2|3.5bpw|fitq2-3.5bpw) export QUANT="fitq" ;;
+      derisked) export QUANT="derisked" ;;
+    esac
+    ;;
+esac
 
 # shellcheck source=scripts/tp4_config.sh
 source "${ROOT}/scripts/tp4_config.sh"
@@ -66,10 +94,10 @@ start_background_download() {
     fi
   fi
 
-  local free_gib
+  local free_gib need_gib="${MODEL_DISK_GIB:-260}" size_lbl="${MODEL_SIZE_LABEL:-~241 GiB}"
   free_gib="$(df -BG --output=avail "$(dirname "${dest}")" 2>/dev/null | tail -n 1 | tr -dc '0-9' || echo 0)"
-  if [[ -n "${free_gib}" && "${free_gib}" -lt 260 && "${ALLOW_LOW_DISK:-0}" != "1" ]]; then
-    die "Only ${free_gib} GiB free in $(dirname "${dest}"); need ~260 GiB for ${HF_REPO_ID} (ALLOW_LOW_DISK=1 to override)."
+  if [[ -n "${free_gib}" && "${free_gib}" -lt "${need_gib}" && "${ALLOW_LOW_DISK:-0}" != "1" ]]; then
+    die "Only ${free_gib} GiB free in $(dirname "${dest}"); need ~${need_gib} GiB for ${HF_REPO_ID} (ALLOW_LOW_DISK=1 to override)."
   fi
 
   local hf_bin=""
@@ -84,7 +112,7 @@ start_background_download() {
   fi
 
   mkdir -p "${dest}"
-  log "Starting background max-speed download of ${HF_REPO_ID} (~241 GiB) -> ${dest}"
+  log "Starting background max-speed download of ${HF_REPO_ID} (${size_lbl}) -> ${dest}"
   setsid env \
     HF_XET_HIGH_PERFORMANCE=1 \
     HF_XET_NUM_CONCURRENT_RANGE_GETS=32 \
@@ -96,6 +124,90 @@ start_background_download() {
   local new_pid=$!
   echo "${new_pid}" > "${pid_file}"
   log "Background download launched (PID ${new_pid}). Follow progress: du -sh ${dest} ; tail -f ${log_file}"
+}
+
+ensure_model_downloaded() {
+  local dest="${MODEL_DIR}"
+  local log_file="${dest}.download.log"
+  local pid_file="${dest}.download.pid"
+
+  if flash_model_complete "${dest}"; then
+    return 0
+  fi
+
+  if [[ "${AUTO_DOWNLOAD:-1}" == "0" ]]; then
+    die "Checkpoint incomplete in ${dest} (shards=$(flash_model_progress "${dest}")). Run: ./start-flash-tp4.sh download"
+  fi
+
+  # If a background download is already running, wait for it instead of launching a duplicate.
+  if [[ -f "${pid_file}" ]]; then
+    local pid
+    pid="$(tr -d '[:space:]' < "${pid_file}")"
+    if [[ "${pid}" =~ ^[1-9][0-9]*$ ]] && kill -0 "${pid}" 2>/dev/null; then
+      log "Waiting for active download (PID ${pid}, log: ${log_file})..."
+      while kill -0 "${pid}" 2>/dev/null; do
+        log "  progress: $(du -sh "${dest}" 2>/dev/null | awk '{print $1}') | shards=$(flash_model_progress "${dest}")"
+        sleep 15
+      done
+      if flash_model_complete "${dest}"; then
+        log "Download complete in ${dest} ($(flash_model_progress "${dest}") shards)."
+        return 0
+      fi
+      die "Active download finished but checkpoint is still incomplete in ${dest}. Check ${log_file}"
+    fi
+  fi
+
+  local free_gib need_gib="${MODEL_DISK_GIB:-260}" size_lbl="${MODEL_SIZE_LABEL:-~241 GiB}"
+  mkdir -p "$(dirname "${dest}")"
+  free_gib="$(df -BG --output=avail "$(dirname "${dest}")" 2>/dev/null | tail -n 1 | tr -dc '0-9' || echo 0)"
+  if [[ -n "${free_gib}" && "${free_gib}" -lt "${need_gib}" && "${ALLOW_LOW_DISK:-0}" != "1" ]]; then
+    die "Only ${free_gib} GiB free in $(dirname "${dest}"); need ~${need_gib} GiB for ${HF_REPO_ID} (ALLOW_LOW_DISK=1 to override)."
+  fi
+
+  local hf_bin=""
+  if command -v hf >/dev/null 2>&1; then
+    hf_bin="$(command -v hf)"
+  elif [[ -x "${HOME}/.local/bin/hf" ]]; then
+    hf_bin="${HOME}/.local/bin/hf"
+  elif command -v huggingface-cli >/dev/null 2>&1; then
+    hf_bin="$(command -v huggingface-cli)"
+  else
+    die "Checkpoint incomplete in ${dest} and neither 'hf' nor 'huggingface-cli' is installed. Install huggingface_hub[hf_xet] first."
+  fi
+
+  mkdir -p "${dest}"
+  log "Checkpoint incomplete in ${dest}; auto-downloading ${HF_REPO_ID} (${size_lbl})..."
+  HF_XET_HIGH_PERFORMANCE=1 \
+  HF_XET_NUM_CONCURRENT_RANGE_GETS=32 \
+  HF_HUB_ENABLE_HF_TRANSFER=0 \
+  "${hf_bin}" download "${HF_REPO_ID}" \
+    --local-dir "${dest}" \
+    --max-workers 16
+
+  flash_model_complete "${dest}" || die "Download finished but checkpoint is still incomplete in ${dest} (shards=$(flash_model_progress "${dest}"))."
+  log "Downloaded ${HF_REPO_ID} cleanly ($(flash_model_progress "${dest}") shards)."
+}
+
+ensure_pca_sidecar() {
+  if [[ "${MTP_STEPS}" -le 0 || "${SKIP_PCA}" == "1" ]]; then
+    return 0
+  fi
+  if [[ -f "${PCA_SIDECAR}" ]]; then
+    return 0
+  fi
+  local fallback="${HOME}/models/hf/NemoChonk-Flash-422B-A24B-Preview/nc_pca256.bin"
+  if [[ -f "${fallback}" && "${PCA_SIDECAR}" != "${fallback}" ]]; then
+    log "Copying PCA-256 sidecar from ${fallback} -> ${PCA_SIDECAR}"
+    cp -n "${fallback}" "${PCA_SIDECAR}" || true
+    return 0
+  fi
+  if [[ "${FITQ}" != "1" && -f "${ROOT}/scripts/build_pca_head.py" ]]; then
+    log "Building PCA-256 MTP draft head sidecar -> ${PCA_SIDECAR}..."
+    "${PY_BIN}" "${ROOT}/scripts/build_pca_head.py" \
+      --model-dir "${MODEL_DIR}" --out "${PCA_SIDECAR}" --rank 256 || warn "PCA sidecar build failed; continuing without it."
+  else
+    warn "PCA sidecar missing at ${PCA_SIDECAR}; continuing without it (set SKIP_PCA=1 to silence)."
+  fi
 }
 
 show_status() {
@@ -380,9 +492,16 @@ fi
 
 print_banner
 
-# 1. Verify checkpoint exists (or offer to download)
-if ! flash_model_complete "${MODEL_DIR}"; then
-  die "Checkpoint incomplete in ${MODEL_DIR} (shards=$(flash_model_progress "${MODEL_DIR}")). Wait for background download or run: ./start-flash-tp4.sh download"
+# 1. Auto-download checkpoint (and PCA sidecar) if missing
+ensure_model_downloaded
+ensure_pca_sidecar
+if [[ "${MTP_STEPS}" -gt 0 && "${SKIP_PCA}" != "1" && -f "${PCA_SIDECAR}" ]]; then
+  _has_pca=0
+  for _arg in "${COMMON_ENGINE_ARGS[@]}"; do
+    [[ "${_arg}" == "--pca-sidecar" ]] && _has_pca=1
+  done
+  (( _has_pca == 1 )) || COMMON_ENGINE_ARGS+=(--pca-sidecar "${MODEL_MOUNT}/$(basename "${PCA_SIDECAR}")")
+  unset _has_pca _arg
 fi
 
 # 2. Build nemochonk_engine if missing & verify TP=4 CLI contract

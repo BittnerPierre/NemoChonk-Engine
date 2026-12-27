@@ -22,8 +22,8 @@ All modes share a single dynamic **paged FP8 KV + planar FP8 DSA Lightning Index
 |---|---|---|---|---:|---:|---:|---:|---:|---|---:|---:|
 | **`NemoChonk-Nano-95B`** | MXFP8 (Track B default) | 1 GPU | `./start.sh` | `8` *(up to `32`)* | `524,288` *(up to `1M`)* | `16,384` | **`4,194,304`** (`4.19M`) | `23.20 GiB` | GPU 0 | `4` | — |
 | **`NemoChonk-Flash-422B`** *(TP=4 default)* | **Lossless** (MXFP8/MXFP4) | 4× Spark (TP=4) | `./start-flash-tp4.sh` | **`16`** | **`1,048,576`** (`1M`) | **`14,080`** | **`3,604,480`** (`3.60M`) | **`28.80 GiB`** | Rank 1 (`spark2`) | **`2`** | `7 GiB` |
-| **`NemoChonk-Flash-422B`** | **FITQ-2 3.5 bpw** | 4× Spark (TP=4) | `./start-flash-fitq-tp4.sh` | **`16`** | **`1,048,576`** (`1M`) | **`23,296`** | **`5,963,776`** (`5.96M`) | **`47.66 GiB`** | Rank 1 (`spark2`) | `16` | `7 GiB` |
-| **`NemoChonk-Flash-422B`** | **FITQ-2 3.5 bpw** | 2× Spark (TP=2) | `./start-flash-fitq-tp2.sh` | **`4`** | **`1,048,576`** (`1M`) | **`6,400`** | **`1,638,400`** (`1.64M`) | **`13.09 GiB`** | Rank 1 (`spark2`) | `4` | `5 GiB` |
+| **`NemoChonk-Flash-422B`** | **FITQ-2 3.5 bpw** | 4× Spark (TP=4) | `./start-flash-fitq-tp4.sh` | **`16`** | **`1,048,576`** (`1M`) | **`23,296`** | **`5,963,776`** (`5.96M`) | **`47.66 GiB`** | Rank 1 (`spark2`) | **`2`** | `7 GiB` |
+| **`NemoChonk-Flash-422B`** | **FITQ-2 3.5 bpw** | 2× Spark (TP=2) | `./start-flash-fitq-tp2.sh` | **`4`** | **`1,048,576`** (`1M`) | **`6,400`** | **`1,638,400`** (`1.64M`) | **`13.09 GiB`** | Rank 1 (`spark2`) | **`2`** | `5 GiB` |
 
 > **Shared KV Pool math (Flash-422B):** Sparse MQA uses `attn_n_kv_heads=1` across **13 layers** (`12` trunk + `1` MTP): **`528 B/tok/layer`** FP8 KV + **`132 B/tok/layer`** FP8 DSA indexer = **`8,580 B/tok`** = **`2.0947 MiB` per 256-token page**, replicated on every TP rank.
 >
@@ -248,26 +248,34 @@ cp scripts/local.sh.example scripts/local.sh
 # Edit HEAD_HOST, WORKER1, WORKER2, WORKER3, MASTER_ADDR, NFS_SERVER, PORT
 ```
 
-### 2. Launch (TP=4 lossless is the default)
+### 2. Launch (TP=4 lossless is the default; weights auto-download if missing)
+
+All start scripts automatically download the matching Hugging Face checkpoint (and PCA-256 sidecar when available) if it isn't already complete on disk (`AUTO_DOWNLOAD=0` to disable).
 
 ```bash
 # TP=4 Lossless (DEFAULT) — mistralai/NemoChonk-Flash-422B-A24B-Preview
 #   16 slots · 1M ctx · 14,080 pages (3,604,480 pooled KV tok, 28.80 GiB/rank) · Vision on rank 1 · HTTP_WORKERS=2
 ./start-flash-tp4.sh
+# (equivalent: ./start-flash-tp4.sh lossless  or  QUANT=lossless ./start-flash-tp4.sh)
 
 # TP=4 FITQ-2 3.5 bpw — Mia-AiLab/NemoChonk-Flash-422B-A24B-Preview-FITQ2-3.5bpw
-#   16 slots · 1M ctx · 23,296 pages (5,963,776 pooled KV tok, 47.66 GiB/rank) · Vision on rank 1
-./start-flash-fitq-tp4.sh
+#   16 slots · 1M ctx · 23,296 pages (5,963,776 pooled KV tok, 47.66 GiB/rank) · Vision on rank 1 · HTTP_WORKERS=2
+./start-flash-tp4.sh fitq
+# (equivalent: ./start-flash-fitq-tp4.sh  or  QUANT=fitq ./start-flash-tp4.sh)
+
+# TP=4 Derisked — Blackfrost-Research/NemoChonk-Flash-422B-A24B-Derisked
+./start-flash-tp4.sh derisked
 
 # TP=2 FITQ-2 3.5 bpw — runs on HEAD_HOST + WORKER1 only
-#   4 slots · 1M ctx · 6,400 pages (1,638,400 pooled KV tok, 13.09 GiB/rank) · Vision on rank 1
+#   4 slots · 1M ctx · 6,400 pages (1,638,400 pooled KV tok, 13.09 GiB/rank) · Vision on rank 1 · HTTP_WORKERS=2
 ./start-flash-fitq-tp2.sh
+
+# Pre-download weights in the background (optional)
+./start-flash-tp4.sh download lossless   # or: fitq | derisked
 
 # Stop cluster & archive logs under logs-tp4/
 ./stop-flash-tp4.sh
 ```
-
-> **Optional Derisked checkpoint:** `DERISKED=1 ./start-flash-tp4.sh` launches `Blackfrost-Research/NemoChonk-Flash-422B-A24B-Derisked` at TP=4.
 
 ### Flash Runtime & Shared KV Pool Overrides
 
@@ -275,6 +283,8 @@ All Flash launchers accept environment overrides (precedence: exported env > `sc
 
 | Env Flag | TP=4 Lossless Default | TP=4 FITQ-2 Default | TP=2 FITQ-2 Default | Purpose |
 |---|---:|---:|---:|---|
+| `QUANT` | `lossless` | `fitq` | `fitq` | Easy selector: `lossless` \| `fitq` \| `derisked` (overrides `FITQ`/`DERISKED`) |
+| `AUTO_DOWNLOAD` | `1` | `1` | `1` | Auto-download missing checkpoint on start (`0` = fail if missing) |
 | `TP` | `4` | `4` | `2` | Tensor-parallel world size (`2` or `4`) |
 | `FITQ` | `0` | `1` | `1` | `0` = lossless (`~241 GiB`, 13 shards), `1` = FITQ-2 3.5 bpw (`~170 GiB`, 36 shards) |
 | `MAX_SLOTS` | `16` | `16` | `4` | Concurrent engine batch slots |
@@ -282,7 +292,7 @@ All Flash launchers accept environment overrides (precedence: exported env > `sc
 | `NC_KV_POOL_PAGES` | `14080` (`3.60M` tok, `28.80 GiB`) | `23296` (`5.96M` tok, `47.66 GiB`) | `6400` (`1.64M` tok, `13.09 GiB`) | Shared paged FP8 KV+Idx pool (`256` tok/page, `2.0947 MiB`/page/rank) |
 | `NC_SPARK_MEM_RESERVE_GIB` | `7` | `7` | `5` | Headroom reserve kept free per rank during `Bet 1A` / `Bet #2` / `Bet #3` admission (reads `MemAvailable` on Spark) |
 | `NC_FITQ2_TP2_VISION_RANK1` | `1` | `1` | `1` | `1` = offload ~`3.16 GiB` Pixtral Vision encoder to rank 1 (`spark2`); `0` = keep on rank 0 |
-| `HTTP_WORKERS` | `2` | `16` | `4` | Python/tokenizer frontend worker processes (`~280 MiB` each; override e.g. `HTTP_WORKERS=2`) |
+| `HTTP_WORKERS` | `2` | `2` | `2` | Python/tokenizer frontend worker processes (`~280 MiB` each; override e.g. `HTTP_WORKERS=4`) |
 | `MAX_BATCH` | `8192` | `10240` | `16384` | Prefill chunk batch cap |
 
 > **Verified balanced RAM on TP=4 lossless (`16` slots, `1M` ctx, `14,080` pages / `3.60M` shared KV tok):**

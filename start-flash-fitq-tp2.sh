@@ -10,6 +10,7 @@ export NC_KV_POOL_PAGES="${NC_KV_POOL_PAGES:-6400}"
 export MAX_SEQ_LEN="${MAX_SEQ_LEN:-1048576}"
 export NC_SPARK_MEM_RESERVE_GIB="${NC_SPARK_MEM_RESERVE_GIB:-5}"
 export MAX_BATCH="${MAX_BATCH:-16384}"
+export HTTP_WORKERS="${HTTP_WORKERS:-2}"
 _DEFAULT_COV_PCA="${HOME}/models/hf/NemoChonk-Flash-422B-A24B-Preview-FITQ2-3.5bpw/nc_pca256_cov.bin"
 if [[ -z "${PCA_SIDECAR:-}" && -f "${_DEFAULT_COV_PCA}" ]]; then
   export PCA_SIDECAR="${_DEFAULT_COV_PCA}"

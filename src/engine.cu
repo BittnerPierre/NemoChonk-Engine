@@ -828,7 +828,7 @@ bool NemoChonkEngine::init(const RuntimeConfig& rt) {
     has_vision_    = (weights_.vision && weights_.vision->loaded);
     remote_vision_ = false;
     if (has_vision_) vision_cfg_ = weights_.vision->cfg;
-    if (tp_.active() && tp_.world() == 2 && weights_.lm_head.mode == WeightQuantMode::FITQ2) {
+    if (tp_.active() && (tp_.world() == 2 || tp_.world() == 4) && weights_.lm_head.mode == WeightQuantMode::FITQ2) {
         struct VisionProbeWire {
             int32_t loaded;
             VisionConfig cfg;
@@ -15763,7 +15763,7 @@ void NemoChonkEngine::run_tp_worker_loop() {
                     NC_CUDA_CHECK(cudaStreamSynchronize(main_stream_));
                     if (owns_tmp) cudaFree(d_emb);
                 }
-                if (emb_bytes > 0) {
+                if (tp_.rank() == 1 && emb_bytes > 0) {
                     tp_.send_to_master(h_emb.data(), emb_bytes);
                 }
                 break;

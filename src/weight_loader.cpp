@@ -2001,12 +2001,12 @@ bool load_nemochonk_weights(const RuntimeConfig& rt, ModelWeights& w, cudaStream
     }
 
     // 5. Load Pixtral Vision Encoder weights (~3.1 GiB BF16).
-    //    On FITQ2 TP=2, place Vision on rank 1 (spark2) to free 3.15 GiB on rank 0 (spark1) for larger MAX_BATCH.
+    //    On FITQ2 TP=2/4, place Vision on rank 1 (spark2) to free ~3.15 GiB on rank 0 (spark1).
     static const bool env_tp2_vis_r1 = []() {
         const char* e = std::getenv("NC_FITQ2_TP2_VISION_RANK1");
         return e ? (std::atoi(e) != 0) : true;
     }();
-    const bool load_vision_here = (is_fitq2 && tp == 2 && env_tp2_vis_r1) ? (rank == 1) : (rank == 0);
+    const bool load_vision_here = (is_fitq2 && (tp == 2 || tp == 4) && env_tp2_vis_r1) ? (rank == 1) : (rank == 0);
     if (load_vision_here && arc.find("vision_encoder.patch_conv.weight") != nullptr) {
         w.vision = new VisionWeights();
         auto& vw = *w.vision;

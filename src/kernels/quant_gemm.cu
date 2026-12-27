@@ -770,6 +770,168 @@ __global__ void gemv_bf16_kernel(
     }
 }
 
+// Flash R4: 100% deterministic multi-warp K-cooperative BF16 GEMV (1 output row/CTA, W_CTA warps along K).
+// Eliminates SM starvation on small-N Flash BF16 projections (w_decay_beta [20x5632] 4.4x, router_gate [128x5632] 2.8x,
+// idx_wk_wproj [136x5632] 2.8x, routed_down [384x5632] 1.9-2.4x, routed_up [1408x1536], smqa.wq_a [1536x5632]).
+// Zero scratch, zero 2nd kernel, zero atomics, 0 register spills!
+template <int W_CTA, int MAX_M, bool ACCUM, bool F32_OUT>
+__global__ void __launch_bounds__(W_CTA * 32) gemv_bf16_kcoop_kernel(
+    const __nv_bfloat16* __restrict__ X,
+    const __nv_bfloat16* __restrict__ W,
+    void* __restrict__ Y_ptr,
+    int M, int N, int K)
+{
+    const int n = blockIdx.x;
+    if (n >= N) return;
+    const int tid   = threadIdx.x;
+    const int warp  = tid >> 5;
+    const int lane  = tid & 31;
+    const int k_vec = K >> 3;
+    const uint4* w_row = reinterpret_cast<const uint4*>(W + static_cast<int64_t>(n) * K);
+
+    float acc[MAX_M];
+    #pragma unroll
+    for (int m = 0; m < MAX_M; ++m) acc[m] = 0.0f;
+
+    for (int kv = tid; kv < k_vec; kv += W_CTA * 32) {
+        uint4 wv = ld_cs_u4(w_row + kv);
+        const __nv_bfloat162* w2 = reinterpret_cast<const __nv_bfloat162*>(&wv);
+        float2 wf[4];
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) wf[j] = __bfloat1622float2(w2[j]);
+
+        #pragma unroll
+        for (int m = 0; m < MAX_M; ++m) {
+            if (m < M) {
+                uint4 xv = ld_ca_u4(reinterpret_cast<const uint4*>(X + static_cast<int64_t>(m) * K) + kv);
+                const __nv_bfloat162* x2 = reinterpret_cast<const __nv_bfloat162*>(&xv);
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    float2 xf = __bfloat1622float2(x2[j]);
+                    acc[m] = fmaf(wf[j].x, xf.x, acc[m]);
+                    acc[m] = fmaf(wf[j].y, xf.y, acc[m]);
+                }
+            }
+        }
+    }
+
+    __shared__ float s_red[W_CTA][MAX_M];
+    #pragma unroll
+    for (int m = 0; m < MAX_M; ++m) {
+        if (m < M) {
+            float v = warp_reduce_sum(acc[m]);
+            if (lane == 0) s_red[warp][m] = v;
+        }
+    }
+    __syncthreads();
+
+    if (tid < M) {
+        float sum = 0.0f;
+        #pragma unroll
+        for (int w = 0; w < W_CTA; ++w) sum += s_red[w][tid];
+        if constexpr (F32_OUT) {
+            float* Y = reinterpret_cast<float*>(Y_ptr);
+            if constexpr (ACCUM) Y[static_cast<int64_t>(tid) * N + n] += sum;
+            else                 Y[static_cast<int64_t>(tid) * N + n]  = sum;
+        } else {
+            __nv_bfloat16* Y = reinterpret_cast<__nv_bfloat16*>(Y_ptr);
+            if constexpr (ACCUM) {
+                float prev = __bfloat162float(Y[static_cast<int64_t>(tid) * N + n]);
+                Y[static_cast<int64_t>(tid) * N + n] = __float2bfloat16(prev + sum);
+            } else {
+                Y[static_cast<int64_t>(tid) * N + n] = __float2bfloat16(sum);
+            }
+        }
+    }
+}
+
+template <bool ACCUM, bool F32_OUT>
+static inline void dispatch_bf16_kcoop(
+    const __nv_bfloat16* X,
+    const __nv_bfloat16* W,
+    void* Y,
+    int M, int N, int K,
+    cudaStream_t stream)
+{
+    if (M == 1)      gemv_bf16_kcoop_kernel<8, 1,  ACCUM, F32_OUT><<<N, 256, 0, stream>>>(X, W, Y, M, N, K);
+    else if (M <= 4) gemv_bf16_kcoop_kernel<8, 4,  ACCUM, F32_OUT><<<N, 256, 0, stream>>>(X, W, Y, M, N, K);
+    else if (M <= 8) gemv_bf16_kcoop_kernel<8, 8,  ACCUM, F32_OUT><<<N, 256, 0, stream>>>(X, W, Y, M, N, K);
+    else             gemv_bf16_kcoop_kernel<4, 16, ACCUM, F32_OUT><<<N, 128, 0, stream>>>(X, W, Y, M, N, K);
+}
+
+// Round 5 Decode Roofline: Fused Dual K-Cooperative BF16 GEMV (blocks 0..N_gate-1 -> FP32 Y_gate,
+// blocks N_gate..N_gate+N_down-1 -> BF16 Y_down; single L2 read of X, eliminates 36 launches & wave tails!)
+template <int W_CTA, int MAX_M>
+__global__ void __launch_bounds__(W_CTA * 32) gemv_bf16_kcoop_dual_kernel(
+    const __nv_bfloat16* __restrict__ X,
+    const __nv_bfloat16* __restrict__ W_gate,
+    float* __restrict__ Y_gate,
+    int N_gate,
+    const __nv_bfloat16* __restrict__ W_down,
+    __nv_bfloat16* __restrict__ Y_down,
+    int N_down,
+    int M, int K)
+{
+    const int bid = blockIdx.x;
+    const bool is_gate = (bid < N_gate);
+    const int n = is_gate ? bid : (bid - N_gate);
+    if (!is_gate && n >= N_down) return;
+
+    const int tid   = threadIdx.x;
+    const int warp  = tid >> 5;
+    const int lane  = tid & 31;
+    const int k_vec = K >> 3;
+    const __nv_bfloat16* W_base = is_gate ? W_gate : W_down;
+    const uint4* w_row = reinterpret_cast<const uint4*>(W_base + static_cast<int64_t>(n) * K);
+
+    float acc[MAX_M];
+    #pragma unroll
+    for (int m = 0; m < MAX_M; ++m) acc[m] = 0.0f;
+
+    for (int kv = tid; kv < k_vec; kv += W_CTA * 32) {
+        uint4 wv = ld_cs_u4(w_row + kv);
+        const __nv_bfloat162* w2 = reinterpret_cast<const __nv_bfloat162*>(&wv);
+        float2 wf[4];
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) wf[j] = __bfloat1622float2(w2[j]);
+
+        #pragma unroll
+        for (int m = 0; m < MAX_M; ++m) {
+            if (m < M) {
+                uint4 xv = ld_ca_u4(reinterpret_cast<const uint4*>(X + static_cast<int64_t>(m) * K) + kv);
+                const __nv_bfloat162* x2 = reinterpret_cast<const __nv_bfloat162*>(&xv);
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    float2 xf = __bfloat1622float2(x2[j]);
+                    acc[m] = fmaf(wf[j].x, xf.x, acc[m]);
+                    acc[m] = fmaf(wf[j].y, xf.y, acc[m]);
+                }
+            }
+        }
+    }
+
+    __shared__ float s_red[W_CTA][MAX_M];
+    #pragma unroll
+    for (int m = 0; m < MAX_M; ++m) {
+        if (m < M) {
+            float v = warp_reduce_sum(acc[m]);
+            if (lane == 0) s_red[warp][m] = v;
+        }
+    }
+    __syncthreads();
+
+    if (tid < M) {
+        float sum = 0.0f;
+        #pragma unroll
+        for (int w = 0; w < W_CTA; ++w) sum += s_red[w][tid];
+        if (is_gate) {
+            Y_gate[static_cast<int64_t>(tid) * N_gate + n] = sum;
+        } else {
+            Y_down[static_cast<int64_t>(tid) * N_down + n] = __float2bfloat16(sum);
+        }
+    }
+}
+
 // MXFP8 GEMV: W_data [N, K] fp8_e4m3, W_scale [N, K/32] UE8M0
 // Each block-32 of K maps cleanly to 4 threads (8 elements/thread) or 1 lane per 32-block!
 // Here each lane handles one full 32-element MX block per loop step -> ZERO cross-lane scale sharing!
@@ -996,10 +1158,10 @@ __global__ void gemv_mxfp8_tc_kernel(
     auto prefetch_scales_super = [&](int bk_super, uint2& sv) {
         if (sn < N && bk_super < num_blocks_k) {
             const uint8_t* sp = W_scale + static_cast<int64_t>(sn) * num_blocks_k + bk_super;
-            if (bk_super + 32 <= num_blocks_k) {
+            if (bk_super + 32 <= num_blocks_k && (num_blocks_k & 7) == 0) {
                 // 100% coalesced 32B/row sector load (cached in L2, zero .cs thrashing!)
                 sv = *reinterpret_cast<const uint2*>(sp + s_col * 8);
-            } else if (bk_super + 16 <= num_blocks_k) {
+            } else if (bk_super + 16 == num_blocks_k && (num_blocks_k & 3) == 0) {
                 // Exact 512-K remainder (e.g. gdp.wo K=1536 -> 48 blocks = 32 + 16)
                 sv.x = *reinterpret_cast<const uint32_t*>(sp + s_col * 4);
                 sv.y = 0u;
@@ -1021,10 +1183,10 @@ __global__ void gemv_mxfp8_tc_kernel(
     };
 
     auto store_scales_super = [&](int sbuf, int bk_super, uint2 sv) {
-        if (bk_super + 32 <= num_blocks_k) {
+        if (bk_super + 32 <= num_blocks_k && (num_blocks_k & 7) == 0) {
             s_S[sbuf][s_col * 2 + 0][s_row] = sv.x;
             s_S[sbuf][s_col * 2 + 1][s_row] = sv.y;
-        } else if (bk_super + 16 <= num_blocks_k) {
+        } else if (bk_super + 16 == num_blocks_k && (num_blocks_k & 3) == 0) {
             s_S[sbuf][s_col][s_row] = sv.x;
         } else {
             s_S[sbuf][s_col * 2 + 0][s_row] = sv.x;
@@ -1199,7 +1361,7 @@ __global__ void gemv_bf16_tc_kernel(
     int M, int N, int K)
 {
     static_assert(M_TILES == 1 || M_TILES == 2);
-    static_assert(BN == 16 || BN == 32);
+    static_assert(BN == 8 || BN == 16 || BN == 32);
     constexpr int WARPS   = BN / 8;
     constexpr int THREADS = WARPS * 32;
     constexpr int M_MAX   = M_TILES * 16;
@@ -1500,7 +1662,7 @@ __global__ void gemv_mxfp8_tc_v2_kernel(
     int M, int N, int K)
 {
     static_assert(M_TILES == 1 || M_TILES == 2);
-    static_assert(BN == 32 || BN == 64);
+    static_assert(BN == 16 || BN == 32 || BN == 64);
     constexpr int WARPS   = BN / 8;
     constexpr int THREADS = WARPS * 32;
     constexpr int M_MAX   = M_TILES * 16;
@@ -1576,9 +1738,21 @@ __global__ void gemv_mxfp8_tc_v2_kernel(
     auto prefetch_scales_super = [&](int bk_super, uint2& sv) {
         if (sn < N && bk_super < num_blocks_k) {
             const uint8_t* sp = W_scale + static_cast<int64_t>(sn) * num_blocks_k + bk_super;
-            if (bk_super + 32 <= num_blocks_k) {
+            if (bk_super + 32 <= num_blocks_k && (num_blocks_k & 7) == 0) {
                 sv = *reinterpret_cast<const uint2*>(sp + s_col * 8);
-            } else if (bk_super + 16 <= num_blocks_k) {
+            } else if (bk_super + 24 == num_blocks_k && (num_blocks_k & 7) == 0) {
+                sv = (s_col < 3) ? *reinterpret_cast<const uint2*>(sp + s_col * 8) : make_uint2(0u, 0u);
+            } else if (bk_super + 20 == num_blocks_k && (num_blocks_k & 3) == 0) {
+                if (s_col < 2) {
+                    sv.x = *reinterpret_cast<const uint32_t*>(sp + s_col * 8);
+                    sv.y = *reinterpret_cast<const uint32_t*>(sp + s_col * 8 + 4);
+                } else if (s_col == 2) {
+                    sv.x = *reinterpret_cast<const uint32_t*>(sp + 16);
+                    sv.y = 0u;
+                } else {
+                    sv = make_uint2(0u, 0u);
+                }
+            } else if (bk_super + 16 == num_blocks_k && (num_blocks_k & 3) == 0) {
                 sv.x = *reinterpret_cast<const uint32_t*>(sp + s_col * 4);
                 sv.y = 0u;
             } else {
@@ -1598,10 +1772,10 @@ __global__ void gemv_mxfp8_tc_v2_kernel(
     };
 
     auto store_scales_super = [&](int sbuf, int bk_super, uint2 sv) {
-        if (bk_super + 32 <= num_blocks_k) {
+        if (bk_super + 32 <= num_blocks_k && (num_blocks_k & 7) == 0) {
             s_S[sbuf][s_col * 2 + 0][s_row] = sv.x;
             s_S[sbuf][s_col * 2 + 1][s_row] = sv.y;
-        } else if (bk_super + 16 <= num_blocks_k) {
+        } else if (bk_super + 16 == num_blocks_k && (num_blocks_k & 3) == 0) {
             s_S[sbuf][s_col][s_row] = sv.x;
         } else {
             s_S[sbuf][s_col * 2 + 0][s_row] = sv.x;
@@ -1790,14 +1964,32 @@ __global__ void gemv_mxfp4_tc_kernel(
             }
         }
 
-        // 3. Load 32x8 UE8M0 scales (2 iterations of 128 threads)
-        #pragma unroll
-        for (int p = 0; p < 2; ++p) {
-            int sn = p * 16 + w_row_half;
-            int n_abs = n_base + sn;
-            s_S[sn][w_col_u4] = (n_abs < N && (bk0 + w_col_u4) < num_blocks_k)
-                ? ue8m0_to_float(ld_cs_u8(W_scale + static_cast<int64_t>(n_abs) * num_blocks_k + bk0 + w_col_u4))
-                : 0.0f;
+        // 3. Load 32x8 UE8M0 scales: coalesced 8-byte uint2 per row when aligned (K=5632 -> num_blocks_k=176!)
+        if (n_blocks == 8 && (num_blocks_k & 7) == 0) {
+            if (tid < 32) {
+                int n_abs = n_base + tid;
+                if (n_abs < N) {
+                    uint2 sc8 = *reinterpret_cast<const uint2*>(
+                        W_scale + static_cast<int64_t>(n_abs) * num_blocks_k + bk0);
+                    #pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        s_S[tid][j]     = ue8m0_to_float(static_cast<uint8_t>((sc8.x >> (j * 8)) & 0xFFu));
+                        s_S[tid][j + 4] = ue8m0_to_float(static_cast<uint8_t>((sc8.y >> (j * 8)) & 0xFFu));
+                    }
+                } else {
+                    #pragma unroll
+                    for (int j = 0; j < 8; ++j) s_S[tid][j] = 0.0f;
+                }
+            }
+        } else {
+            #pragma unroll
+            for (int p = 0; p < 2; ++p) {
+                int sn = p * 16 + w_row_half;
+                int n_abs = n_base + sn;
+                s_S[sn][w_col_u4] = (n_abs < N && (bk0 + w_col_u4) < num_blocks_k)
+                    ? ue8m0_to_float(ld_cs_u8(W_scale + static_cast<int64_t>(n_abs) * num_blocks_k + bk0 + w_col_u4))
+                    : 0.0f;
+            }
         }
         __syncthreads();
 
@@ -1931,7 +2123,6 @@ __global__ void dequant_mxfp4_experts_batch_kernel(
     reinterpret_cast<__nv_bfloat162*>(dst_bf16_base + half_warp * 32)[pair] = out2;
 }
 
-// Persistent cached cuBLAS handle + 32 MiB workspace (zero per-call descriptor/heuristic overhead!)
 void* get_cached_cublas_ws(size_t* out_bytes = nullptr) {
     static void* g_ws = nullptr;
     static std::once_flag g_ws_once;
@@ -1943,22 +2134,49 @@ void* get_cached_cublas_ws(size_t* out_bytes = nullptr) {
     return g_ws;
 }
 
+// Persistent per-stream cached cuBLAS handles + 32 MiB workspaces (zero cublasSetStream() workspace resets!)
 cublasHandle_t get_cached_cublas_handle(cudaStream_t stream) {
-    static cublasHandle_t g_handle = nullptr;
-    static cudaStream_t g_last_stream = reinterpret_cast<cudaStream_t>(0x1);
-    static std::once_flag g_once;
-    std::call_once(g_once, []() {
-        NC_CUBLAS_CHECK(cublasCreate(&g_handle));
-        NC_CUBLAS_CHECK(cublasSetMathMode(g_handle, CUBLAS_DEFAULT_MATH));
-        size_t ws_bytes = 0;
-        void* ws = get_cached_cublas_ws(&ws_bytes);
-        NC_CUBLAS_CHECK(cublasSetWorkspace(g_handle, ws, ws_bytes));
-    });
-    if (stream != g_last_stream) {
-        NC_CUBLAS_CHECK(cublasSetStream(g_handle, stream));
-        g_last_stream = stream;
+    struct Entry {
+        cudaStream_t stream = nullptr;
+        cublasHandle_t handle = nullptr;
+        void* ws = nullptr;
+    };
+    static constexpr int MAX_HANDLES = 8;
+    static Entry g_entries[MAX_HANDLES];
+    static int g_count = 0;
+    static std::mutex g_mu;
+
+    // Lock-free fast path for already-registered streams (main_stream_ / moe_stream_)
+    int n = g_count;
+    for (int i = 0; i < n; ++i) {
+        if (g_entries[i].stream == stream) {
+            return g_entries[i].handle;
+        }
     }
-    return g_handle;
+
+    std::lock_guard<std::mutex> lk(g_mu);
+    for (int i = 0; i < g_count; ++i) {
+        if (g_entries[i].stream == stream) {
+            return g_entries[i].handle;
+        }
+    }
+    if (g_count < MAX_HANDLES) {
+        constexpr size_t WS_BYTES = 32ULL * 1024 * 1024;
+        cublasHandle_t h = nullptr;
+        void* ws = nullptr;
+        NC_CUBLAS_CHECK(cublasCreate(&h));
+        NC_CUBLAS_CHECK(cublasSetMathMode(h, CUBLAS_DEFAULT_MATH));
+        NC_CUBLAS_CHECK(cublasSetStream(h, stream));
+        NC_CUDA_CHECK(cudaMalloc(&ws, WS_BYTES));
+        NC_CUBLAS_CHECK(cublasSetWorkspace(h, ws, WS_BYTES));
+        g_entries[g_count] = Entry{stream, h, ws};
+        g_count++;
+        return h;
+    }
+    // Fallback if >8 distinct streams (e.g. unit tests)
+    NC_CUBLAS_CHECK(cublasSetStream(g_entries[0].handle, stream));
+    NC_CUBLAS_CHECK(cublasSetWorkspace(g_entries[0].handle, g_entries[0].ws, 32ULL * 1024 * 1024));
+    return g_entries[0].handle;
 }
 
 // Round 3 Bet 1B: 128x4 cuBLASLt MXFP8 UE8M0 scale tiling + vectorized activation quantizer
@@ -2463,11 +2681,21 @@ void dispatch_mxfp8_tc(
     const bool use_rebase = W.mx8_rebase_ok && env_mxfp8_rebase();
     const int bn_ov = env_mxfp8_bn_override();
     const bool use_bn64 = (bn_ov == 64); // BN=32 default: highest occupancy & 248 GB/s on GB10!
+    // Flash R4: On large-K=5632 projections (gdp.wqkv_gate 7680, dense.w1 4608, smqa.wqkv 2560, shared.w1 1792),
+    // BN=16 doubles CTA-level DRAM latency hiding (244-281 GB/s vs 190-249 GB/s; gdp.wqkv_gate 195->162 us)!
+    // Strictly gated on Flash K==5632 so Nano-95B (K=3072) is 100% untouched!
+    const bool flash_k5632_bn16 =
+        (bn_ov == 0) && (M <= 16) && (W.K == 5632) && (W.N >= 1792 && W.N <= 8192);
+    const bool use_bn16 = (bn_ov == 16) || flash_k5632_bn16;
     if (M <= 16) {
         if (use_bn64) {
             int g = (W.N + 63) / 64;
             if (use_rebase) gemv_mxfp8_tc_v2_kernel<1, 64, true,  ACCUM, F32_OUT><<<g, 256, 0, stream>>>(X, wd, W.scale, Y, M, W.N, W.K);
             else            gemv_mxfp8_tc_v2_kernel<1, 64, false, ACCUM, F32_OUT><<<g, 256, 0, stream>>>(X, wd, W.scale, Y, M, W.N, W.K);
+        } else if (use_bn16) {
+            int g = (W.N + 15) / 16;
+            if (use_rebase) gemv_mxfp8_tc_v2_kernel<1, 16, true,  ACCUM, F32_OUT><<<g, 64, 0, stream>>>(X, wd, W.scale, Y, M, W.N, W.K);
+            else            gemv_mxfp8_tc_v2_kernel<1, 16, false, ACCUM, F32_OUT><<<g, 64, 0, stream>>>(X, wd, W.scale, Y, M, W.N, W.K);
         } else {
             int g = (W.N + 31) / 32;
             if (use_rebase) gemv_mxfp8_tc_v2_kernel<1, 32, true,  ACCUM, F32_OUT><<<g, 128, 0, stream>>>(X, wd, W.scale, Y, M, W.N, W.K);
@@ -2493,12 +2721,18 @@ void warmup_quant_gemm_kernels() {
     cudaFuncSetAttribute(gemv_mxfp8_tc_kernel<true,  false>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
     cudaFuncSetAttribute(gemv_mxfp8_tc_kernel<false, true>,  cudaFuncAttributePreferredSharedMemoryCarveout, 100);
     cudaFuncSetAttribute(gemv_mxfp8_tc_kernel<true,  true>,  cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+    cudaFuncSetAttribute(gemv_mxfp8_tc_v2_kernel<1, 16, true,  false, false>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+    cudaFuncSetAttribute(gemv_mxfp8_tc_v2_kernel<1, 16, false, false, false>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
     cudaFuncSetAttribute(gemv_mxfp8_tc_v2_kernel<1, 32, true,  false, false>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
     cudaFuncSetAttribute(gemv_mxfp8_tc_v2_kernel<1, 32, false, false, false>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
     cudaFuncSetAttribute(gemv_mxfp8_tc_v2_kernel<2, 32, true,  false, false>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
     cudaFuncSetAttribute(gemv_mxfp8_tc_v2_kernel<2, 32, false, false, false>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
     cudaFuncSetAttribute(gemv_mxfp8_tc_v2_kernel<1, 32, true,  false, true>,  cudaFuncAttributePreferredSharedMemoryCarveout, 100);
     cudaFuncSetAttribute(gemv_mxfp8_tc_v2_kernel<2, 32, true,  false, true>,  cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+    cudaFuncSetAttribute(gemv_bf16_tc_kernel<1, 8,  false, false>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+    cudaFuncSetAttribute(gemv_bf16_tc_kernel<2, 8,  false, false>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+    cudaFuncSetAttribute(gemv_bf16_tc_kernel<1, 16, false, false>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+    cudaFuncSetAttribute(gemv_bf16_tc_kernel<2, 16, false, false>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
     cudaFuncSetAttribute(gemv_bf16_tc_kernel<1, 32, false, false>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
     cudaFuncSetAttribute(gemv_bf16_tc_kernel<1, 32, true,  false>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
     cudaFuncSetAttribute(gemv_bf16_tc_kernel<2, 32, false, false>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
@@ -2528,6 +2762,11 @@ void launch_linear(
 {
     if (M <= 0 || W.N <= 0 || W.K <= 0) return;
 
+    if (W.mode == WeightQuantMode::FITQ2) {
+        launch_fitq_linear(X, W, Y, scratch_w_bf16, scratch_bytes, M, accumulate_y, stream);
+        return;
+    }
+
     // Low-batch decode / multi-stream speculative verify path:
     //   - M <= 32 for BF16 (K%16==0), MXFP8 (K%32==0), INT4_G32, INT4_G16
     //   - M <= 16 for MXFP4 and non-multiple-of-16 BF16 (K%8==0)
@@ -2541,7 +2780,15 @@ void launch_linear(
         const int warps = (W.N <= 192) ? 1 : ((W.N <= 512) ? 2 : 4);
         int grid = (W.N + warps - 1) / warps;
         if (W.mode == WeightQuantMode::BF16) {
-            if (M == 1) {
+            // Flash R4: K-cooperative multi-warp BF16 GEMV for Flash-422B (K=5632 / L=1536) small-N matrices!
+            // Strictly gated on Flash dimensions (Nano-95B uses K=3072 / L=768 -> 100% untouched).
+            const bool is_flash_bf16_kcoop =
+                (W.K == 5632 && W.N <= 1536 && M <= 16) ||
+                (W.K == 1536 && (W.N == 1408 || W.N == 1024) && M <= 8);
+            if (is_flash_bf16_kcoop) {
+                if (accumulate_y) dispatch_bf16_kcoop<true,  false>(X, static_cast<const __nv_bfloat16*>(W.data), Y, M, W.N, W.K, stream);
+                else              dispatch_bf16_kcoop<false, false>(X, static_cast<const __nv_bfloat16*>(W.data), Y, M, W.N, W.K, stream);
+            } else if (M == 1) {
                 if (accumulate_y) gemv_bf16_kernel<1, true, false><<<grid, warps * 32, 0, stream>>>(X, static_cast<const __nv_bfloat16*>(W.data), Y, M, W.N, W.K);
                 else              gemv_bf16_kernel<1, false, false><<<grid, warps * 32, 0, stream>>>(X, static_cast<const __nv_bfloat16*>(W.data), Y, M, W.N, W.K);
             } else if (M <= 4) {
@@ -2558,10 +2805,17 @@ void launch_linear(
                 else              gemv_bf16_kernel<16, false, false><<<grid, warps * 32, 0, stream>>>(X, static_cast<const __nv_bfloat16*>(W.data), Y, M, W.N, W.K);
             }
         } else if (W.mode == WeightQuantMode::MXFP8) {
+            // Flash-422B (dim=5632) isolated M=3..4 TC v2 fast path: covers gdp.wo, smqa.wo, shared_w1/w2,
+            // smqa.wqkv, dense.w1/w2 (25.9M), and gdp.wqkv_gate (43.3M, BN=16 -> 162 us vs 195 us scalar!),
+            // while keeping lm_head (369M > 50M) on scalar (241 GB/s) and Nano-95B (dim=3072) 100% untouched!
+            const bool is_flash_m34_tc =
+                (M >= 3 && M <= 4) && W.mx8_rebase_ok &&
+                (W.N == 5632 || W.K == 5632 || W.K == 11264) &&
+                (static_cast<int64_t>(W.N) * static_cast<int64_t>(W.K) <= 50000000LL);
             if (M == 1) {
                 if (accumulate_y) gemv_mxfp8_kernel<1, true, false><<<grid, warps * 32, 0, stream>>>(X, static_cast<const uint8_t*>(W.data), W.scale, Y, M, W.N, W.K);
                 else              gemv_mxfp8_kernel<1, false, false><<<grid, warps * 32, 0, stream>>>(X, static_cast<const uint8_t*>(W.data), W.scale, Y, M, W.N, W.K);
-            } else if (M <= 4) {
+            } else if (M <= 4 && !is_flash_m34_tc) {
                 if (accumulate_y) gemv_mxfp8_kernel<4, true, false><<<grid, warps * 32, 0, stream>>>(X, static_cast<const uint8_t*>(W.data), W.scale, Y, M, W.N, W.K);
                 else              gemv_mxfp8_kernel<4, false, false><<<grid, warps * 32, 0, stream>>>(X, static_cast<const uint8_t*>(W.data), W.scale, Y, M, W.N, W.K);
             } else {
@@ -2661,6 +2915,81 @@ void launch_linear(
         }
         run_cublas_bf16_gemm_impl(X, scratch_w_bf16, Y + n0,
                                   M, nr, W.K, W.N, accumulate_y, stream);
+    }
+}
+
+void launch_linear_bf16_kslice_accum(
+    const __nv_bfloat16* X,
+    const __nv_bfloat16* W,
+    __nv_bfloat16* Y,
+    int M, int N, int K_full, int k_offset, int K_slice,
+    cudaStream_t stream)
+{
+    if (M <= 0 || N <= 0 || K_slice <= 0) return;
+    cublasHandle_t handle = get_cached_cublas_handle(stream);
+    float alpha = 1.0f;
+    float beta  = 1.0f;
+    NC_CUBLAS_CHECK(cublasGemmEx(
+        handle,
+        CUBLAS_OP_T, CUBLAS_OP_N,
+        N, M, K_slice,
+        &alpha,
+        W + k_offset, CUDA_R_16BF, K_full,
+        X + k_offset, CUDA_R_16BF, K_full,
+        &beta,
+        Y, CUDA_R_16BF, N,
+        CUBLAS_COMPUTE_32F,
+        CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+}
+
+void launch_linear_bf16_dual_kcoop(
+    const __nv_bfloat16* X,
+    const __nv_bfloat16* W_gate,
+    float* Y_gate_f32,
+    int N_gate,
+    const __nv_bfloat16* W_down,
+    __nv_bfloat16* Y_down_bf16,
+    int N_down,
+    int M, int K,
+    cudaStream_t stream)
+{
+    if (M <= 0 || (N_gate + N_down) <= 0 || K <= 0) return;
+    const int grid = N_gate + N_down;
+    if (M == 1)      gemv_bf16_kcoop_dual_kernel<8, 1> <<<grid, 256, 0, stream>>>(X, W_gate, Y_gate_f32, N_gate, W_down, Y_down_bf16, N_down, M, K);
+    else if (M <= 4) gemv_bf16_kcoop_dual_kernel<8, 4> <<<grid, 256, 0, stream>>>(X, W_gate, Y_gate_f32, N_gate, W_down, Y_down_bf16, N_down, M, K);
+    else if (M <= 8) gemv_bf16_kcoop_dual_kernel<8, 8> <<<grid, 256, 0, stream>>>(X, W_gate, Y_gate_f32, N_gate, W_down, Y_down_bf16, N_down, M, K);
+    else             gemv_bf16_kcoop_dual_kernel<4, 16><<<grid, 128, 0, stream>>>(X, W_gate, Y_gate_f32, N_gate, W_down, Y_down_bf16, N_down, M, K);
+}
+
+void launch_linear_bf16_nosplitk(
+    const __nv_bfloat16* X,
+    const LinearWeight& W,
+    __nv_bfloat16* Y,
+    int M,
+    cudaStream_t stream)
+{
+    if (M <= 0 || W.N <= 0 || W.K <= 0) return;
+    const __nv_bfloat16* wd = static_cast<const __nv_bfloat16*>(W.data);
+    const int warps = (W.N <= 192) ? 1 : ((W.N <= 512) ? 2 : 4);
+    int grid = (W.N + warps - 1) / warps;
+    if (W.K == 5632 && W.N <= 1536 && M <= 16) {
+        // Flash R4: K-cooperative BF16 GEMV on routed_down_proj (N=384 sharded & N=1536 full -> bit-exact!)
+        dispatch_bf16_kcoop<false, false>(X, wd, Y, M, W.N, W.K, stream);
+    } else if (M == 1) {
+        gemv_bf16_kernel<1, false, false><<<grid, warps * 32, 0, stream>>>(X, wd, Y, M, W.N, W.K);
+    } else if (M <= 4) {
+        gemv_bf16_kernel<4, false, false><<<grid, warps * 32, 0, stream>>>(X, wd, Y, M, W.N, W.K);
+    } else if (M <= 16 && (W.K % 16 == 0) && env_dense_bf16_tc()) {
+        // BN=8 (1 warp/CTA, 48 CTAs for N=384) saturates all 48 GB10 SMs with identical K-accumulation to N=1536!
+        gemv_bf16_tc_kernel<1, 8, false, false><<<(W.N + 7) / 8, 32, 0, stream>>>(X, wd, Y, M, W.N, W.K);
+    } else if (M <= 32 && (W.K % 16 == 0) && env_dense_bf16_tc()) {
+        gemv_bf16_tc_kernel<2, 8, false, false><<<(W.N + 7) / 8, 32, 0, stream>>>(X, wd, Y, M, W.N, W.K);
+    } else if (M <= 8) {
+        gemv_bf16_kernel<8, false, false><<<grid, warps * 32, 0, stream>>>(X, wd, Y, M, W.N, W.K);
+    } else if (M <= 16) {
+        gemv_bf16_kernel<16, false, false><<<grid, warps * 32, 0, stream>>>(X, wd, Y, M, W.N, W.K);
+    } else {
+        run_cublas_bf16_gemm_impl(X, wd, Y, M, W.N, W.K, W.N, false, stream);
     }
 }
 
@@ -2844,6 +3173,11 @@ void launch_linear_f32_out(
 {
     if (M <= 0 || W.N <= 0 || W.K <= 0) return;
 
+    if (W.mode == WeightQuantMode::FITQ2) {
+        launch_fitq_linear_f32_out(X, W, Y_f32, M, stream);
+        return;
+    }
+
     // Fast cuBLAS Tensor Core path for BF16 router gate during prefill (M > 32, or M > 16 if TC disabled)!
     const int bf16_tc_max = (env_dense_bf16_tc() && (W.K % 16 == 0)) ? 32 : 16;
     if (M > bf16_tc_max && W.mode == WeightQuantMode::BF16) {
@@ -2860,7 +3194,10 @@ void launch_linear_f32_out(
         const __nv_bfloat16* xm = X + static_cast<int64_t>(m0) * W.K;
         float* ym = Y_f32 + static_cast<int64_t>(m0) * W.N;
         if (W.mode == WeightQuantMode::BF16) {
-            if (mb == 1)      gemv_bf16_kernel<1, false, true><<<grid, warps * 32, 0, stream>>>(xm, static_cast<const __nv_bfloat16*>(W.data), ym, mb, W.N, W.K);
+            if (W.K == 5632 && W.N <= 512 && mb <= 16) {
+                // Flash R4: K-cooperative BF16 GEMV for sharded router_gate [128x5632] (2.5-2.9x faster, bit-exact!)
+                dispatch_bf16_kcoop<false, true>(xm, static_cast<const __nv_bfloat16*>(W.data), ym, mb, W.N, W.K, stream);
+            } else if (mb == 1) gemv_bf16_kernel<1, false, true><<<grid, warps * 32, 0, stream>>>(xm, static_cast<const __nv_bfloat16*>(W.data), ym, mb, W.N, W.K);
             else if (mb <= 4) gemv_bf16_kernel<4, false, true><<<grid, warps * 32, 0, stream>>>(xm, static_cast<const __nv_bfloat16*>(W.data), ym, mb, W.N, W.K);
             else if ((W.K % 16 == 0) && env_dense_bf16_tc()) {
                 dispatch_bf16_tc<false, true>(xm, static_cast<const __nv_bfloat16*>(W.data), ym, mb, W.N, W.K, stream);
@@ -2888,7 +3225,7 @@ void launch_linear_f32_out(
             }
         } else {
             if (mb == 1)      gemv_mxfp4_kernel<1, false, true><<<grid, warps * 32, 0, stream>>>(xm, static_cast<const uint8_t*>(W.data), W.scale, ym, mb, W.N, W.K);
-            else if (mb == 2) gemv_mxfp4_kernel<4, false, true><<<grid, warps * 32, 0, stream>>>(xm, static_cast<const uint8_t*>(W.data), W.scale, ym, mb, W.N, W.K);
+            else if (mb == 2) gemv_mxfp4_kernel<2, false, true><<<grid, warps * 32, 0, stream>>>(xm, static_cast<const uint8_t*>(W.data), W.scale, ym, mb, W.N, W.K);
             else              gemv_mxfp4_tc_kernel<false, true><<<(W.N + 31) / 32, 128, 0, stream>>>(xm, static_cast<const uint8_t*>(W.data), W.scale, ym, mb, W.N, W.K);
         }
     }

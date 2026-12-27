@@ -503,7 +503,10 @@ void run_unix_socket_server(nc::NemoChonkEngine& engine, const std::string& sock
                              << ",\"mtp_cycles\":" << stats.mtp_cycles
                              << ",\"mtp_drafted\":" << stats.mtp_drafted
                              << ",\"mtp_accepted\":" << stats.mtp_accepted
-                             << ",\"copy_draft_accepted\":" << stats.copy_draft_accepted << "}\n";
+                             << ",\"copy_draft_accepted\":" << stats.copy_draft_accepted
+                             << ",\"copy_draft_proposed\":" << stats.copy_draft_proposed
+                             << ",\"copy_len_prop\":[" << stats.copy_len_prop[0] << "," << stats.copy_len_prop[1] << "," << stats.copy_len_prop[2] << "," << stats.copy_len_prop[3] << "]"
+                             << ",\"copy_len_acc\":[" << stats.copy_len_acc[0] << "," << stats.copy_len_acc[1] << "," << stats.copy_len_acc[2] << "," << stats.copy_len_acc[3] << "]}\n";
                         std::string s = done.str();
                         async_writer.enqueue(conn, s.data(), s.size(), true);
                     };
@@ -525,7 +528,10 @@ void run_unix_socket_server(nc::NemoChonkEngine& engine, const std::string& sock
                              << ",\"mtp_cycles\":" << stats.mtp_cycles
                              << ",\"mtp_drafted\":" << stats.mtp_drafted
                              << ",\"mtp_accepted\":" << stats.mtp_accepted
-                             << ",\"copy_draft_accepted\":" << stats.copy_draft_accepted << "}\n";
+                             << ",\"copy_draft_accepted\":" << stats.copy_draft_accepted
+                             << ",\"copy_draft_proposed\":" << stats.copy_draft_proposed
+                             << ",\"copy_len_prop\":[" << stats.copy_len_prop[0] << "," << stats.copy_len_prop[1] << "," << stats.copy_len_prop[2] << "," << stats.copy_len_prop[3] << "]"
+                             << ",\"copy_len_acc\":[" << stats.copy_len_acc[0] << "," << stats.copy_len_acc[1] << "," << stats.copy_len_acc[2] << "," << stats.copy_len_acc[3] << "]}\n";
                         send_all(cli, done.str());
                         close(cli);
                     };
@@ -545,10 +551,14 @@ void run_unix_socket_server(nc::NemoChonkEngine& engine, const std::string& sock
 
 void print_usage(const char* prog) {
     std::printf(
-        "NemoChonk-Nano-95B-A7B-Preview Custom SM120/SM121 CUDA Engine\n"
+        "NemoChonk-Nano / NemoChonk-Flash Custom SM120/SM121 CUDA Engine\n"
         "Usage: %s --model-dir <path> [options]\n\n"
         "Options:\n"
         "  --model-dir <path>      Directory containing consolidated-*.safetensors & params.json\n"
+        "  --tp <N>                Tensor-parallel world size: 1 (default), 2, or 4\n"
+        "  --rank <R>              Tensor-parallel rank in 0..tp-1 (default: 0)\n"
+        "  --master <IP>           Rank-0 bootstrap master IP (default: 127.0.0.1)\n"
+        "  --master-port <P>       Rank-0 bootstrap TCP port (default: 29591)\n"
         "  --pca-sidecar <path>    Optional PCA-64 draft LM head sidecar (from scripts/build_pca_head.py)\n"
         "  --gdp-quant <mode>      GDP projection precision: bf16 | mxfp8 (default) | mxfp4\n"
         "  --lm-head-quant <mode>  LM head precision: bf16 | mxfp8 (default)\n"
@@ -558,7 +568,7 @@ void print_usage(const char* prog) {
         "  --slots <N>             Max concurrent sequence slots (default: 4)\n"
         "  --mtp <0..3>            MTP speculative tokens per cycle (default: 3)\n"
         "  --no-overlap            Disable dual-stream Shortcut MoE overlap\n"
-        "  --serve-socket <path>   Run persistent Unix-domain NDJSON IPC daemon\n"
+        "  --serve-socket <path>   Run persistent Unix-domain NDJSON IPC daemon (rank 0)\n"
         "  --prompt-ids <csv>      Run single CLI generation from comma-separated token IDs\n"
         "  --bench [prompt_len]    Run synthetic prefill + decode + MTP throughput benchmark\n"
         "  --max-tokens <N>        Tokens to generate (default: 128)\n"
@@ -578,6 +588,11 @@ int main(int argc, char** argv) {
     bool run_bench = false;
     int bench_prompt_len = 2048;
 
+    if (const char* e = std::getenv("NC_TP_WORLD"))       rt.tp_world       = std::atoi(e);
+    if (const char* e = std::getenv("NC_TP_RANK"))        rt.tp_rank        = std::atoi(e);
+    if (const char* e = std::getenv("NC_TP_MASTER"))      rt.tp_master      = e;
+    if (const char* e = std::getenv("NC_TP_MASTER_PORT")) rt.tp_master_port = std::atoi(e);
+
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
         auto next_arg = [&]() -> std::string {
@@ -585,6 +600,10 @@ int main(int argc, char** argv) {
             return argv[++i];
         };
         if (a == "--model-dir")           rt.model_dir = next_arg();
+        else if (a == "--tp")             rt.tp_world = std::stoi(next_arg());
+        else if (a == "--rank")           rt.tp_rank = std::stoi(next_arg());
+        else if (a == "--master")         rt.tp_master = next_arg();
+        else if (a == "--master-port")    rt.tp_master_port = std::stoi(next_arg());
         else if (a == "--pca-sidecar")    rt.pca_sidecar_path = next_arg();
         else if (a == "--gdp-quant")      rt.gdp_quant = parse_quant(next_arg());
         else if (a == "--lm-head-quant")  rt.lm_head_quant = parse_quant(next_arg());
@@ -619,6 +638,11 @@ int main(int argc, char** argv) {
     if (!engine.init(rt)) {
         std::fprintf(stderr, "[error] Engine initialization failed.\n");
         return 1;
+    }
+
+    if (rt.tp_world > 1 && rt.tp_rank > 0) {
+        engine.run_tp_worker_loop();
+        return 0;
     }
 
     if (!sock_path.empty()) {

@@ -485,6 +485,22 @@ def make_handler(
                             tok = int(ev["token"])
                             if tok == tokenizer.eos_id:
                                 continue
+                            if utf8_pending and tok < tokenizer.num_special:
+                                leftover = tokenizer.decode_ids(utf8_pending, skip_special=False)
+                                utf8_pending.clear()
+                                if leftover:
+                                    if in_tool_calls:
+                                        tool_buf += leftover
+                                    else:
+                                        delta = {"reasoning": leftover} if in_think else {"content": leftover}
+                                        rem_chunk = {
+                                            "id": req_id,
+                                            "object": "chat.completion.chunk",
+                                            "created": created,
+                                            "model": model_name,
+                                            "choices": [{"index": 0, "delta": delta, "finish_reason": None}],
+                                        }
+                                        sse_buf += f"data: {json.dumps(rem_chunk)}\n\n".encode("utf-8")
                             if utf8_pending:
                                 utf8_pending.append(tok)
                                 piece = tokenizer.decode_ids(utf8_pending, skip_special=False)
@@ -532,16 +548,19 @@ def make_handler(
                             if utf8_pending:
                                 leftover = tokenizer.decode_ids(utf8_pending, skip_special=False)
                                 utf8_pending.clear()
-                                if leftover and not in_tool_calls:
-                                    delta = {"reasoning": leftover} if in_think else {"content": leftover}
-                                    rem_chunk = {
-                                        "id": req_id,
-                                        "object": "chat.completion.chunk",
-                                        "created": created,
-                                        "model": model_name,
-                                        "choices": [{"index": 0, "delta": delta, "finish_reason": None}],
-                                    }
-                                    sse_buf += f"data: {json.dumps(rem_chunk)}\n\n".encode("utf-8")
+                                if leftover:
+                                    if in_tool_calls:
+                                        tool_buf += leftover
+                                    else:
+                                        delta = {"reasoning": leftover} if in_think else {"content": leftover}
+                                        rem_chunk = {
+                                            "id": req_id,
+                                            "object": "chat.completion.chunk",
+                                            "created": created,
+                                            "model": model_name,
+                                            "choices": [{"index": 0, "delta": delta, "finish_reason": None}],
+                                        }
+                                        sse_buf += f"data: {json.dumps(rem_chunk)}\n\n".encode("utf-8")
                             if sse_buf:
                                 self.wfile.write(sse_buf)
                                 sse_buf.clear()
@@ -646,6 +665,9 @@ def make_handler(
                             "mtp_accepted": stats.get("mtp_accepted", 0),
                             "cached_tokens": c_toks,
                             "copy_draft_accepted": stats.get("copy_draft_accepted", 0),
+                            "copy_draft_proposed": stats.get("copy_draft_proposed", 0),
+                            "copy_len_prop": stats.get("copy_len_prop", [0, 0, 0, 0]),
+                            "copy_len_acc": stats.get("copy_len_acc", [0, 0, 0, 0]),
                             "prefill_ms": stats.get("prefill_ms", 0.0),
                             "decode_ms": stats.get("decode_ms", 0.0),
                         },

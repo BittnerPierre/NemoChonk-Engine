@@ -32,6 +32,9 @@ void launch_wide_read_rmsnorm(
 
 // Fused wide-residual write (with optional extra_update for routed+shared)
 // + simultaneous read of 1 or 2 targets (e.g., next mixer + next shortcut_moe) + RMSNorm!
+void set_wide_residual_vec4_opt(bool enable);
+void set_rdma_wide_vec4_opt(bool enable);
+
 void launch_wide_write_dual_read_rmsnorm(
     __nv_bfloat16* wide_streams,            // [T, 3, D] (updated in-place)
     const __nv_bfloat16* update,            // [T, D] (required)
@@ -182,6 +185,38 @@ void launch_linear(
     bool accumulate_y,
     cudaStream_t stream);
 
+// Bitwise-exact non-split-K BF16 decode GEMV (M <= 32, K % 16 == 0) for output-sharded
+// weights (e.g. routed_down_proj N=384) so K-reduction matches full N=1536 identically!
+void launch_linear_bf16_nosplitk(
+    const __nv_bfloat16* X,
+    const LinearWeight& W,
+    __nv_bfloat16* Y,
+    int M,
+    cudaStream_t stream);
+
+// Round 5 Decode Roofline: Fused Dual K-Cooperative BF16 GEMV (router_gate [N_gate x K] -> FP32
+// + routed_down_proj [N_down x K] -> BF16 in ONE single 512-CTA kernel, bit-exact to separate kernels!)
+void launch_linear_bf16_dual_kcoop(
+    const __nv_bfloat16* X,
+    const __nv_bfloat16* W_gate,
+    float* Y_gate_f32,
+    int N_gate,
+    const __nv_bfloat16* W_down,
+    __nv_bfloat16* Y_down_bf16,
+    int N_down,
+    int M, int K,
+    cudaStream_t stream);
+
+// Strictly lossless K-sliced BF16 cuBLAS GEMM accumulating (beta=1.0) into Y[M, N].
+// Used on Flash TP=4 prefill to K-shard routed_up_proj (K_full=1536, K_slice=384) directly
+// into shared_out before its mandatory AllReduce (4x less FLOPs, 0 extra RDMA bytes!).
+void launch_linear_bf16_kslice_accum(
+    const __nv_bfloat16* X,
+    const __nv_bfloat16* W,
+    __nv_bfloat16* Y,
+    int M, int N, int K_full, int k_offset, int K_slice,
+    cudaStream_t stream);
+
 // Round 3 Bet 1B: Native Blackwell cuBLASLt MXFP8 (VEC32_UE8M0, exact-M, 128x4 tiled scales)
 inline size_t mxfp8_lt_scale_bytes(int outer, int K) {
     return ((static_cast<size_t>(outer) + 127ULL) / 128ULL) * static_cast<size_t>(K / 128) * 512ULL;
@@ -250,9 +285,246 @@ void launch_cublas_bf16_gemm(
 // FP32 output linear (used for MoE router gate [512, 3072] and FP32 LM head logits!)
 void launch_linear_f32_out(
     const __nv_bfloat16* X, // [M, K]
-    const LinearWeight& W,  // [N, K] (BF16 or MXFP8)
+    const LinearWeight& W,  // [N, K] (BF16, MXFP8, MXFP4, INT4, or FITQ2)
     float* Y_f32,           // [M, N]
     int M,
+    cudaStream_t stream);
+
+// ============================================================================
+// 2B. Native FITQ 2.0 Kernels (src/kernels/fitq_kernels.cu)
+// ============================================================================
+void warmup_fitq_workspace();
+
+void launch_fitq_dequant_unrotate_rows(
+    const LinearWeight& W,  // FITQ2 weight with rot_out == 1 (e.g. output.weight)
+    int n0, int nr,
+    __nv_bfloat16* dst_bf16,
+    cudaStream_t stream);
+
+void launch_fitq_build_fq6_u8_shadow(
+    const LinearWeight& W,  // FITQ2 FQ6 weight [N, K]
+    uint8_t* dst_u8,        // [N, K] row-contiguous uint8_t r_i in [0, 240]
+    cudaStream_t stream);
+
+void launch_fitq_expand_optc_s8(
+    const LinearWeight& W,  // FITQ2 weight [N, K] (N % 128 == 0, K % 128 == 0)
+    uint4* dst_optc,        // [N/128, K/64, 512] uint4 (exact N*K bytes)
+    cudaStream_t stream);
+
+// Round 17: Expand a K-column slice [k_off, k_off + k_slice) (both multiples of 128) into contiguous Option-C INT8!
+void launch_fitq_expand_optc_s8_kslice(
+    const LinearWeight& W,  // FITQ2 weight [N, K_full]
+    uint4* dst_optc,        // [N/128, k_slice/64, 512] uint4 (exact N*k_slice bytes)
+    int k_off, int k_slice,
+    cudaStream_t stream);
+
+void launch_fitq_linear_preexpanded(
+    const __nv_bfloat16* X,
+    const LinearWeight& W,
+    const uint4* W_optc,    // Pre-expanded Option-C INT8 buffer (resident or transient scratch_.w_dequant)
+    __nv_bfloat16* Y,
+    int M,
+    bool accumulate_y,
+    cudaStream_t stream);
+
+// Round 20 Bet 1: Dispatch FITQ2 prefill GEMM directly from pre-quantized A8 (A_q, A_scale, A_sum)
+void launch_fitq_linear_prequant(
+    const uint32_t* A_q,
+    const float* A_scale,
+    const float* A_sum,
+    const LinearWeight& W,
+    const uint4* W_optc,
+    __nv_bfloat16* Y,
+    int M,
+    bool accumulate_y,
+    cudaStream_t stream);
+
+void launch_fitq_pca_rerank(
+    const __nv_bfloat16* h_sub,
+    const LinearWeight& lm_head,
+    const int32_t* short_ids,
+    float* short_logits,
+    int B_d, int K_short,
+    cudaStream_t stream);
+
+void launch_fitq_linear(
+    const __nv_bfloat16* X,
+    const LinearWeight& W,
+    __nv_bfloat16* Y,
+    __nv_bfloat16* scratch_w_bf16,
+    size_t scratch_bytes,
+    int M,
+    bool accumulate_y,
+    cudaStream_t stream);
+
+void launch_fitq_linear_f32_out(
+    const __nv_bfloat16* X,
+    const LinearWeight& W,
+    float* Y_f32,
+    int M,
+    cudaStream_t stream);
+
+// Fused decode FFN pair (M <= 32): X -> W1(fq5) -> WHT -> clamped_relu2 -> WHT -> A8 -> W2(fq5) -> WHT -> Y
+// Eliminates clamped_relu2 + intermediate rot_quant_a8 launches and ffn_inter BF16 global roundtrips!
+void launch_fitq_ffn_pair(
+    const __nv_bfloat16* X,
+    const LinearWeight& W1,
+    const LinearWeight& W2,
+    __nv_bfloat16* Y,
+    int M,
+    float clamp_scale,
+    cudaStream_t stream,
+    void* optc_scratch = nullptr,
+    size_t optc_scratch_bytes = 0);
+
+// Round 17: Expose stream workspace A8 buffers + pre-quantized FFN pair launcher for fused AR+Wide+RMSNorm->A8!
+void get_fitq_a8_buffers(
+    cudaStream_t stream,
+    uint32_t*& a8_q,
+    float*& a8_scale,
+    float*& a8_sum,
+    float*& a8_sum2);
+
+void launch_fitq_ffn_pair_prequant(
+    const LinearWeight& W1,
+    const LinearWeight& W2,
+    __nv_bfloat16* Y,
+    int M,
+    float clamp_scale,
+    cudaStream_t stream);
+
+// Round 14 Bet 2 (+ Round 31 Bet 2b lazy write_streams): Fused Prefill Wide-Residual Write + Read1 RMSNorm -> FITQ2 A8 -> FFN Pair (W1 + W2)!
+void launch_fitq_wide_write_read_rmsnorm_ffn_pair(
+    __nv_bfloat16* wide_streams,
+    const __nv_bfloat16* update,
+    const __nv_bfloat16* write_logit,
+    const __nv_bfloat16* retention_logit,
+    float max_forget,
+    const __nv_bfloat16* read1_logit,
+    const __nv_bfloat16* norm1_weight,
+    int num_streams,
+    float eps,
+    const LinearWeight& W1,
+    const LinearWeight& W2,
+    __nv_bfloat16* Y,
+    int M,
+    float clamp_scale,
+    cudaStream_t stream,
+    void* optc_scratch = nullptr,
+    size_t optc_scratch_bytes = 0,
+    bool write_streams = true);
+
+// Round 31 Bet 2a + 2b: Fused Wide-Residual (optional lazy u1 + u2 + extra_update) + Dual RMSNorm ->
+// optional BF16 out1 (for L2-hot small aux BF16 GEMM) + FITQ2 A8 (in stream's FitqStreamWorkspace) + optional BF16 out2!
+void launch_fitq_get_pf_a8_ptrs(
+    cudaStream_t stream,
+    int K, int max_m,
+    uint32_t*& out_aq,
+    float*& out_asc,
+    float*& out_asum,
+    int& out_max_chunk);
+
+void launch_fitq_wide_write_dual_read_rmsnorm_a8(
+    __nv_bfloat16* wide_streams,
+    const __nv_bfloat16* u1,               // nullable (Round 31 Bet 2b lazy mixer_out flush)
+    const __nv_bfloat16* w1_logit,
+    const __nv_bfloat16* ret1_logit,
+    const __nv_bfloat16* u2,               // required (shared_out / mixer_out)
+    const __nv_bfloat16* extra_u2,         // nullable (routed_out)
+    const __nv_bfloat16* w2_logit,
+    const __nv_bfloat16* ret2_logit,
+    float max_forget,
+    const __nv_bfloat16* read1_logit,      // nullable -> skip read1 & A8
+    const __nv_bfloat16* norm1_weight,
+    const uint32_t* sign_in_a8,
+    uint32_t* A_q,
+    float* A_scale,
+    float* A_sum,                          // nullable (only needed for FQ5 code==2)
+    __nv_bfloat16* out1_bf16,              // nullable (L2-hot BF16 normed_a tile)
+    const __nv_bfloat16* read2_logit,      // nullable -> skip read2
+    const __nv_bfloat16* norm2_weight,
+    __nv_bfloat16* out2_normed,
+    int M, int D, int num_streams, float eps,
+    cudaStream_t stream);
+
+// Fused GDP Gated-RMSNorm -> sign_in + WHT-128 + A8 -> FITQ2 linear (Decode & Prefill!)
+void launch_fitq_gdp_gated_rmsnorm_linear(
+    const __nv_bfloat16* x,
+    const __nv_bfloat16* gate,
+    int gate_stride,
+    const __nv_bfloat16* norm_weight,
+    int n_heads, int head_dim, float eps,
+    const LinearWeight& W,
+    __nv_bfloat16* Y,
+    int M,
+    cudaStream_t stream,
+    void* optc_scratch = nullptr,
+    size_t optc_scratch_bytes = 0);
+
+// Fused RMSNorm -> sign_in + WHT-128 + A8 -> FITQ2 linear (Decode & Prefill, e.g. routed_norm + routed_up!)
+void launch_fitq_rmsnorm_linear(
+    const __nv_bfloat16* x,
+    const __nv_bfloat16* norm_weight,
+    float eps,
+    const LinearWeight& W,
+    __nv_bfloat16* Y,
+    int M,
+    cudaStream_t stream,
+    void* optc_scratch = nullptr,
+    size_t optc_scratch_bytes = 0);
+
+// Round 17 + R24 Bet 5: K-sliced RMSNorm -> A8 -> Option-C K128 FITQ2 linear (accumulate_y=true or overwrite false)
+void launch_fitq_rmsnorm_linear_kslice_accum(
+    const __nv_bfloat16* x,          // [M, K_full]
+    const __nv_bfloat16* norm_weight,// [K_full]
+    float eps,
+    const LinearWeight& W,           // Full [N, K_full] weight (uses fitq_sign_in, fitq_s_row, fitq_sign_out)
+    const uint4* W_optc_kslice,      // Pre-expanded K-slice [N/128, k_slice/64, 512]
+    __nv_bfloat16* Y_accum,          // [M, N] accumulated in-place or overwritten
+    int M,
+    int k_off, int k_slice,
+    cudaStream_t stream,
+    bool accumulate_y = true);
+
+// Fused Decode Dual BF16 gate + FITQ2 routed_down (single launch, saturated waves, fused WHT-128!)
+void launch_fitq_dual_gate_down(
+    const __nv_bfloat16* X,
+    const __nv_bfloat16* W_gate_bf16,
+    float* Y_gate_f32,
+    int N_gate,
+    const LinearWeight& W_down,
+    __nv_bfloat16* Y_down_bf16,
+    int M,
+    cudaStream_t stream);
+
+void launch_moe_fitq2_latent(
+    const __nv_bfloat16* x_latent,
+    const int32_t* topk_ids,
+    const float* topk_weights,
+    const MoeRoutedWeights& experts,
+    __nv_bfloat16* inter_scratch,
+    float* out_accum_f32,
+    __nv_bfloat16* out_latent,
+    int T,
+    float clamp_scale,
+    cudaStream_t stream,
+    __nv_bfloat16* x_grouped_scratch,
+    __nv_bfloat16* o_grouped_scratch,
+    int32_t* gather_idx_scratch,
+    float* gather_wt_scratch,
+    bool skip_f32_to_bf16 = false,
+    bool* out_deferred_og10 = nullptr);
+
+// Round 27 Prefill Bet 4: Persistent 1-warp/token SM-capped og10 reduce (0 barriers, 0 SMEM, 0 bit diffs)
+// so reduce_og10 + RS_moe_lat on rdma_stream_ overlap with shared_w1+w2 on moe_stream_.
+void launch_moe_fitq2_reduce_og10(
+    const void* o_grouped_scratch,
+    const int32_t* tok_to_slot,
+    const int32_t* topk_ids,
+    const MoeRoutedWeights& experts,
+    __nv_bfloat16* out_latent,
+    int T,
+    int persist_grid,
     cudaStream_t stream);
 
 // ============================================================================
@@ -275,34 +547,39 @@ void launch_gdp_causal_conv1d_silu(
 // Handles single-token decode (T=1), speculative verify (T=2..4 with per-step snapshots), AND prefill (any T).
 // Keeps [V=64, K=128] FP32 state per head in registers across all 3 Householder updates per token!
 void warmup_gdp_wy_workspace();
+void set_gdp_wy_persist_default(bool enable);
 
 // Round 5 Bet 1: Fused causal_conv1d_silu -> gdp_wy_prep_chunk16 + scan + 66-CTA conv_state epilogue!
 // Eliminates 8.474 GB/4K DRAM round-trip of gdp_qkv_conv (0 bit diffs vs unfused conv + WY!).
 void launch_gdp_fused_conv_wy(
-    const __nv_bfloat16* qkv_in,     // [T, in_row_stride] (18432)
+    const __nv_bfloat16* qkv_in,     // [T, in_row_stride]
     int in_row_stride,
-    const __nv_bfloat16* conv_w,     // [16896, 4]
-    __nv_bfloat16* conv_state,       // [16896, 3] (read-only during WY, updated by epilogue)
-    const __nv_bfloat16* decay_beta, // [T, 96]
-    const __nv_bfloat16* A_log,      // [24]
-    const __nv_bfloat16* dt_bias,    // [24]
-    float* ssm_state,                // [24, 64, 128]
-    __nv_bfloat16* out,              // [T, 1536]
+    const __nv_bfloat16* conv_w,     // [conv_dim, 4]
+    __nv_bfloat16* conv_state,       // [conv_dim, 3] (read-only during WY, updated by epilogue)
+    const __nv_bfloat16* decay_beta, // [T, n_heads * 4]
+    const __nv_bfloat16* A_log,      // [n_heads]
+    const __nv_bfloat16* dt_bias,    // [n_heads]
+    float* ssm_state,                // [n_heads, 64, 128]
+    __nv_bfloat16* out,              // [T, n_heads * 64]
     int T,
     cudaStream_t stream,
     int macro_chunks_override = 0,
-    int persist_l2_override   = -1); // -1 = auto, 0 = off, 1 = on
+    int persist_l2_override   = -1,  // -1 = auto, 0 = off, 1 = on
+    int n_heads               = 24,
+    float decay_lower_bound   = -1e9f);
 
 void launch_gdp_householder3_recurrent(
-    const __nv_bfloat16* qkv_conv,     // [T, 16896] = [q(3072) | k(9216) | v(4608)]
-    const __nv_bfloat16* decay_beta,   // [T, 96]    = [decay(24) | beta(72)]
-    const __nv_bfloat16* A_log,        // [24]
-    const __nv_bfloat16* dt_bias,      // [24]
-    float* ssm_state,                  // [24, 64, 128] FP32 (in/out)
-    float* ssm_snapshots,              // nullable: [T, 24, 64, 128] FP32 for MTP verify rollback
-    __nv_bfloat16* out,                // [T, 1536] = [T, 24, 64]
+    const __nv_bfloat16* qkv_conv,     // [T, conv_dim] = [q | k | v]
+    const __nv_bfloat16* decay_beta,   // [T, n_heads * 4]
+    const __nv_bfloat16* A_log,        // [n_heads]
+    const __nv_bfloat16* dt_bias,      // [n_heads]
+    float* ssm_state,                  // [n_heads, 64, 128] FP32 (in/out)
+    float* ssm_snapshots,              // nullable: [T, n_heads, 64, 128] FP32 for MTP verify rollback
+    __nv_bfloat16* out,                // [T, n_heads * 64]
     int T,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    int n_heads = 24,
+    float decay_lower_bound = -1e9f);
 
 // Round 3 Bet 2A/2B: Explicit WY variant launcher for bitwise parity & A/B microbenchmarking
 void launch_gdp_householder3_wy_explicit(
@@ -373,43 +650,49 @@ void launch_gdp_commit_snapshot(
 struct GdpRingLaneBatch {
     static constexpr int MAX_LANES = 32;
     int num_lanes;
+    int n_gdp_layers = 32;
+    int n_gdp_heads  = 24;
+    int conv_dim     = SequenceState::CONV_DIM;
+    float decay_lower_bound = -1e9f;
     int row0[MAX_LANES];
     int rows[MAX_LANES];
     int committed_buf[MAX_LANES];      // 0..4 (for conv_ring)
     int write_ring[MAX_LANES];         // 1 = speculative (anchor after t=0 + B1 replay t=1..T-1); 0 = in-place
     int pending_tau[MAX_LANES];        // 0..3 accepted spec rows pending replay from read_bank before t=0
     int read_bank[MAX_LANES];          // 0 or 1 (write_bank = read_bank ^ 1)
-    __nv_bfloat16* conv_ring[MAX_LANES];  // [5, 32, CONV_LAYER_ELEMS]
-    float*         ssm_anchor[MAX_LANES]; // [32, SSM_LAYER_ELEMS] (1 canonical slab/slot)
-    float*         ssm_replay[MAX_LANES]; // [2, 3, 32, SSM_REPLAY_LAYER_FLOATS] (2 ping-pong B1 banks)
+    __nv_bfloat16* conv_ring[MAX_LANES];  // [5, n_gdp_layers, conv_layer_elems]
+    float*         ssm_anchor[MAX_LANES]; // [n_gdp_layers, ssm_layer_elems]
+    float*         ssm_replay[MAX_LANES]; // [2, 3, n_gdp_layers, ssm_replay_layer_floats]
 };
 
-// Flush pending_tau (1..3) B1 replay records across all 32 GDP layers into canonical ssm_anchor!
+// Flush pending_tau (1..3) B1 replay records across all GDP layers into canonical ssm_anchor!
 void launch_gdp_flush_pending_ssm(
     float* ssm_anchor,
     const float* ssm_replay,
     int read_bank,
     int pending_tau,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    int n_heads = 24,
+    int n_gdp_layers = 32);
 
 void launch_gdp_causal_conv1d_silu_lanes(
     const __nv_bfloat16* qkv_in, // [total_rows, in_row_stride]
     int in_row_stride,
-    const __nv_bfloat16* conv_w, // [16896, 4]
+    const __nv_bfloat16* conv_w, // [conv_dim, 4]
     const GdpRingLaneBatch& batch,
     int gdp_idx,
-    __nv_bfloat16* qkv_out,      // [total_rows, 16896]
+    __nv_bfloat16* qkv_out,      // [total_rows, conv_dim]
     int conv_dim,
     cudaStream_t stream);
 
 void launch_gdp_householder3_recurrent_lanes(
-    const __nv_bfloat16* qkv_conv,   // [total_rows, 16896]
-    const __nv_bfloat16* decay_beta, // [total_rows, 96]
-    const __nv_bfloat16* A_log,      // [24]
-    const __nv_bfloat16* dt_bias,    // [24]
+    const __nv_bfloat16* qkv_conv,   // [total_rows, conv_dim]
+    const __nv_bfloat16* decay_beta, // [total_rows, n_heads * 4]
+    const __nv_bfloat16* A_log,      // [n_heads]
+    const __nv_bfloat16* dt_bias,    // [n_heads]
     const GdpRingLaneBatch& batch,
     int gdp_idx,
-    __nv_bfloat16* out,              // [total_rows, 1536]
+    __nv_bfloat16* out,              // [total_rows, n_heads * 64]
     cudaStream_t stream);
 
 // Round 4 Parallel Track P-B: Device-resident descriptor overloads for CUDA Graph capture!
@@ -433,43 +716,67 @@ void launch_gdp_householder3_recurrent_lanes_dev(
     int num_lanes,
     int gdp_idx,
     __nv_bfloat16* out,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    int n_heads = 24);
 
 // ============================================================================
 // 4. DSA Lightning Indexer + FP8 Sparse MQA (src/kernels/sparse_mqa_kernels.cu)
 // ============================================================================
+void set_smqa_fitq2_r13_opt(bool enable);
+void set_gdp_wy_prep_v2_h10(bool enable);
+void set_gdp_wy_prep_v2_opt_override(int mode); // Round 21 Bet 2a: -1=env(default on), 0=off, 1=on
+void set_fitq_moe_m64(bool enable);
+void set_fitq_moe_m64_l2_mode(int mode);
+void set_fitq_moe_og10(bool enable); // Round 24 Bet 3: planar pre-WHT 10-bit o_grouped (FITQ2 TP=4)
+void set_fitq_ws_max_rows(int max_rows); // call before the first FITQ2 launch
+void set_fitq_optc_256x128_override(int mode); // -1=auto/env, 0=force 128x128, 1=force 256x128
+void set_fitq_optc_256x128_tail_override(int mode); // -1=auto/env, 0=legacy, 1=width_m=5 + dead-mp skip
+void set_fitq_moe_m64_ldsm_override(int w1_mode, int w2_mode); // Round 26 Bet 1: -1=auto/env, 0=legacy, 1=1x8 3-stage LDSM
 
 // Quantize indexer K [T, 128] (after k_norm) into FP8 cache [start_pos..start_pos+T-1] (132 B/tok)
 // and quantize indexer Q [T, 4, 128] into FP8 + combined weights [T, 4]
 void launch_dsa_indexer_prep_and_cache(
-    const __nv_bfloat16* q_raw,       // [T, 512] -> [T, 4, 128]
+    const __nv_bfloat16* q_raw,       // [T, dsa_n_heads * 128]
     const __nv_bfloat16* k_normed,    // [T, 128]
-    const __nv_bfloat16* weights_raw, // [T, 4] (strided by kw_stride)
+    const __nv_bfloat16* weights_raw, // [T, dsa_n_heads] (strided by kw_stride)
     int weights_stride,
-    uint8_t* q_fp8_out,               // [T, 4, 128]
-    float* weights_out,               // [T, 4]
+    uint8_t* q_fp8_out,               // [T, dsa_n_heads, 128]
+    float* weights_out,               // [T, dsa_n_heads]
     uint8_t* idx_k_cache,             // [max_seq_len, 132] or paged pool layer base
     int T, int start_pos,
     cudaStream_t stream,
-    const uint32_t* page_table = nullptr);
+    const uint32_t* page_table = nullptr,
+    int dsa_n_heads = 4);
+
+// Round 7 Bet B: Quantize ONLY indexer Q [T, dsa_n_heads, 128] -> FP8 + scaled weights (K cache already written)
+void launch_dsa_indexer_prep_q_only(
+    const __nv_bfloat16* q_raw,       // [T, dsa_n_heads * 128]
+    const __nv_bfloat16* weights_raw, // [T, dsa_n_heads] (strided by kw_stride)
+    int weights_stride,
+    uint8_t* q_fp8_out,               // [T, dsa_n_heads, 128]
+    float* weights_out,               // [T, dsa_n_heads]
+    int T,
+    cudaStream_t stream,
+    int dsa_n_heads = 8);
 
 // Score all causal keys j <= start_pos + t using FP8 ReLU indexer and select Top-2048 indices!
 // When total_len <= topk, writes 0..pos directly (zero wasted scan!).
 void launch_dsa_indexer_score_topk(
-    const uint8_t* q_fp8,       // [T, 4, 128]
-    const float* weights,       // [T, 4]
+    const uint8_t* q_fp8,       // [T, dsa_n_heads, 128]
+    const float* weights,       // [T, dsa_n_heads]
     const uint8_t* idx_k_cache, // [max_seq_len, 132] or paged pool layer base
     float* score_scratch,       // [T, max_seq_len] (used only when total_len > topk)
     int32_t* topk_indices,      // [T, 2048] (-1 padded)
     int T, int start_pos, int topk, int max_seq_len,
     cudaStream_t stream,
-    const uint32_t* page_table = nullptr);
+    const uint32_t* page_table = nullptr,
+    int dsa_n_heads = 4);
 
 // Round 6 Frontier 2A + Round 7 Paged KV: Persistent-K Native FP8 TC DSA Scorer + Certified Streaming Top-2048 Prefill!
 // Uses 52 MiB context-independent arena (up to 1M ctx) + scratch_.idx_scores (64 MiB) for pilot/repair.
 void launch_dsa_indexer_score_topk_prefill(
-    const uint8_t* q_fp8,       // [T, 4, 128] FP8 E4M3
-    const float* weights,       // [T, 4] FP32
+    const uint8_t* q_fp8,       // [T, dsa_n_heads, 128] FP8 E4M3
+    const float* weights,       // [T, dsa_n_heads] FP32
     const uint8_t* idx_k_cache, // planar IndexPage (flat or paged pool layer base)
     float* score_scratch,       // >= 32 MiB scratch (reused for Stage A pilot & rare exact repair)
     int64_t score_cap_floats,   // total float capacity of score_scratch
@@ -478,7 +785,8 @@ void launch_dsa_indexer_score_topk_prefill(
     cudaStream_t stream,
     bool use_native_fp8 = true,
     int force_bad_tau_mode = 0, // 0=normal, 1=force underflow repair test, 2=force overflow repair test
-    const uint32_t* page_table = nullptr);
+    const uint32_t* page_table = nullptr,
+    int dsa_n_heads = 4);
 
 // Write K [T, 256] and V [T, 256] into exact 528-byte FP8 Sparse MQA cache rows!
 void launch_sparse_mqa_write_fp8_kv(
@@ -488,13 +796,26 @@ void launch_sparse_mqa_write_fp8_kv(
     cudaStream_t stream,
     const uint32_t* page_table = nullptr);
 
-// Sparse MQA forward: 16 Q heads, 1 FP8 KV head, head_dim=256, NoPE, scale=1/16, Top-2048 selected rows
+// Sparse MQA forward: n_heads Q heads, 1 FP8 KV head, head_dim=256, NoPE, scale=1/16, Top-2048 selected rows
 void launch_sparse_mqa_fp8_attn(
-    const __nv_bfloat16* qkv,      // [T, 4608] -> Q at +0 [T, 16, 256]
+    const __nv_bfloat16* qkv,      // [T, n_heads*256 + 512] -> Q at +0 [T, n_heads, 256]
     const uint8_t* kv_cache,       // [max_seq_len, 528] or paged pool layer base
     const int32_t* topk_indices,   // [T, 2048]
-    __nv_bfloat16* out,            // [T, 4096]
+    __nv_bfloat16* out,            // [T, n_heads*256]
     int T, int start_pos, int topk,
+    cudaStream_t stream,
+    const uint32_t* page_table = nullptr,
+    int n_heads = 16);
+
+// Round 20 Bet 3: 32-head Query-Parallel SMQA attention on compact RDMA owner rows
+void set_smqa_h32_a2_override(int mode); // Round 21 Bet 2b: -1=env(default on), 0=off, 1=on
+void launch_sparse_mqa_fp8_attn_h32_owned(
+    const __nv_bfloat16* qkv_owned,    // [T_own, 32*256 + 512]
+    const uint8_t* kv_cache,
+    const int32_t* topk_indices_owned, // [T_own, topk]
+    __nv_bfloat16* out_owned,          // [T_own, 32*256]
+    int T_own, int T_full, int start_pos, int topk,
+    int rank, int n_full_macros, int q_tail,
     cudaStream_t stream,
     const uint32_t* page_table = nullptr);
 
@@ -514,14 +835,15 @@ struct SmqaLaneBatch {
     const uint32_t* page_table[MAX_LANES]; // nullptr (flat) OR device [table_stride] table (paged)
 };
 
-// Round 7 Frontier 1: Single-launch 9-layer COW physical page clone (1.45 MiB in ~6 us!)
+// Round 7 Frontier 1: Single-launch multi-layer COW physical page clone (9L Nano / 13L Flash)
 void launch_kv_idx_copy_page(
     uint8_t* kv_base,
     uint8_t* idx_base,
     int page_capacity,
     uint32_t src_phys,
     uint32_t dst_phys,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    int num_layers = 9);
 
 // Write ONLY indexer K [T, 128] into FP8 idx_k_cache (used by cache-only MTP prefill & catch-up!)
 void launch_dsa_indexer_cache_k_only(
@@ -554,32 +876,35 @@ void launch_sparse_mqa_write_fp8_kv_strided_lanes(
     cudaStream_t stream);
 
 void launch_dsa_indexer_prep_and_cache_lanes(
-    const __nv_bfloat16* q_raw,       // [total_rows, 512]
+    const __nv_bfloat16* q_raw,       // [total_rows, dsa_n_heads * 128]
     const __nv_bfloat16* k_normed,    // [total_rows, 128]
     const __nv_bfloat16* weights_raw, // [total_rows, weights_stride] (offset +128)
     int weights_stride,
-    uint8_t* q_fp8_out,               // [total_rows, 512]
-    float* weights_out,               // [total_rows, 4]
+    uint8_t* q_fp8_out,               // [total_rows, dsa_n_heads * 128]
+    float* weights_out,               // [total_rows, dsa_n_heads]
     const SmqaLaneBatch& batch,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    int dsa_n_heads = 4);
 
 void launch_dsa_indexer_score_topk_lanes(
-    const uint8_t* q_fp8,             // [total_rows, 512]
-    const float* weights,             // [total_rows, 4]
+    const uint8_t* q_fp8,             // [total_rows, dsa_n_heads * 128]
+    const float* weights,             // [total_rows, dsa_n_heads]
     const SmqaLaneBatch& batch,
     float* score_scratch,             // [score_cap]
     int64_t score_cap,
     int32_t* topk_indices,            // [total_rows, topk]
     int topk,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    int dsa_n_heads = 4);
 
 void launch_sparse_mqa_fp8_attn_lanes(
-    const __nv_bfloat16* qkv,         // [total_rows, 4608]
+    const __nv_bfloat16* qkv,         // [total_rows, n_heads*256 + 512]
     const SmqaLaneBatch& batch,
     const int32_t* topk_indices,      // [total_rows, topk]
-    __nv_bfloat16* out,               // [total_rows, 4096]
+    __nv_bfloat16* out,               // [total_rows, n_heads*256]
     int topk,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    int n_heads = 16);
 
 // Round 4 Parallel Track P-B: Device-resident SmqaLaneBatch overloads for CUDA Graph capture!
 void warmup_sparse_mqa_kernels();
@@ -599,7 +924,8 @@ void launch_dsa_indexer_prep_and_cache_lanes_dev(
     float* weights_out,
     const SmqaLaneBatch* d_batch,
     int num_lanes, int max_rows, int cache_layer_idx,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    int dsa_n_heads = 4);
 
 // Round 10 P1-C: CUDA-Graph-Safe Flattened-Queue Shared-Prefix DSA Plan (4.0 KiB, 0 re-captures!)
 struct DsaSharedSpan {
@@ -633,7 +959,8 @@ void launch_dsa_indexer_score_topk_lanes_dev(
     int topk,
     cudaStream_t stream,
     int total_rows = 0,
-    const DsaSharedPlan* d_shared_plan = nullptr);
+    const DsaSharedPlan* d_shared_plan = nullptr,
+    int dsa_n_heads = 4);
 
 void launch_sparse_mqa_write_fp8_kv_strided_lanes_dev(
     const __nv_bfloat16* kv_buf,
@@ -652,7 +979,8 @@ void launch_sparse_mqa_fp8_attn_lanes_dev(
     int topk,
     cudaStream_t stream,
     bool long_ctx = false,
-    int total_rows = 0);
+    int total_rows = 0,
+    int n_heads = 16);
 
 // ============================================================================
 // 5. Latent Shortcut MoE (512 Experts, Top-10, MXFP4) (src/kernels/moe_kernels.cu)
@@ -667,7 +995,8 @@ void launch_sigmoid_bias_topk(
     int32_t* topk_ids,         // [T, 10]
     float* topk_weights,       // [T, 10]
     int T, int num_experts, int top_k, float routed_scale,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    bool bias_in_logit_space = false);
 
 // Fused MXFP4 Latent Routed Experts:
 //   x_latent [T, 768] -> w1 [E, 4096, 768] (MXFP4) -> clamped_relu2(16.0) -> w2 [E, 768, 4096] (MXFP4)
@@ -691,7 +1020,9 @@ void launch_moe_mxfp4_latent(
     __nv_bfloat16* x_grouped_scratch = nullptr, // [T * 10, 768]
     __nv_bfloat16* o_grouped_scratch = nullptr, // [T * 10, 768]
     int32_t* gather_idx_scratch      = nullptr, // [T * 10]
-    float* gather_wt_scratch         = nullptr  // [T * 10]
+    float* gather_wt_scratch         = nullptr, // [T * 10]
+    bool skip_f32_to_bf16            = false,
+    bool* out_deferred_og10          = nullptr
 );
 
 // Round 2 Bet 1A: Exhaustive 256x256 GPU parity check for FP4x2->BF16x2 LUT + HMUL2.BF16_V2
@@ -716,6 +1047,12 @@ void set_moe_small_uniq_counter(int32_t* d_counter);
 
 // Round 7 Wave 2 Policy A: control persisting L2 pinning during mixed serving (prefill + active decode)
 void set_moe_prefill_allow_persist_l2(bool allow);
+
+// Model-profile default override for native Blackwell QMMA.SF.16832 MoE prefill (env NC_MOE_PREFILL_QMMA still overrides)
+void set_moe_prefill_qmma_default(bool enable);
+
+// Strictly lossless Track A BF16 MoE persisting-L2 cohort rows default (0 = uncohorted, e.g. 3584 on Flash TP=4)
+void set_moe_prefill_track_a_cohort_default(int rows);
 
 // Round 4 Bet 2 + Round 7 Bet C explicit prefill benchmark/parity dispatcher:
 //   qmma_mode    : false = Track A BF16 TC v2, true = Track B QMMA.SF.16832
@@ -870,15 +1207,16 @@ struct ParallelVerifyScratch {
 
 struct ParallelVerifyLaneDesc {
     int32_t  row0;
-    int32_t  k;           // 0..3 drafted tokens (lane owns rows row0 .. row0 + k)
-    int32_t  prop_mode;   // 0=greedy/standalone, 1=Dirac copy (q=delta_c), 2=Sparse proposal
-    int32_t  prop_base;   // base proposal slot in SparseDraftArena (prop_base + 0..k-1)
+    int32_t  k;           // 0..6 drafted tokens (lane owns rows row0 .. row0 + k)
+    int32_t  prop_mode;   // 0=greedy/standalone, 1=Dirac copy (q=delta_c), 2=Sparse proposal (or hybrid if k_sparse < k)
+    int32_t  prop_base;   // base proposal slot in SparseDraftArena (prop_base + 0..k_sparse-1)
     int32_t  win_base;    // base index in d_verify_window (draft tokens at win_base + 1..k)
     float    temperature;
     float    min_p;
     int32_t  greedy;
     uint64_t rng_key;
     uint64_t rng_step;
+    int32_t  k_sparse = -1; // Round 5 Bet 2: prefix depth using SparseDraftArena (<0 => prop_mode==2 ? k : 0; 2 for MTP-anchored copy!)
 };
 
 struct ParallelVerifyRowDesc {
@@ -966,8 +1304,9 @@ void launch_parallel_block_verify(
     int32_t* out_next_tok,                    // [B]
     bool use_block_verify,                    // true = exact Sun et al. 2025 Block Verification; false = token-by-token
     cudaStream_t stream,
-    float* out_sw = nullptr,                  // optional [B * 3] exact s_w[1..3] (-1.0f if unattempted)
-    PvOracleStats* out_oracle = nullptr);     // optional [B] Round 4 Step 0 counterfactual oracle stats
+    float* out_sw = nullptr,                  // optional [B * sw_stride] exact s_w[1..sw_stride] (-1.0f if unattempted)
+    PvOracleStats* out_oracle = nullptr,      // optional [B] Round 4 Step 0 counterfactual oracle stats
+    int sw_stride = 3);
 
 // Standalone fast parallel single-row sampler (for prefill first token & k=0 decode, replaces 1-SM sample_token)
 void launch_parallel_sample_one(
@@ -981,5 +1320,101 @@ void launch_parallel_sample_one(
     ParallelVerifyScratch& pv_scratch,
     int32_t* out_token_id,
     cudaStream_t stream);
+
+// Fast greedy scatter/verify companions for distributed sharded RDMA argmax (zero 3 MiB logit gather!)
+void launch_scatter_greedy_draft_tokens(
+    const int32_t* d_argmax,
+    int B_d,
+    const DraftLaneDesc* d_draft_descs,
+    int32_t* d_verify_window,
+    cudaStream_t stream);
+
+void launch_greedy_verify_from_argmax(
+    const int32_t* d_argmax,
+    int B,
+    const ParallelVerifyLaneDesc* d_lane_descs,
+    const int32_t* d_verify_window,
+    int32_t* out_accepted,
+    int32_t* out_next_tok,
+    float* out_sw,
+    PvOracleStats* out_oracle,
+    cudaStream_t stream,
+    int sw_stride = 3);
+
+// --- P4: Distributed T > 0 Sharded Stochastic Sampling & Block-Verify Kernels ---
+struct RdmaSparsePair;
+struct RdmaVerifySummary;
+
+void launch_dist_draft_local_compact(
+    const float* logits_local_f32,
+    int B_d, int cols_local, int global_col_offset, int max_local_k,
+    const DraftLaneDesc* d_draft_descs,
+    const float* tile_max,
+    RdmaSparsePair* out_local_pairs,
+    int32_t* out_local_cnts,
+    int32_t* out_row_prop_slots,
+    cudaStream_t stream);
+
+void launch_dist_draft_finalize(
+    const DraftLaneDesc* d_draft_descs,
+    int B_d,
+    const float* tile_max,
+    const int32_t* tile_argmax,
+    SparseDraftArena& arena,
+    int32_t* d_verify_window,
+    cudaStream_t stream);
+
+// Round 3 P1: TP=4 Sharded PCA-256 Local Shortlist + Exact MXFP8 Rerank + Pair Pack + Single-Hop Global Finalize!
+void launch_pca_draft_dist_local(
+    const __nv_bfloat16* h_batch,
+    int B_d,
+    const PcaDraftHead& pca,
+    const LinearWeight& lm_head_local,
+    const DraftLaneDesc* d_draft_descs,
+    int K_local,
+    float* d_pca_h_proj,
+    int32_t* d_pca_short_ids,
+    float* d_pca_short_logits,
+    RdmaSparsePair* out_local_pairs,
+    int32_t* out_local_cnts,
+    int32_t* out_row_prop_slots,
+    cudaStream_t stream);
+
+void launch_dist_pca_draft_finalize(
+    const DraftLaneDesc* d_draft_descs,
+    int B_d,
+    SparseDraftArena& arena,
+    int32_t* d_verify_window,
+    cudaStream_t stream,
+    DraftRowStats* out_stats = nullptr);
+
+void launch_dist_pv_k2_local(
+    const float* logits_local_f32,
+    int R, int cols_local, int global_col_offset, int max_pairs_cap,
+    const ParallelVerifyRowDesc* d_row_descs,
+    const SparseDraftArena& arena,
+    const int32_t* d_verify_window,
+    ParallelVerifyScratch& pv_scratch,
+    RdmaVerifySummary* out_summaries,
+    RdmaSparsePair* out_pairs,
+    int32_t* out_pair_cnt,
+    int32_t* out_single_owner,
+    cudaStream_t stream);
+
+void launch_dist_pv_k3_verify(
+    int B, int world,
+    const ParallelVerifyLaneDesc* d_lane_descs,
+    const SparseDraftArena& arena,
+    const int32_t* d_verify_window,
+    const ParallelVerifyScratch& pv_scratch,
+    const float* dist_single_lgt,
+    const float* dist_target_lgt,
+    int32_t* out_accepted,
+    int32_t* out_next_tok,
+    bool use_block_verify,
+    cudaStream_t stream,
+    float* out_sw = nullptr,
+    PvOracleStats* out_oracle = nullptr,
+    int sw_stride = 3);
 
 } // namespace nc

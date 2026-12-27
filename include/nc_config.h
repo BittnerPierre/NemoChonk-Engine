@@ -7,9 +7,19 @@
 
 namespace nc {
 
-// Exact architectural specification for mistralai/NemoChonk-Nano-95B-A7B-Preview
+// Explicit model architecture profile detected from params.json so Nano-95B (TP=1)
+// and Flash-422B (TP=4) each load ONLY their dedicated optimizations with zero cross-regressions.
+enum class ModelProfile : uint8_t {
+    NANO_95B   = 0,  // dim=3072, 40 blocks (32 GDP + 8 SMQA), TP=1 SM120/SM121 tuned
+    FLASH_422B = 1,  // dim=5632, 52 blocks (40 GDP + 12 SMQA), TP=4 bare-metal CX7 tuned
+    GENERIC    = 2
+};
+
+// Exact architectural specification for mistralai/NemoChonk-{Nano-95B,Flash-422B}-Preview
 // Verified directly against params.json, safetensors headers, and Mistral5 vLLM fork.
 struct ModelConfig {
+    ModelProfile profile        = ModelProfile::NANO_95B;
+
     // Core dimensions
     int dim                     = 3072;
     int n_sublayers             = 72;      // len(hybrid_layer_pattern)
@@ -45,6 +55,7 @@ struct ModelConfig {
     int gdp_v_head_dim          = 64;      // out_dim = 1536, v_dim = 1536 * 3 = 4608
     int gdp_conv_kernel         = 4;
     int gdp_num_householder     = 3;
+    float gdp_decay_lower_bound = -1e9f;   // Flash sets -20.0f in gdp.decay.lower_bound
 
     // Latent Shortcut MoE ('E', 28 layers + 1 MTP layer)
     int moe_num_experts         = 512;
@@ -54,15 +65,57 @@ struct ModelConfig {
     int moe_shared_hidden_dim   = 4096;
     float moe_routed_scale      = 3.16f;
     bool moe_shortcut_pos1      = true;
+    bool moe_router_bias_logit  = false;   // false="score" (Nano), true="logit" (Flash)
 
     // Multi-Token Prediction (MTP)
     int mtp_n_layers            = 1;
     int mtp_depth               = 3;       // 3 draft tokens -> 4-token verify window
     bool mtp_fp8_kv_cache       = false;   // checkpoint sets false, engine can optionally use fp8
 
-    // Hybrid layer pattern (72 chars -> 40 decoder blocks)
+    // Hybrid layer pattern (72 chars -> 40 blocks for Nano; 92 chars -> 52 blocks for Flash)
     std::string hybrid_layer_pattern =
         "M-M-M*EMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEM*EMEM-M-";
+
+    // Derived counts & per-TP-rank local dimensions
+    int count_char(char c) const {
+        int n = 0;
+        for (char ch : hybrid_layer_pattern) if (ch == c) ++n;
+        return n;
+    }
+    int n_gdp_layers() const { return count_char('M'); }
+    int n_smqa_layers() const { return count_char('*'); }
+    int n_smqa_total_layers() const { return n_smqa_layers() + mtp_n_layers; }
+    int n_moe_layers() const { return count_char('E'); }
+    int n_dense_layers() const { return count_char('-'); }
+
+    int local_gdp_heads(int tp) const { return gdp_n_v_heads / tp; }
+    int local_gdp_q_dim(int tp) const { return local_gdp_heads(tp) * gdp_qk_head_dim; }
+    int local_gdp_k_dim(int tp) const { return local_gdp_q_dim(tp) * gdp_num_householder; }
+    int local_gdp_v_dim(int tp) const { return local_gdp_heads(tp) * gdp_v_head_dim * gdp_num_householder; }
+    int local_gdp_out_dim(int tp) const { return local_gdp_heads(tp) * gdp_v_head_dim; }
+    int local_gdp_conv_dim(int tp) const { return local_gdp_q_dim(tp) + local_gdp_k_dim(tp) + local_gdp_v_dim(tp); }
+    int local_gdp_qkv_gate_dim(int tp) const { return local_gdp_conv_dim(tp) + local_gdp_out_dim(tp); }
+    int local_gdp_dec_beta_dim(int tp) const { return local_gdp_heads(tp) * (1 + gdp_num_householder); }
+
+    int local_attn_heads(int tp) const { return attn_n_heads / tp; }
+    int local_attn_q_dim(int tp) const { return local_attn_heads(tp) * attn_head_dim; }
+    int local_smqa_qkv_dim(int tp) const { return local_attn_q_dim(tp) + 2 * attn_n_kv_heads * attn_head_dim; }
+    int dsa_q_dim() const { return dsa_n_heads * dsa_head_dim; }
+    int dsa_kw_dim() const { return dsa_head_dim + dsa_n_heads; }
+
+    int local_dense_hidden(int tp) const { return dense_hidden_dim / tp; }
+    int local_moe_expert_hidden(int tp) const { return moe_expert_hidden_dim / tp; }
+    int local_moe_shared_hidden(int tp) const { return moe_shared_hidden_dim / tp; }
+
+    bool is_flash() const { return profile == ModelProfile::FLASH_422B; }
+    bool is_nano()  const { return profile == ModelProfile::NANO_95B; }
+    const char* profile_name() const {
+        switch (profile) {
+            case ModelProfile::NANO_95B:   return "NemoChonk-Nano-95B";
+            case ModelProfile::FLASH_422B: return "NemoChonk-Flash-422B";
+            default:                       return "NemoChonk-Generic";
+        }
+    }
 };
 
 enum class MixerType : uint8_t {
@@ -94,8 +147,34 @@ enum class WeightQuantMode : uint8_t {
     MXFP8    = 1,  // Block-32 FP8 E4M3 + UE8M0 scale (2x bandwidth reduction, STRICT DEFAULT!)
     MXFP4    = 2,  // Block-32 FP4 E2M1 + UE8M0 scale (4x bandwidth reduction)
     INT4_G32 = 3,  // Opt-In E32-class MSE-clipped asymmetric INT4 (group=32, BF16 scale+bias)
-    INT4_G16 = 4   // Opt-In MSE-clipped asymmetric INT4 (group=16, BF16 scale+bias)
+    INT4_G16 = 4,  // Opt-In MSE-clipped asymmetric INT4 (group=16, BF16 scale+bias)
+    FITQ2    = 5   // Native FITQ 2.0 packed trellis streams (fq3p5 / fq5 / fq6 + WHT-128)
 };
+
+enum class FitqCode : uint8_t {
+    NONE  = 0,
+    FQ3P5 = 1,  // 3.5 bpw: Q2 coarse (L=24, kS_c=6, W_c=12) + f2 fine (W_f=16), W=28, r=c+4*f, centre=21.0
+    FQ5   = 2,  // 5.0 bpw: Q3 coarse (L=32, kS_c=8, W_c=16) + f3 fine (W_f=24), W=40, r=4*c+7*f, centre=114.5
+    FQ6   = 3   // 6.0 bpw: Q4 coarse (L=32, kS_c=8, W_c=16) + f4 fine (W_f=32), W=48, r=3*c+4*f, centre=120.0
+};
+
+inline int fitq_tile_words(FitqCode c) {
+    switch (c) {
+        case FitqCode::FQ3P5: return 28;
+        case FitqCode::FQ5:   return 40;
+        case FitqCode::FQ6:   return 48;
+        default:              return 0;
+    }
+}
+
+inline float fitq_centre(FitqCode c) {
+    switch (c) {
+        case FitqCode::FQ3P5: return 21.0f;
+        case FitqCode::FQ5:   return 114.5f;
+        case FitqCode::FQ6:   return 120.0f;
+        default:              return 0.0f;
+    }
+}
 
 inline bool is_int4_quant(WeightQuantMode m) {
     return m == WeightQuantMode::INT4_G32 || m == WeightQuantMode::INT4_G16;
@@ -127,6 +206,19 @@ struct RuntimeConfig {
     bool enable_cuda_graphs        = true;   // Capture decode/verify graphs (huge win on RTX PRO 6000)
     bool mtp_kv_fp8                = true;   // Store MTP KV cache in FP8 (saves 0.5 GiB at 1M ctx)
     bool evict_page_cache          = true;   // POSIX_FADV_DONTNEED after load (critical on DGX Spark!)
+
+    // Tensor Parallelism (TP=1 single GPU, TP=2/4 multi-Spark over ConnectX-7 RoCE v2 + NCCL/RDMA)
+    int tp_world                   = 1;
+    int tp_rank                    = 0;
+    std::string tp_master          = "127.0.0.1";
+    int tp_master_port             = 29591;
+
+    // Flash-422B TP=4 bare-metal optimizations (auto-enabled ONLY for FLASH_422B + TP>1; Nano stays untouched)
+    bool enable_rdma_mesh          = true;  // Direct ConnectX-7 ibverbs full-mesh AllReduce (NC_RDMA_MESH)
+    bool enable_coalesced_moe_ar   = true;  // Coalesced [mixer_out | moe_latent_o] AllReduce (NC_COALESCE_MOE_AR)
+    bool enable_fused_ar_wide      = true;  // Fused RDMA AllReduce + wide_write_dual_read_rmsnorm (NC_FUSED_AR_WIDE)
+    bool enable_flash_tc_prefill   = true;  // Flash-geometry SM121 TC prefill kernels (NC_FLASH_TC_PREFILL)
+    bool enable_sharded_lm_head    = true;  // TP-sharded LM head (65536 rows/rank on TP=4, NC_SHARD_LM_HEAD)
 };
 
 // Hardware profile detected at runtime

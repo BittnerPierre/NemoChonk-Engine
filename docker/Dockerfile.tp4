@@ -1,0 +1,27 @@
+# Thin CUDA 13 + NCCL 2 + RDMA/RoCE v2 runtime image for running nemochonk_engine
+# across spark5..spark8 (TP=4) while mounting spark5's NFS-Ganesha export via
+# rootless Docker NFSv4.2 local volumes (no host sudo required).
+#
+# The compiled nemochonk_engine binary is bind-mounted at /opt/nemochonk/bin so
+# C++/CUDA rebuilds sync to workers in <1s without re-shipping this runtime image.
+ARG CUDA_BASE_IMAGE=nvidia/cuda:13.0.1-runtime-ubuntu24.04
+FROM ${CUDA_BASE_IMAGE}
+
+RUN apt-get update \
+ && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+      ca-certificates \
+      ibverbs-providers \
+      ibverbs-utils \
+      libibverbs1 \
+      libnuma1 \
+      librdmacm1t64 \
+      rdma-core \
+ && rm -rf /var/lib/apt/lists/* \
+ && ldconfig -p | grep -q 'libnccl\.so\.2'
+
+ENV PATH="/opt/nemochonk/bin:${PATH}" \
+    LD_LIBRARY_PATH="/opt/nemochonk/lib:/usr/local/cuda/lib64:${LD_LIBRARY_PATH}" \
+    CUDA_DEVICE_ORDER="PCI_BUS_ID"
+
+LABEL nc.role="nemochonk-tp4-runtime" \
+      nc.arch="sm_121a"

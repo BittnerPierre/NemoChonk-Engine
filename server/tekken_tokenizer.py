@@ -14,6 +14,7 @@ import io
 import json
 import os
 import re
+import uuid
 from typing import Any
 from urllib.request import Request, urlopen
 
@@ -165,6 +166,7 @@ class TekkenTokenizer:
             ImageChunk,
             SystemMessage,
             TextChunk,
+            ThinkChunk,
             ToolMessage,
             UserMessage,
         )
@@ -174,18 +176,21 @@ class TekkenTokenizer:
         mc_msgs = []
         for m in messages:
             role = m.get("role", "user")
-            content = m.get("content", "")
-            if role == "system":
+            content = m.get("content")
+            if role in ("system", "developer"):
                 if isinstance(content, list):
                     content = "\n".join(
                         p.get("text", "") for p in content if isinstance(p, dict) and p.get("type") == "text"
                     )
-                mc_msgs.append(SystemMessage(content=content))
+                mc_msgs.append(SystemMessage(content="" if content is None else str(content)))
             elif role == "assistant":
                 if isinstance(content, list):
                     content = "\n".join(
                         p.get("text", "") for p in content if isinstance(p, dict) and p.get("type") == "text"
                     )
+                reasoning_txt = m.get("reasoning")
+                if not reasoning_txt:
+                    reasoning_txt = m.get("reasoning_content")
                 mc_tcs = None
                 raw_tcs = m.get("tool_calls")
                 if raw_tcs:
@@ -204,11 +209,31 @@ class TekkenTokenizer:
                                 function=FunctionCall(name=name, arguments=args),
                             )
                         )
-                mc_msgs.append(AssistantMessage(content=content or "", tool_calls=mc_tcs))
+                if reasoning_txt and isinstance(reasoning_txt, str):
+                    a_chunks: list[Any] = [ThinkChunk(thinking=reasoning_txt)]
+                    if content:
+                        a_chunks.append(TextChunk(text=str(content)))
+                    mc_msgs.append(AssistantMessage(content=a_chunks, tool_calls=mc_tcs))
+                else:
+                    mc_msgs.append(AssistantMessage(content="" if content is None else str(content), tool_calls=mc_tcs))
             elif role == "tool":
+                if content is None:
+                    tool_content: Any = ""
+                elif isinstance(content, list):
+                    text_parts = [
+                        p.get("text", "") for p in content if isinstance(p, dict) and p.get("type") == "text"
+                    ]
+                    if len(text_parts) == len(content):
+                        tool_content = "\n".join(text_parts)
+                    else:
+                        tool_content = json.dumps(content)
+                elif isinstance(content, str):
+                    tool_content = content
+                else:
+                    tool_content = json.dumps(content)
                 mc_msgs.append(
                     ToolMessage(
-                        content=content if isinstance(content, str) else json.dumps(content),
+                        content=tool_content,
                         tool_call_id=m.get("tool_call_id", "call_0"),
                         name=m.get("name", "tool"),
                     )
@@ -229,7 +254,7 @@ class TekkenTokenizer:
                             chunks.append(ImageChunk(image=pil_img))
                     mc_msgs.append(UserMessage(content=chunks))
                 else:
-                    mc_msgs.append(UserMessage(content=str(content)))
+                    mc_msgs.append(UserMessage(content="" if content is None else str(content)))
 
         req_kwargs: dict[str, Any] = {"messages": mc_msgs}
         if tools:
@@ -390,7 +415,7 @@ def split_reasoning_and_tools(text: str) -> tuple[str | None, str, list[dict[str
                 if not seg or "[ARGS]" not in seg:
                     continue
                 head, args_raw = seg.split("[ARGS]", 1)
-                call_id = f"call_{ci}"
+                call_id = uuid.uuid4().hex[:9]
                 if "[CALL_ID]" in head:
                     name_part, id_part = head.split("[CALL_ID]", 1)
                     name = name_part.strip()
@@ -430,7 +455,7 @@ def split_reasoning_and_tools(text: str) -> tuple[str | None, str, list[dict[str
                             args = json.dumps(args)
                         tool_calls.append(
                             {
-                                "id": call.get("id", f"call_{ci}"),
+                                "id": call.get("id") or uuid.uuid4().hex[:9],
                                 "type": "function",
                                 "function": {
                                     "name": call.get("name", ""),

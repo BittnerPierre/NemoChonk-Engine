@@ -12,6 +12,7 @@
 
 #include "nc_config.h"
 #include "nc_kernels.cuh"
+#include "nc_tp.h"
 #include "nc_types.h"
 #include "nc_vision.h"
 
@@ -26,6 +27,8 @@ struct GenerationStats {
     int mtp_accepted         = 0;
     int copy_draft_proposed  = 0;
     int copy_draft_accepted  = 0;
+    int copy_len_prop[4]     = {0, 0, 0, 0}; // match len buckets: 3, 4, 5, 6+
+    int copy_len_acc[4]      = {0, 0, 0, 0};
     double prefill_ms        = 0.0;
     double decode_ms         = 0.0;
     double prefill_tok_s() const {
@@ -99,6 +102,11 @@ public:
     // Multi-slot continuous-batching server API (thread-safe enqueue + single-GPU-thread scheduler loop)
     void enqueue_request(ConcurrentRequest req);
     void run_concurrent_scheduler(std::atomic<bool>& stop_flag);
+    // TP worker follower loop (ranks 1..tp_world-1)
+    void run_tp_worker_loop();
+    int tp_world() const { return tp_.world(); }
+    int tp_rank() const { return tp_.rank(); }
+    bool tp_active() const { return tp_.active(); }
     int max_slots() const { return static_cast<int>(slots_.size()); }
     int active_sessions() const { return active_sessions_.load(std::memory_order_relaxed); }
     EngineMetricsSnapshot metrics_snapshot() const;
@@ -129,7 +137,8 @@ public:
         __nv_bfloat16* out_final_hidden,
         const int* d_img_embed_idx = nullptr,
         const __nv_bfloat16* d_image_embeds = nullptr,
-        int slot_idx = 0);
+        int slot_idx = 0,
+        int v5_seq_override = -1);
 
     // Batched 1-token-per-slot decode across B >= 2 concurrent slots simultaneously!
     // Shares EVERY dense weight matrix read (GDP, Sparse MQA, MoE, Dense FFN) across all B slots!
@@ -178,7 +187,9 @@ public:
         int mtp_start_pos,
         const int* d_img_embed_idx = nullptr,
         const __nv_bfloat16* d_image_embeds = nullptr,
-        int slot_idx = 0);
+        int slot_idx = 0,
+        int row_par_override = -1,
+        bool worker_mm_slice_bcast = false);
 
     void forward_mtp_cache_only_lanes(
         const int* d_token_ids,
@@ -216,7 +227,10 @@ private:
         int T,
         bool record_spec_snapshots,
         __nv_bfloat16* out,
-        int slot_idx);
+        int slot_idx,
+        bool defer_allreduce = false,
+        bool precomputed_qkv_db = false,
+        bool skip_wo = false);
 
     void run_gdp_layer_lanes(
         const GdpLayerWeights& gdp,
@@ -226,7 +240,8 @@ private:
         int num_lanes,
         int total_rows,
         bool record_spec_snapshots,
-        __nv_bfloat16* out);
+        __nv_bfloat16* out,
+        bool defer_allreduce = false);
 
     void run_sparse_mqa_layer(
         const SparseMqaLayerWeights& smqa,
@@ -235,6 +250,18 @@ private:
         int T,
         int start_pos,
         __nv_bfloat16* out,
+        int slot_idx,
+        bool defer_allreduce = false,
+        bool precomputed_qkv = false);
+
+    // Round 20 Bet 3: Query-Parallel 32-head SMQA on compact RDMA owner rows (ZERO normed_a AG / topk AG / wo RS!)
+    void run_sparse_mqa_layer_qp(
+        const SparseMqaLayerWeights& smqa,
+        int cache_layer_idx,
+        const __nv_bfloat16* normed_owned,
+        int T_full,
+        int start_pos,
+        __nv_bfloat16* out_owned,
         int slot_idx);
 
     void run_sparse_mqa_layer_lanes(
@@ -244,7 +271,40 @@ private:
         const SpecLane* lanes,
         int num_lanes,
         int total_rows,
-        __nv_bfloat16* out);
+        __nv_bfloat16* out,
+        bool defer_allreduce = false);
+
+    void run_routed_moe_pre_ar(
+        const MoeLayerWeights& moe,
+        const __nv_bfloat16* shortcut_normed,
+        int T,
+        cudaStream_t stream,
+        bool* out_deferred_og10 = nullptr);
+
+    void run_routed_moe_pre_ar_sharded_post(
+        const MoeLayerWeights& moe,
+        const __nv_bfloat16* shortcut_normed,
+        int T,
+        cudaStream_t stream);
+
+    void run_routed_moe_pre_ar_sharded_finish(
+        const MoeLayerWeights& moe,
+        int T,
+        cudaStream_t stream,
+        bool skip_f32_to_bf16 = false,
+        cudaEvent_t after_unpack_ev = nullptr);
+
+    void run_routed_moe_post_ar(
+        const MoeLayerWeights& moe,
+        int T,
+        __nv_bfloat16* out,
+        cudaStream_t stream);
+
+    void run_routed_moe_post_ar_sharded(
+        const MoeLayerWeights& moe,
+        int T,
+        __nv_bfloat16* out_local,
+        cudaStream_t stream);
 
     void run_routed_moe(
         const MoeLayerWeights& moe,
@@ -257,21 +317,105 @@ private:
         const MoeLayerWeights& moe,
         const __nv_bfloat16* ffn_normed,
         int T,
-        __nv_bfloat16* out);
+        __nv_bfloat16* out,
+        bool defer_allreduce = false,
+        cudaStream_t stream = nullptr);
+
+    // Unified LM head helper: runs local full-vocab on Nano/TP=1, or 4-rank TP-sharded LM head
+    // + Direct-RDMA Row AllGather (4x bandwidth, -1.67 GiB rank 0 VRAM, 100% bit-exact logits!) on Flash TP>1.
+    void run_lm_head_logits(
+        const __nv_bfloat16* hidden,
+        int T,
+        bool use_draft,
+        int src_buf_id,
+        int row_offset = 0);
+
+    // Distributed sharded greedy argmax: computes exact global argmax across TP ranks using only
+    // 8*T bytes/worker inline RDMA (32,000x less traffic than gathering [T, 65536] FP32 logits!).
+    // Returns false if unsharded/RDMA unavailable (caller falls back to run_lm_head_logits).
+    bool run_lm_head_argmax(
+        const __nv_bfloat16* hidden,
+        int T,
+        bool use_draft,
+        int src_buf_id,
+        int row_offset,
+        int32_t* out_argmax);
+
+    // P4: Distributed T > 0 sharded stochastic draft sampling & block-verify (eliminates 5.25 MiB/cycle logit gather!)
+    bool run_lm_head_draft_dist(
+        int B_d,
+        bool use_draft,
+        int draft_depth,
+        int active_props,
+        int max_local_k,
+        const DraftLaneDesc* h_descs,
+        DraftLaneDesc* d_descs,
+        bool use_pca = false);
+
+    bool run_lm_head_verify_dist(
+        int R,
+        int B,
+        bool use_block_verify,
+        const ParallelVerifyRowDesc* h_rows,
+        const ParallelVerifyLaneDesc* h_lanes,
+        const int32_t* h_copy_win,
+        uint32_t copy_lane_mask,
+        bool want_oracle);
 
     // Roll back GDP conv/ssm states to snapshot slot `accepted_idx` (0..T-1)
     void emit_trunk_dev_kernels(int num_lanes, int max_rows, int total_rows, bool long_ctx,
                                 const SmqaLaneBatch* d_smqa_batch,
                                 const DsaSharedPlan* d_dsa_plan = nullptr);
+    void emit_trunk_dev_kernels_flash_tp(int num_lanes, int max_rows, int total_rows, bool long_ctx,
+                                         const SmqaLaneBatch* d_smqa_batch);
+    void emit_mtp_dev_kernels_flash_tp(int B_d, bool long_ctx, const SmqaLaneBatch* d_smqa_batch,
+                                       bool use_pca = false);
+    bool run_mtp_step_flash_graph(
+        int B_d, int draft_depth, bool use_draft, bool all_greedy, bool long_ctx,
+        bool skip_bcast_h, bool skip_bcast_tok, int active_props, int max_local_k,
+        const SpecLane* lanes, const int32_t* h_map_d, int32_t* d_map_d,
+        const DraftLaneDesc* h_descs, DraftLaneDesc* d_descs,
+        bool use_pca = false);
+    bool run_mtp_chain_flash_graph(
+        int B_d, int K_chain, bool use_draft, bool all_greedy, bool long_ctx,
+        bool skip_bcast_h, int active_props, int max_local_k,
+        const SpecLane* lanes, const int32_t* h_init_toks,
+        const int32_t* h_maps_all, const DraftLaneDesc* h_descs_all,
+        bool use_pca, int start_depth = 0);
+    bool run_trunk_verify_flash_graph(
+        const SpecLane* lanes, int B, int total_rows, bool record_spec_snapshots,
+        bool all_greedy, bool use_block_verify, bool skip_bcast_tok,
+        uint32_t gpu_draft_synced_mask,
+        const int32_t* h_pack_map, int32_t* d_pack_map,
+        const int32_t* h_win,
+        const ParallelVerifyRowDesc* h_pv_rows,
+        const ParallelVerifyLaneDesc* h_pv_lanes);
+    // Round 6 + Round 13: Zero-sync CUDA 13 Conditional Super-Graph (MTP d=0..4 + GPU IF/SWITCH gate + TRUNK+VERIFY R=2..6)
+    bool run_fused_spec_flash_graph(
+        int slot_id, int pos_before, int mtp_base_pos, int32_t init_tok,
+        bool long_ctx, bool use_draft, int max_local_k,
+        const FusedSpecCondCfg& cond_cfg,
+        const DraftLaneDesc h_draft_descs[5],
+        const ParallelVerifyRowDesc h_pv_rows[6],
+        const ParallelVerifyLaneDesc* h_pv_lane0);
+    // Round 7 Bet C + Round 18 D4: Multi-lane (B=2..8) Zero-Sync 4-Rank CUDA 13 Conditional Super-Graph
+    //   MTP(d=0) -> SWITCH(d=1, m1=0..B) -> SWITCH(d=2, m2=0..B) -> SWITCH/SPLIT(TRUNK+VERIFY, R=2B..4B)
+    bool run_fused_multi_spec_flash_graph(
+        int B, const int32_t slot_ids[8], const int32_t pos_before[8], const int32_t init_toks[8],
+        bool long_ctx, bool use_draft, int max_local_k,
+        const FusedMultiSpecCfg& multi_cfg);
     void emit_mtp_dev_kernels(int B_d, bool long_ctx, const SmqaLaneBatch* d_smqa_batch,
                               const DsaSharedPlan* d_dsa_plan = nullptr);
     void emit_mtp_cache_only_dev_kernels(int num_lanes, int max_rows, int total_rows,
                                          const SmqaLaneBatch* d_smqa_batch);
+    void instantiate_fitq2_tp4_trunk_graph(cudaGraph_t graph, int total_rows, cudaGraphExec_t* out_exec);
     void build_dsa_shared_plan(const SmqaLaneBatch& sb, const int* lane_slot_ids,
                                int topk, DsaSharedPlan& out) const;
 
-    void commit_gdp_spec_snapshot(int accepted_idx, int slot_idx);
+    void commit_gdp_spec_snapshot(int accepted_idx, int slot_idx, bool broadcast = true);
     void flush_gdp_pending(int slot_idx);
+    void tp_sync_slot_table(int slot_idx, int from_page, cudaStream_t stream);
+    void reset_slot_state(int slot_idx);
 
     // Round 7 Frontier 1: Dynamic Paged KV + Cross-Slot Global Prefix Pool helpers
     bool ensure_slot_kv_pages(int slot_idx, int needed_tokens, cudaStream_t stream);
@@ -282,14 +426,29 @@ private:
                                const std::vector<ImageSpanKey>& img_spans,
                                const __nv_bfloat16* d_last_hidden, bool mtp_valid,
                                bool will_continue_writing, uint64_t lru_seq, cudaStream_t stream);
+    bool encode_vision_image(const ImageInput& img, __nv_bfloat16* d_dst, cudaStream_t stream);
 
     DeviceProfile device_;
+    TpCommunicator tp_;
     ModelWeights weights_;
+    bool has_vision_    = false;
+    bool remote_vision_ = false;
+    VisionConfig vision_cfg_{};
     std::vector<SequenceState> slots_;
     bool paged_kv_enabled_ = false;
     KvPagePool kv_pool_;
     std::vector<PrefixCheckpoint> global_prefixes_;
     bool mtp_cache_only_graph_enabled_ = true;
+    bool tp4_trunk_graph_enabled_      = false;
+    bool tp4_mtp_graph_enabled_        = false;
+    bool tp4_graph_dedup_warmed_       = false;
+    bool enable_sharded_moe_up_        = false;
+    bool enable_sharded_moe_pre_       = false;
+    bool enable_sharded_mtp_linear_    = false;
+    bool enable_dist_stoch_verify_     = false;
+    uint32_t rdma_l2pf_bytes_          = 0;
+    int      pf_plan_ctas_             = 0;
+    uint32_t pf_plan_kib_              = 4096;
 
     std::mutex queue_mu_;
     std::condition_variable queue_cv_;
@@ -308,8 +467,38 @@ private:
 
     cudaStream_t main_stream_ = nullptr;
     cudaStream_t moe_stream_  = nullptr;
-    cudaEvent_t shortcut_ready_ev_ = nullptr;
-    cudaEvent_t moe_done_ev_       = nullptr;
+    cudaStream_t rdma_stream_ = nullptr;
+    cudaEvent_t shortcut_ready_ev_    = nullptr;
+    cudaEvent_t moe_done_ev_          = nullptr;
+    cudaEvent_t ffn_local_ready_ev_   = nullptr;
+    cudaEvent_t stripe0_ready_ev_     = nullptr;
+    cudaEvent_t stripe0_early_ev_ = nullptr; // Round 16: first 1024 rows of an RS+AG stripe landed
+    cudaEvent_t stripe0_gemm_done_ev_ = nullptr;
+    cudaEvent_t rdma_done_ev_         = nullptr;
+    cudaEvent_t dsa_local_ready_ev_   = nullptr;
+    cudaEvent_t dsa_ag_done_ev_       = nullptr;
+    // Round 19: Dedicated events for FITQ2 TP=4 Stage 2/3 prefill pipelining (zero event-in-flight reuse)
+    cudaEvent_t pf_s2_in_ev_          = nullptr;
+    cudaEvent_t pf_s2_ar_ev_          = nullptr;
+    cudaEvent_t pf_s2_sh0_ev_         = nullptr;
+    cudaEvent_t pf_s2_sh1_ev_         = nullptr;
+    cudaEvent_t pf_s2_sh2_ev_         = nullptr;
+    cudaEvent_t pf_s2_l0_ev_          = nullptr;
+    cudaEvent_t pf_s2_l1_ev_          = nullptr;
+    cudaEvent_t pf_s2_l2_ev_          = nullptr;
+    cudaEvent_t pf_s2_ru_ev_          = nullptr;
+    cudaEvent_t pf_s2_s1_ev_          = nullptr;
+    cudaEvent_t pf_s2_s2a_ev_         = nullptr;
+    cudaEvent_t pf_s2_s2_ev_          = nullptr;
+    cudaEvent_t pf_s2_exp_wq_ev_      = nullptr;
+    cudaEvent_t pf_s2_wq_ev_          = nullptr;
+    // Round 23 Bet 3a: Per-stripe events for Stage 3 A8 AG -> wqkv_gate train + last-pack event for decay_beta/shortcut
+    static constexpr int PF_S3_MAX_STRIPES = 12;
+    cudaEvent_t pf_s3_stripe_ev_[PF_S3_MAX_STRIPES] = {};
+    cudaEvent_t pf_s3_last_pack_ev_   = nullptr;
+    // Round 24 Bet 1: Dedicated decode Split-AR#1 events (safe across CUDA graphs & eager)
+    cudaEvent_t dec_unpack_ev_        = nullptr;
+    cudaEvent_t dec_mix_ar_ev_        = nullptr;
     cublasLtHandle_t lt_handle_    = nullptr;
 
     // Round 3 Prefill Dense controls (Track A shadow default ON; Track B MX8 default OFF!)
@@ -324,6 +513,8 @@ private:
     std::unordered_map<uint64_t, cudaGraphExec_t> trunk_graphs_;
     std::unordered_map<uint64_t, cudaGraphExec_t> ext_trunk_graphs_;
     std::unordered_map<uint64_t, cudaGraphExec_t> mtp_draft_graphs_;
+    std::unordered_map<uint64_t, cudaGraphExec_t> fused_spec_graphs_;
+    std::unordered_map<uint64_t, std::vector<cudaGraphExec_t>> fused_spec_trunk_graphs_;
     std::unordered_map<uint64_t, cudaGraphExec_t> mtp_cache_only_graphs_;
 
     // Reusable device scratchpads (allocated once at init, zero dynamic malloc during inference!)
@@ -331,8 +522,13 @@ private:
         int* d_tokens                = nullptr; // [max_batch]
         __nv_bfloat16* wide_streams  = nullptr; // [max_batch, 3, 3072]
         __nv_bfloat16* normed_a      = nullptr; // [max_batch, 3072]
+        __nv_bfloat16* normed_a_owned = nullptr; // [max_owned, 5632] (Round 20 Bet 1/3 compact owner normed_a)
         __nv_bfloat16* normed_b      = nullptr; // [max_batch, 3072] (shortcut_moe input)
+        __nv_bfloat16* normed_b_owned = nullptr; // [max_owned, 5632] (Round 5 P7A/P7B owned shortcut_moe input)
         __nv_bfloat16* normed_ffn    = nullptr; // [max_batch, 3072]
+        __nv_bfloat16* normed_ffn_owned = nullptr; // [max_owned, 5632] (Round 20 Bet 2 compact owner normed_ffn)
+        __nv_bfloat16* moe_latent_o_owned = nullptr; // [max_owned, 1536] (Round 20 Bet 2 compact RS-only latent_o)
+        __nv_bfloat16* gdp_dec_beta_owned = nullptr; // [max_owned, 160] (Round 20 Bet 1 owner decay_beta)
         __nv_bfloat16* mixer_out     = nullptr; // [max_batch, 3072]
         __nv_bfloat16* routed_out    = nullptr; // [max_batch, 3072]
         __nv_bfloat16* shared_out    = nullptr; // [max_batch, 3072]
@@ -362,6 +558,9 @@ private:
         int32_t* moe_topk_ids        = nullptr; // [max_batch, 10]
         float* moe_topk_weights      = nullptr; // [max_batch, 10]
         __nv_bfloat16* moe_latent_in = nullptr; // [max_batch, 768]
+        __nv_bfloat16* moe_latent_in_owned = nullptr; // [max_owned, 1536] (Round 5 P7B)
+        int32_t* moe_topk_ids_owned        = nullptr; // [max_owned, 10]
+        float* moe_topk_weights_owned      = nullptr; // [max_owned, 10]
         __nv_bfloat16* moe_inter     = nullptr; // [max_batch * 10, 4096]
         float* moe_accum_f32         = nullptr; // [max_batch, 768]
         __nv_bfloat16* moe_latent_o  = nullptr; // [max_batch, 768]
@@ -370,15 +569,19 @@ private:
         __nv_bfloat16* moe_o_grouped = nullptr; // [max_batch * 10, 768]
         int32_t* moe_gather_idx      = nullptr; // [max_batch * 10]
         float* moe_gather_wt         = nullptr; // [max_batch * 10]
-        __nv_bfloat16* ffn_inter     = nullptr; // [max_batch, 12288]
+        __nv_bfloat16* ffn_inter     = nullptr; // [ffn_inter_rows, max_ffn_d]
+        int ffn_inter_rows           = 0;
 
         // Dequant tile workspace for cuBLAS prefill GEMM (128 MiB -> fits wqkv_gate [18432,3072] in 1 tile!)
         __nv_bfloat16* w_dequant     = nullptr;
         size_t w_dequant_bytes       = 0;
 
         // Round 3 Bet 1B: Optional MXFP8 activation scratch (allocated ONLY when NC_DENSE_PREFILL_MX8 != 0)
-        uint8_t* act_fp8             = nullptr; // [max_batch * 12288]
-        uint8_t* act_scale_lt        = nullptr; // mxfp8_lt_scale_bytes(max_batch, 12288)
+        uint8_t* act_fp8             = nullptr; // [max_batch * act_k]
+        uint8_t* act_scale_lt        = nullptr; // mxfp8_lt_scale_bytes(max_batch, act_k)
+        size_t act_fp8_bytes         = 0;
+        size_t act_scale_lt_bytes    = 0;
+        size_t gdp_qkv_gate_elems    = 0;
 
         // MTP & LM Head & PCA draft scratch
         __nv_bfloat16* mtp_embed     = nullptr; // [max_batch, 3072]
@@ -389,6 +592,7 @@ private:
         __nv_bfloat16* mtp_prev_h    = nullptr; // [max_logits_rows, 3072] (batched multi-stream MTP input)
         __nv_bfloat16* prev_chunk_h  = nullptr; // [3072] (cross-chunk MTP boundary hidden)
         float* logits_f32            = nullptr; // [max(16, max_slots*4), 262144]
+        float* logits_local_f32      = nullptr; // [max(16, max_slots*4), 262144 / tp] for sharded LM head
         float* mtp_draft_probs       = nullptr; // [max_slots*3, 262144] (exact multi-stream stochastic verify!)
         float* pca_h_proj            = nullptr; // [128]
         float* pca_approx            = nullptr; // [262144]
@@ -403,12 +607,29 @@ private:
         int32_t* h_pin_map           = nullptr; // pinned [4 * max_logits_rows]
         int32_t* h_pin_toks          = nullptr; // pinned [max_logits_rows]
         int32_t* h_pin_acc           = nullptr; // pinned [max_logits_rows]
-        int max_logits_rows          = 16; // max verify rows (<= 16)
-        int max_win_slots            = 16; // max_slots * 4 (verify_window & idx_map stride)
+        static constexpr int WIN_STRIDE        = 8;  // root + up to 7 draft slots per lane (supports K=5 MTP & K_copy<=6!)
+        static constexpr int PROP_STRIDE       = 4;  // up to 4 GPU MTP proposal slots per lane (multi-lane invariant!)
+        static constexpr int PACK_MAP_SLOT     = 4;  // idx_map slot for pack_verify_tokens ([0..3]=MTP d=0..3)
+        static constexpr int MTP_D4_MAP_SLOT   = 5;  // Round 13 B=1 K=5: dedicated d=4 gather map slot (zero collision!)
+        static constexpr int SMQA_TRUNK_SLOT   = 4;  // d_smqa_lane_batch[4]=Trunk, [5]=MTP catchup, [6]=B=1 MTP d=4
+        static constexpr int SMQA_CATCHUP_SLOT = 5;
+        static constexpr int SMQA_MTP_D4_SLOT  = 6;
+        int max_logits_rows          = 32; // max verify rows (<= 32)
+        int max_win_slots            = 64; // max_slots * WIN_STRIDE (verify_window & idx_map stride)
 
         // P0.1 & P0.2: Sparse Draft Arena + Parallel Block Verify Scratch
         SparseDraftArena draft_arena;
         ParallelVerifyScratch pv_scratch;
+        // P4: Distributed T > 0 sampling & block-verify scratch (~1 MiB total)
+        RdmaSparsePair*    dist_local_pairs   = nullptr; // [max_logits_rows * 1024]
+        int32_t*           dist_local_cnts    = nullptr; // [max_logits_rows]
+        int32_t*           dist_row_prop_slots= nullptr; // [max_logits_rows]
+        RdmaVerifySummary* dist_summaries     = nullptr; // [max_logits_rows]
+        int32_t*           dist_single_owner  = nullptr; // [max_logits_rows]
+        int32_t*           dist_pair_cnt      = nullptr; // [1]
+        float*             dist_single_lgt    = nullptr; // [max_logits_rows]
+        float*             dist_target_lgt    = nullptr; // [max_props * SPARSE_DRAFT_MAX_K]
+        int                dist_max_pairs_cap = 0;
         DraftLaneDesc* d_draft_descs          = nullptr; // [max_slots]
         DraftLaneDesc* h_pin_draft_descs      = nullptr; // pinned [max_slots]
         ParallelVerifyRowDesc* d_pv_rows      = nullptr; // [max_logits_rows]
@@ -419,6 +640,13 @@ private:
         int32_t* d_pv_next_tok                = nullptr; // [max_slots]
         float*   d_pv_sw                      = nullptr; // [max_slots * 3] Round 3 zero-sync s_w[1..3]
         DraftRowStats* d_draft_stats          = nullptr; // [max_slots * 3] Round 3 DraftRowStats
+        FusedSpecCondCfg*    d_cond_cfg       = nullptr; // [1] Round 6 GPU conditional super-graph config
+        int32_t*             d_chosen_k       = nullptr; // [MAX_LANES] Round 6/7 GPU-chosen K per lane
+        FusedSpecCondCfg*    h_pin_cond_cfg   = nullptr; // pinned [1]
+        int32_t*             h_pin_chosen_k   = nullptr; // pinned [MAX_LANES]
+        FusedMultiSpecCfg*   d_multi_cfg      = nullptr; // [1] Round 7 Bet C multi-lane conditional config
+        FusedMultiSpecCfg*   h_pin_multi_cfg  = nullptr; // pinned [1]
+        FusedMultiSpecState* d_multi_state    = nullptr; // [1] Round 7 Bet C device scratch state
         PvOracleStats* d_pv_oracle            = nullptr; // [max_slots] Round 4 Step 0 oracle telemetry
         int32_t* d_moe_uniq_sum               = nullptr; // [1] Round 4 Step 0 GPU unique-expert counter
         GdpRingLaneBatch* d_gdp_lane_batch    = nullptr; // [1] Round 4 P-B device-resident GDP batch desc
@@ -438,8 +666,9 @@ private:
         // Round 9 W1B: Zero admission cudaMalloc + Resumable PrefillCursor (36 MiB) + Persistent Vision Embed Slab
         __nv_bfloat16* slot_mtp_hidden     = nullptr; // [max_slots, dim]
         __nv_bfloat16* slot_prev_chunk_h   = nullptr; // [max_slots, dim]
-        __nv_bfloat16* cursor_wide_streams = nullptr; // [2048, 3, dim] (36.00 MiB private resumable prefill state)
-        int*           cursor_d_tokens     = nullptr; // [2048]
+        __nv_bfloat16* cursor_wide_streams = nullptr; // [cursor_max_t, 3, dim] private resumable prefill state
+        int*           cursor_d_tokens     = nullptr; // [cursor_max_t]
+        int            cursor_max_t        = 0;
         __nv_bfloat16* vision_embed_slab   = nullptr; // [vision_embed_cap, dim] (17.72 MiB persistent 1540px slab)
         int            vision_embed_cap    = 0;
         int*           vision_img_idx_buf  = nullptr; // [vision_img_idx_cap]
@@ -448,6 +677,7 @@ private:
         std::vector<void*> host_allocs;
         size_t total_bytes           = 0;
     } scratch_;
+    using Scratchpad = Scratch;
 };
 
 } // namespace nc

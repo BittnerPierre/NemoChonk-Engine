@@ -1,0 +1,7 @@
+# Minimal userspace NFSv4.2 server (NFS-Ganesha) for exporting spark5's model
+# weights read-only to spark6..spark8 over the ConnectX-7 fabric without host sudo.
+FROM ubuntu:24.04
+RUN apt-get update \
+ && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+      nfs-ganesha nfs-ganesha-vfs \
+ && rm -rf /var/lib/apt/lists/*

@@ -65,13 +65,31 @@ struct LinearWeight {
     uint8_t* scale_lt          = nullptr; // Round 3 Bet 1B: optional 128x4 cuBLASLt MXFP8 tiled scales (M > 16)
     bool mx8_rebase_ok         = false;   // Round 8 W1B: certified all UE8M0 scales in {0} U [10,142] & finite FP8
 
+    // Native FITQ 2.0 fields (active iff mode == WeightQuantMode::FITQ2):
+    //   data            : uint32_t* streams repacked to output_major [N/16, K/16, W]
+    //   fitq_s_row      : float* [N], pre-multiplied by code unit (s_row[n] * unit)
+    //   fitq_sign_in    : uint32_t* [K/32], bit-packed input signs (1 = negate)
+    //   fitq_sign_out   : uint32_t* [N/32], bit-packed output signs (nullptr iff fitq_rot_out == 1)
+    float*    fitq_s_row       = nullptr;
+    uint32_t* fitq_sign_in     = nullptr;
+    uint32_t* fitq_sign_out    = nullptr;
+    uint8_t*  fitq_u8_shadow   = nullptr; // Round 11 Bet #2: 0-ULP row-contiguous uint8_t [N, K] shadow for fq6 PCA rerank
+    uint4*    fitq_optc_shadow = nullptr; // Round 11 Bet #3: 0-ULP pre-expanded Option-C INT8 [N/128, K/64, 512] shadow for K128 prefill
+    FitqCode  fitq_code        = FitqCode::NONE;
+    uint16_t  fitq_rot_out     = 128;
+
     size_t data_bytes() const {
         if (mode == WeightQuantMode::BF16)  return static_cast<size_t>(N) * K * 2;
         if (mode == WeightQuantMode::MXFP8) return static_cast<size_t>(N) * K;
+        if (mode == WeightQuantMode::FITQ2) {
+            return static_cast<size_t>(N / 16) * static_cast<size_t>(K / 16) *
+                   static_cast<size_t>(fitq_tile_words(fitq_code)) * sizeof(uint32_t);
+        }
         return static_cast<size_t>(N) * (K / 2); // MXFP4, INT4_G32, INT4_G16
     }
     size_t scale_bytes() const {
         if (mode == WeightQuantMode::BF16)     return 0;
+        if (mode == WeightQuantMode::FITQ2)    return static_cast<size_t>(N) * sizeof(float);
         if (mode == WeightQuantMode::INT4_G32) return static_cast<size_t>(N) * (K / 32) * 4; // __nv_bfloat162 (scale, bias)
         if (mode == WeightQuantMode::INT4_G16) return static_cast<size_t>(N) * (K / 16) * 4; // __nv_bfloat162 (scale, bias)
         return static_cast<size_t>(N) * (K / 32);
@@ -101,9 +119,20 @@ struct MoeRoutedWeights {
     uint8_t* w2_data       = nullptr;
     uint8_t* w2_scale      = nullptr;
     int num_experts        = 512;
-    int hidden_dim         = 4096; // expert_hidden_dim
+    int hidden_dim         = 4096; // expert_hidden_dim (local per-layer H_local)
     int latent_dim         = 768;  // expert_latent_dim
     W2StripeK32* w2_kmajor = nullptr;
+
+    // Native FITQ 2.0 routed MoE experts (fq3p5, output_major [E, N/16, K/16, 28]):
+    bool      is_fitq2         = false;
+    uint32_t* fitq_w1_streams  = nullptr; // [E, H_local/16, L/16, 28]
+    float*    fitq_w1_srow     = nullptr; // [E, H_local] (pre-multiplied by unit)
+    uint32_t* fitq_w1_sign_in  = nullptr; // [L/32] (shared across all E experts)
+    uint32_t* fitq_w1_sign_out = nullptr; // [E, H_local/32]
+    uint32_t* fitq_w2_streams  = nullptr; // [E, L/16, H_local/16, 28]
+    float*    fitq_w2_srow     = nullptr; // [E, L] (pre-multiplied by unit)
+    uint32_t* fitq_w2_sign_in  = nullptr; // [E, H_local/32] (per-expert!)
+    uint32_t* fitq_w2_sign_out = nullptr; // [E, L/32]
 };
 
 // Wide residual connection parameters (num_streams = 3)
@@ -117,7 +146,9 @@ struct WideResidualParams {
 struct GdpLayerWeights {
     LinearWeight wqkv_gate;     // Stacked [wq(3072), wk(9216), wv(4608), wo_gate(1536)] -> [18432, 3072]
     LinearWeight w_decay_beta;  // Stacked [w_decay(24), w_beta(72)] -> [96, 3072] (always BF16)
+    LinearWeight w_decay_beta_full; // Round 20 Bet 1 (FITQ2 TP=4): full rank-grouped [160, 5632] BF16 for owner decay_beta
     LinearWeight wo;            // [3072, 1536]
+    LinearWeight wo_full;       // Round 23 Bet 2 (FITQ2 TP=4, 12 pre-QP_SMQA blocks): full [5632, 2560] FQ5 for owner wo
     __nv_bfloat16* conv_weight = nullptr; // Stacked [q_conv(3072), k_conv(9216), v_conv(4608)] x 4 -> [16896, 4]
     __nv_bfloat16* A_log       = nullptr; // [24]
     __nv_bfloat16* dt_bias     = nullptr; // [24]
@@ -128,6 +159,8 @@ struct GdpLayerWeights {
 struct SparseMqaLayerWeights {
     LinearWeight wqkv;          // Stacked [wq(4096), wk(256), wv(256)] -> [4608, 3072]
     LinearWeight wo;            // [3072, 4096]
+    LinearWeight wqkv_full;     // Round 20 Bet 3 (FITQ2 TP=4): full [8704, 5632] (32 Q + K + V) for QP SMQA
+    LinearWeight wo_full;       // Round 20 Bet 3 (FITQ2 TP=4): full [5632, 8192] for QP SMQA
     // DSA Indexer
     __nv_bfloat16* idx_q_norm_w = nullptr; // [3072] LayerNorm weight
     __nv_bfloat16* idx_q_norm_b = nullptr; // [3072] LayerNorm bias
@@ -149,6 +182,8 @@ struct MoeLayerWeights {
     MoeRoutedWeights experts;                     // 512 MXFP4 experts (768 <-> 4096)
     LinearWeight shared_w1;                       // [4096, 3072]
     LinearWeight shared_w2;                       // [3072, 4096]
+    LinearWeight shared_w1_full;                  // Round 20 Bet 2 (FITQ2 TP=4): full [7168, 5632] permanent Option-C INT8 shadow
+    LinearWeight shared_w2_full;                  // Round 20 Bet 2 (FITQ2 TP=4): full [5632, 7168] permanent Option-C INT8 shadow
 };
 
 // Per-layer Dense FFN weights (4 layers)
@@ -191,9 +226,12 @@ struct PcaDraftHead {
     int dim              = 3072;
     int rank             = 64;
     __nv_bfloat16* V_r   = nullptr; // [rank, dim] BF16 (right singular vectors)
-    uint8_t* U_r_fp8     = nullptr; // [vocab_size, rank] FP8 E4M3 (left singular vectors * singular values)
-    float* U_r_scale     = nullptr; // [vocab_size] FP32 per-row scale
-    bool strided_tiles   = false;   // True when U_r rows are stored as [num_tiles, 1024] with orig_v = r*num_tiles + tile
+    uint8_t* U_r_fp8     = nullptr; // [vocab_local, rank] FP8 E4M3 (left singular vectors * singular values)
+    float* U_r_scale     = nullptr; // [vocab_local] FP32 per-row scale
+    bool strided_tiles   = false;   // True when U_r rows are stored as [num_tiles, tile_rows] with local_v = r*num_tiles + tile
+    int vocab_local      = 262144;  // Sharded rows per rank on TP>1 (65536 on Flash TP=4; 262144 on Nano TP=1)
+    int vocab_row0       = 0;       // Global vocab row offset for this rank (rank * vocab_local)
+    int tile_rows        = 1024;    // 512 on Flash TP=4 (128 tiles/rank), 1024 on Nano TP=1 (256 tiles)
 };
 
 // Top-level Model Weights container
@@ -258,6 +296,7 @@ struct KvPagePool {
     uint8_t*  kv_base        = nullptr;
     uint8_t*  idx_base       = nullptr;
     uint32_t* d_page_tables  = nullptr;
+    int       num_layers     = 9; // 9 for Nano (8+1), 13 for Flash (12+1)
     int       page_capacity  = 0;
     int       max_slots      = 0;
     int       table_stride   = 0; // (max_seq_len + 255) / 256 (e.g. 4096 for 1M ctx)
@@ -267,7 +306,7 @@ struct KvPagePool {
     std::vector<uint32_t> free_list;
     std::vector<std::vector<uint32_t>> slot_pages;
 
-    void allocate(int capacity_pages, int num_slots, int max_seq_len);
+    void allocate(int capacity_pages, int num_slots, int max_seq_len, int n_smqa_layers = 9);
     void free_all();
 
     int free_page_count() const { return static_cast<int>(free_list.size()); }
@@ -291,46 +330,54 @@ struct SequenceState {
     int max_seq_len = 0;
     int cur_pos     = 0; // Current committed token count
 
-    // 32 GDP layers:
-    //   conv_state: [32, 16896, conv_len] BF16 where conv_len = 3 (kernel-1) + 4 (spec rollback slots)
-    //   ssm_state : [32, 24, 64, 128] FP32 (25.2 MB total across all 32 layers)
-    //   ssm_backup: [32, 24, 64, 128] FP32 (for instant MTP verify rollback of rejected draft tokens)
+    // Default Nano-95B compile-time constants (kept for legacy tests & Nano fast paths)
     static constexpr int CONV_DIM  = 3072 + 9216 + 4608; // 16896
     static constexpr int CONV_HIST = 3;                  // kernel_size - 1
-    static constexpr int GDP_RING_SLOTS = 5;             // 5-slot conv ring (zero-copy rollback)
-    static constexpr int GDP_SPEC_MAX   = 3;             // max speculative rows t=1..3 per step
+    static constexpr int GDP_RING_SLOTS = 8;             // 8-slot conv ring (zero-copy rollback up to K=6!)
+    static constexpr int GDP_SPEC_MAX   = 6;             // max speculative rows t=1..6 per step
     static constexpr size_t CONV_LAYER_ELEMS = static_cast<size_t>(CONV_DIM) * CONV_HIST;
     static constexpr size_t SSM_LAYER_ELEMS  = 24ULL * 64ULL * 128ULL;
-    // Round 5 Bet 3 (Variant B1): Compact FP32 rank-one replay record per (spec_row, layer):
-    //   g_exp[24] (24) + k_norm[24,3,128] (9216) + d_v[24,3,64] (4608) = 13,848 floats (55,392 B)
-    //   2 ping-pong banks x 3 spec rows x 32 layers = 10.14 MiB/slot (saves 343.4 MiB across 4 slots!)
     static constexpr size_t SSM_REPLAY_LAYER_FLOATS = 24ULL + 24ULL * 3ULL * 128ULL + 24ULL * 3ULL * 64ULL;
     static constexpr size_t SSM_REPLAY_BANK_FLOATS  = static_cast<size_t>(GDP_SPEC_MAX) * 32ULL * SSM_REPLAY_LAYER_FLOATS;
 
-    __nv_bfloat16* gdp_conv_ring  = nullptr; // [5, 32, CONV_DIM, 3]
-    float*         gdp_ssm_anchor = nullptr; // [32, 24, 64, 128] (1 canonical anchor slab = 24 MiB/slot!)
-    float*         gdp_ssm_replay = nullptr; // [2, 3, 32, 13848] (2 ping-pong B1 replay banks = 10.14 MiB/slot!)
+    // Runtime-parameterized GDP & SMQA geometry (supports both Nano TP=1 and Flash TP=4!)
+    int    n_gdp_layers = 32;
+    int    n_gdp_heads  = 24;
+    int    conv_dim     = CONV_DIM;
+    int    n_smqa_total = 9;
+    size_t conv_layer_elems() const { return static_cast<size_t>(conv_dim) * CONV_HIST; }
+    size_t ssm_layer_elems()  const { return static_cast<size_t>(n_gdp_heads) * 64ULL * 128ULL; }
+    size_t ssm_replay_layer_floats() const {
+        size_t g_pad = (static_cast<size_t>(n_gdp_heads) + 3ULL) & ~3ULL; // 16-byte aligned for float4 K loads
+        return g_pad + static_cast<size_t>(n_gdp_heads) * (3ULL * 128ULL + 3ULL * 64ULL);
+    }
+    size_t ssm_replay_bank_floats() const {
+        return static_cast<size_t>(GDP_SPEC_MAX) * static_cast<size_t>(n_gdp_layers) * ssm_replay_layer_floats();
+    }
+
+    __nv_bfloat16* gdp_conv_ring  = nullptr; // [5, n_gdp_layers, conv_dim, 3]
+    float*         gdp_ssm_anchor = nullptr; // [n_gdp_layers, n_gdp_heads, 64, 128]
+    float*         gdp_ssm_replay = nullptr; // [2, 3, n_gdp_layers, ssm_replay_layer_floats]
     int     gdp_committed_buf     = 0;       // Active committed conv ring index in 0..4
     uint8_t gdp_pending_tau       = 0;       // 0..3 accepted spec rows pending deferred replay into anchor
     uint8_t gdp_replay_read_bank  = 0;       // 0 or 1: bank holding pending replay records
 
     __nv_bfloat16* gdp_conv_state_ptr() const {
-        return gdp_conv_ring + static_cast<size_t>(gdp_committed_buf) * 32ULL * CONV_LAYER_ELEMS;
+        return gdp_conv_ring + static_cast<size_t>(gdp_committed_buf) * static_cast<size_t>(n_gdp_layers) * conv_layer_elems();
     }
     float* gdp_ssm_state_ptr() const {
         return gdp_ssm_anchor;
     }
 
-    // 8 main Sparse MQA layers + 1 MTP Sparse MQA layer:
-    //   Flat mode  : kv_cache [9, max_seq_len, 528], idx_cache [9, aligned(max_seq_len), 132], page_table = nullptr
-    //   Paged mode : kv_cache = pool.kv_base, idx_cache = pool.idx_base, page_table = pool.slot_table_dev(slot),
-    //                kv_layer_stride_rows = pool.page_capacity * 256, owns_kv_alloc = false
+    // Main Sparse MQA layers + 1 MTP Sparse MQA layer (9 for Nano, 13 for Flash)
     uint8_t* smqa_kv_cache     = nullptr;
     uint8_t* smqa_idx_cache    = nullptr;
     uint32_t* smqa_page_table  = nullptr; // non-null in Paged KV mode (device pointer [table_stride])
     int kv_layer_stride_rows   = 0;       // max_seq_len in flat mode; pool.page_capacity * 256 in paged mode
     bool owns_kv_alloc         = true;
     int mtp_pos                = 0;
+    __nv_bfloat16* d_mtp_hidden = nullptr; // [dim] BF16 worker-resident MTP prev hidden (eliminates d=0 RDMA broadcast!)
+    bool mtp_hidden_synced      = false;   // Master-side flag: all TP ranks hold identical d_mtp_hidden for this slot
 
     // Native Mistral Hybrid Prefix Cache (legacy slot-local checkpoints, allocated ONLY in flat mode;
     // in Paged KV mode, global_prefixes_ holds cross-slot shared checkpoints!)
@@ -340,7 +387,7 @@ struct SequenceState {
 
     size_t total_state_bytes = 0;
 
-    void allocate(const ModelConfig& cfg, int max_len, bool paged_mode = false);
+    void allocate(const ModelConfig& cfg, int max_len, bool paged_mode = false, int tp_world = 1);
     void reset(cudaStream_t stream);
     void clear_prefix_cache();
     void save_checkpoint(PrefixCheckpoint& dst, const std::vector<int>& toks,
@@ -350,6 +397,60 @@ struct SequenceState {
     void restore_checkpoint(const PrefixCheckpoint& src, __nv_bfloat16* d_last_hidden_out,
                             int dim, cudaStream_t stream);
     void free_all();
+};
+
+// Round 6 + Round 13: Bit-identical multi-rank GPU conditional stopping-time config for Fused MTP+Trunk+Verify Super-Graph!
+struct FusedSpecCondCfg {
+    float   sw_ema[5];      // session Rao-Blackwellized survival EMAs (0..4)
+    int32_t k_min;          // minimum draft depth (1..5)
+    int32_t k_max;          // maximum draft depth (1..5 on FITQ2 TP=2, 1..4 on TP=4)
+    float   rho;            // opportunity cost (tok/ms)
+    float   cost_k2_ms;     // marginal latency K=1 -> K=2
+    float   cost_k3_ms;     // marginal latency K=2 -> K=3
+    float   cost_k4_ms;     // marginal latency K=3 -> K=4
+    float   q_k4_thresh;    // min q & p_max across d=0..2 to trigger K=4
+    float   cost_k5_ms;     // Round 13 FITQ2 TP=2: marginal latency K=4 -> K=5 (R=6 stays NM=1 + W2 SPLIT_K=2!)
+    float   q_k5_thresh;    // Round 13 FITQ2 TP=2: min q across d=0..3 to trigger K=5
+    int32_t is_master;      // 1 on rank 0, 0 on workers
+};
+
+// Round 7 Bet C + Round 18 D4: Multi-lane (B=2..8) zero-sync 4-rank CUDA 13 conditional super-graph config & device state!
+struct FusedMultiSpecCfg {
+    int32_t B;                       // 2..8
+    int32_t r_cap;                   // max total trunk rows R (<= 4*B, <= 32)
+    int32_t is_master;               // 1 on rank 0, 0 on workers
+    int32_t mtp_score_stride;
+    int32_t kv_layer_stride_rows;
+    float   rho;                     // aggregate opportunity cost (agg tok/ms)
+    float   cost_k2_ms;              // marginal latency per lane K=1 -> K=2
+    float   cost_k3_ms;              // marginal latency per lane K=2 -> K=3
+    float   cost_k4_ms;              // Round 13 R3 (FITQ2 TP=2): marginal latency per lane K=3 -> K=4 (within r_cap=4*B!)
+    float   q_k4_thresh;             // Round 13 R3 (FITQ2 TP=2): min q across d=0..2 to promote 1 hot lane to K=4
+    float   cliff_16_ms;             // Round 18 D4 (FITQ2 TP=4 B=5..8): fixed latency cliff when crossing R=16 -> 17+ (NM=2->3 + d=1 wave)
+    int32_t k_min[8];                // per-lane min depth (1..3)
+    int32_t k_max[8];                // per-lane max depth (1..4 on FITQ2 TP=2, 1..3 elsewhere)
+    int32_t mtp_base_pos[8];
+    float   sw_ema[8][4];            // [b][d] survival EMA
+    float   draft_temp[8][4];        // [b][d] proposal temperature
+    float   draft_minp[8][4];        // [b][d] proposal min_p
+    float   target_temp[8];
+    float   target_minp[8];
+    uint64_t rng_key[8];
+    uint64_t rng_step[8];
+    uint8_t*        kv_cache[8];
+    uint8_t*        idx_cache[8];
+    const uint32_t* page_table[8];
+};
+
+struct FusedMultiSpecState {
+    int32_t m1;
+    int32_t m2;
+    int32_t m3;
+    int32_t active_d1[8];  // logical lane indices continuing to d=1
+    int32_t active_d2[8];  // logical lane indices continuing to d=2
+    int32_t active_d3[8];  // logical lane indices continuing to d=3 (Round 13 R3: m3 in {0, 1})
+    float   w1_est[8];     // per-lane d=0 estimated w1 (used at d=2 decision)
+    float   w2_est[8];     // per-lane d=1 estimated w2 (used at d=2/d=3 decision)
 };
 
 // Sampling parameters (defaults match Mistral5 README recommendations)

@@ -1,4 +1,5 @@
 #include "nc_kernels.cuh"
+#include "nc_rdma.h"
 
 #include <cmath>
 #include <cuda_bf16.h>
@@ -764,16 +765,20 @@ void launch_pca_draft_lm_head(
         approx_scores_scratch, pca.vocab_size, shortlist_ids_scratch, K_short);
 
     // Stage 2: Exact dot product ONLY on the K_short selected rows of lm_head!
-    int warps_ev = 4;
-    int grid_ev = (K_short + warps_ev - 1) / warps_ev;
-    if (lm_head.mode == WeightQuantMode::MXFP8) {
-        pca_exact_shortlist_eval_kernel<true><<<grid_ev, warps_ev * 32, 0, stream>>>(
-            h, lm_head.data, lm_head.scale, shortlist_ids_scratch,
-            shortlist_logits_scratch, K_short, lm_head.K);
+    if (lm_head.mode == WeightQuantMode::FITQ2) {
+        launch_fitq_pca_rerank(h, lm_head, shortlist_ids_scratch, shortlist_logits_scratch, 1, K_short, stream);
     } else {
-        pca_exact_shortlist_eval_kernel<false><<<grid_ev, warps_ev * 32, 0, stream>>>(
-            h, lm_head.data, nullptr, shortlist_ids_scratch,
-            shortlist_logits_scratch, K_short, lm_head.K);
+        int warps_ev = 4;
+        int grid_ev = (K_short + warps_ev - 1) / warps_ev;
+        if (lm_head.mode == WeightQuantMode::MXFP8) {
+            pca_exact_shortlist_eval_kernel<true><<<grid_ev, warps_ev * 32, 0, stream>>>(
+                h, lm_head.data, lm_head.scale, shortlist_ids_scratch,
+                shortlist_logits_scratch, K_short, lm_head.K);
+        } else {
+            pca_exact_shortlist_eval_kernel<false><<<grid_ev, warps_ev * 32, 0, stream>>>(
+                h, lm_head.data, nullptr, shortlist_ids_scratch,
+                shortlist_logits_scratch, K_short, lm_head.K);
+        }
     }
 
     if (greedy || temperature <= 1e-6f || out_draft_full_probs == nullptr) {
@@ -1485,6 +1490,152 @@ __global__ void pca_fused_shortlist_r256_kernel(
     }
 }
 
+// Round 3 P1: Sharded TP=4 PCA-256 TILE_ROWS=512 Fused Shortlist Kernel (128 CTAs/rank on 65,536 rows)!
+//   - Half the SMEM of TILE_ROWS=1024 -> higher occupancy + 2 rows/lane warp top-K!
+//   - TOP_PER_TILE=4 -> K_local=512 (C=3..4); TOP_PER_TILE=8 -> K_local=1024 (C=1..2).
+template <int B_D, int TOP_PER_TILE>
+__global__ void pca_fused_shortlist_r256_tile512_kernel(
+    const float* __restrict__ h_proj,       // [B_D, 256]
+    const uint8_t* __restrict__ U_r_fp8,    // [num_tiles * 512, 256]
+    const float* __restrict__ U_r_scale,    // [num_tiles * 512]
+    int32_t* __restrict__ shortlist_ids,    // [B_D, num_tiles * TOP_PER_TILE]
+    int num_tiles,
+    bool strided_tiles)
+{
+    constexpr int TILE_ROWS = 512;
+    constexpr int RANK      = 256;
+    constexpr int MERGE_N   = 8 * TOP_PER_TILE; // 32 or 64
+    constexpr int MERGE_PER_LANE = MERGE_N / 32; // 1 or 2
+
+    int tile = blockIdx.x;
+    if (tile >= num_tiles) return;
+
+    int tid  = threadIdx.x; // 0..255
+    int warp = tid >> 5;    // 0..7
+    int lane = tid & 31;    // 0..31
+
+    __shared__ float   s_x[B_D][RANK];
+    __shared__ float   s_scores[B_D][TILE_ROWS];
+    __shared__ float   s_cval[B_D][MERGE_N];
+    __shared__ int32_t s_cid[B_D][MERGE_N];
+
+    for (int idx = tid; idx < B_D * RANK; idx += blockDim.x) {
+        int b = idx / RANK;
+        int r = idx - b * RANK;
+        s_x[b][r] = h_proj[b * RANK + r];
+    }
+    __syncthreads();
+
+    int sub_row  = tid >> 4; // 0..15
+    int sub_col  = tid & 15; // 0..15
+    int col_base = sub_col * 16;
+
+    for (int it = 0; it < 32; ++it) {
+        int row = it * 16 + sub_row; // 0..511
+        int64_t g_row = static_cast<int64_t>(tile) * TILE_ROWS + row;
+        const uint4* u_ptr = reinterpret_cast<const uint4*>(U_r_fp8 + g_row * RANK + col_base);
+        uint4 u4 = ld_cs_u4_lm(u_ptr);
+
+        float acc[B_D];
+        #pragma unroll
+        for (int b = 0; b < B_D; ++b) acc[b] = 0.0f;
+
+        auto accum_u32 = [&](uint32_t word, int c) {
+            float2 uf0 = decode_fp8x2_lm(static_cast<uint16_t>(word & 0xFFFFu));
+            float2 uf1 = decode_fp8x2_lm(static_cast<uint16_t>(word >> 16));
+            #pragma unroll
+            for (int b = 0; b < B_D; ++b) {
+                acc[b] = fmaf(uf0.x, s_x[b][c    ], acc[b]);
+                acc[b] = fmaf(uf0.y, s_x[b][c + 1], acc[b]);
+                acc[b] = fmaf(uf1.x, s_x[b][c + 2], acc[b]);
+                acc[b] = fmaf(uf1.y, s_x[b][c + 3], acc[b]);
+            }
+        };
+        accum_u32(u4.x, col_base +  0);
+        accum_u32(u4.y, col_base +  4);
+        accum_u32(u4.z, col_base +  8);
+        accum_u32(u4.w, col_base + 12);
+
+        #pragma unroll
+        for (int b = 0; b < B_D; ++b) {
+            acc[b] += __shfl_xor_sync(0xffffffffu, acc[b], 8);
+            acc[b] += __shfl_xor_sync(0xffffffffu, acc[b], 4);
+            acc[b] += __shfl_xor_sync(0xffffffffu, acc[b], 2);
+            acc[b] += __shfl_xor_sync(0xffffffffu, acc[b], 1);
+        }
+        if (sub_col == 0) {
+            float sc = U_r_scale[g_row];
+            #pragma unroll
+            for (int b = 0; b < B_D; ++b) {
+                s_scores[b][row] = acc[b] * sc;
+            }
+        }
+    }
+    __syncthreads();
+
+    int w_row_base = warp * 64 + lane;
+    for (int b = 0; b < B_D; ++b) {
+        float sv[2];
+        sv[0] = s_scores[b][w_row_base];
+        sv[1] = s_scores[b][w_row_base + 32];
+        for (int k = 0; k < TOP_PER_TILE; ++k) {
+            int bj = (sv[1] > sv[0]) ? 1 : 0;
+            float bv = sv[bj];
+            int32_t bid = w_row_base + bj * 32;
+            float wv = bv;
+            int32_t wid = bid;
+            warp_reduce_max_f32(wv, wid);
+            if (lane == 0) {
+                s_cval[b][warp * TOP_PER_TILE + k] = wv;
+                s_cid[b][warp * TOP_PER_TILE + k]  = wid;
+            }
+            if (bid == wid) {
+                if (bj == 0) sv[0] = -FLT_MAX;
+                else         sv[1] = -FLT_MAX;
+            }
+        }
+    }
+    __syncthreads();
+
+    if (warp < B_D) {
+        int b = warp;
+        float mv[MERGE_PER_LANE];
+        int32_t mid[MERGE_PER_LANE];
+        #pragma unroll
+        for (int j = 0; j < MERGE_PER_LANE; ++j) {
+            int idx = lane + j * 32;
+            mv[j]  = s_cval[b][idx];
+            mid[j] = s_cid[b][idx];
+        }
+        int K_short = num_tiles * TOP_PER_TILE;
+        int32_t* dst = shortlist_ids + static_cast<int64_t>(b) * K_short + tile * TOP_PER_TILE;
+        for (int k = 0; k < TOP_PER_TILE; ++k) {
+            float bv = mv[0];
+            int32_t bid = mid[0];
+            int bj = 0;
+            #pragma unroll
+            for (int j = 1; j < MERGE_PER_LANE; ++j) {
+                if (mv[j] > bv || (mv[j] == bv && mid[j] < bid)) {
+                    bv = mv[j]; bid = mid[j]; bj = j;
+                }
+            }
+            float wv = bv;
+            int32_t wid = bid;
+            warp_reduce_max_f32(wv, wid);
+            if (lane == 0) {
+                int32_t orig_local = strided_tiles ? (wid * num_tiles + tile) : (tile * TILE_ROWS + wid);
+                dst[k] = orig_local;
+            }
+            if (bid == wid) {
+                #pragma unroll
+                for (int j = 0; j < MERGE_PER_LANE; ++j) {
+                    if (j == bj) mv[j] = -FLT_MAX;
+                }
+            }
+        }
+    }
+}
+
 // ----------------------------------------------------------------------------
 // P0.2 Stage 3: Coalesced Exact Target MXFP8 / BF16 / Row-Major INT4-g32/g16 Gathered Rerank!
 //   MODE: 0 = BF16, 1 = MXFP8, 2 = INT4_G32, 3 = INT4_G16
@@ -1505,8 +1656,8 @@ __global__ void pca_rerank_batched_kernel(
     int lane = threadIdx.x & 31;
     int idx  = blockIdx.x * 8 + warp;
 
-    // Cache h[b, 0..3071] in 6 KiB shared memory (coalesced uint4 load!)
-    __shared__ __nv_bfloat16 s_h[3072];
+    // Cache h[b, 0..dim-1] in shared memory (coalesced uint4 load; supports Nano 3072 & Flash 5632!)
+    __shared__ __nv_bfloat16 s_h[6144];
     const uint4* h_u4 = reinterpret_cast<const uint4*>(h_batch + static_cast<int64_t>(b) * dim);
     uint4* sh_u4 = reinterpret_cast<uint4*>(s_h);
     int d_vec = dim >> 3;
@@ -2203,9 +2354,10 @@ __global__ void pv_k3_block_verify_kernel(
     const int32_t* __restrict__ tile_best_id,        // [R, 64]
     int32_t* __restrict__ out_accepted,              // [B]
     int32_t* __restrict__ out_next_tok,              // [B]
-    float*   __restrict__ out_sw,                    // optional [B * 3] exact s_w[1..3] (-1.0f if unattempted)
+    float*   __restrict__ out_sw,                    // optional [B * sw_stride] exact s_w[1..sw_stride] (-1.0f if unattempted)
     PvOracleStats* __restrict__ out_oracle,          // optional [B] Round 4 Step 0 counterfactual oracle stats
-    int use_block_verify)
+    int use_block_verify,
+    int sw_stride)
 {
     int b    = blockIdx.x;
     int tid  = threadIdx.x;
@@ -2213,13 +2365,13 @@ __global__ void pv_k3_block_verify_kernel(
     int lane = tid & 31;
 
     ParallelVerifyLaneDesc ld = ldescs[b];
-    int k = ld.k; // 0..3
+    int k = (ld.k <= 7) ? ld.k : 7; // 0..7
 
-    __shared__ float   s_gmax[4];
-    __shared__ int32_t s_argmax[4];
-    __shared__ double  s_zin[4];
-    __shared__ double  s_zout[4];
-    __shared__ int32_t s_out_id[4];
+    __shared__ float   s_gmax[8];
+    __shared__ int32_t s_argmax[8];
+    __shared__ double  s_zin[8];
+    __shared__ double  s_zout[8];
+    __shared__ int32_t s_out_id[8];
 
     __shared__ float   s_twv[2];
     __shared__ int32_t s_twi[2];
@@ -2289,8 +2441,8 @@ __global__ void pv_k3_block_verify_kernel(
             out_accepted[b] = tau;
             out_next_tok[b] = next_tok;
             if (out_sw != nullptr) {
-                for (int d = 0; d < 3; ++d) {
-                    out_sw[b * 3 + d] = (d < k) ? ((d < tau) ? 1.0f : 0.0f) : -1.0f;
+                for (int d = 0; d < sw_stride; ++d) {
+                    out_sw[b * sw_stride + d] = (d < k) ? ((d < tau) ? 1.0f : 0.0f) : -1.0f;
                 }
             }
             if (out_oracle != nullptr) {
@@ -2311,9 +2463,7 @@ __global__ void pv_k3_block_verify_kernel(
             out_accepted[b] = 0;
             out_next_tok[b] = (s_out_id[0] >= 0) ? s_out_id[0] : s_argmax[0];
             if (out_sw != nullptr) {
-                out_sw[b * 3 + 0] = -1.0f;
-                out_sw[b * 3 + 1] = -1.0f;
-                out_sw[b * 3 + 2] = -1.0f;
+                for (int d = 0; d < sw_stride; ++d) out_sw[b * sw_stride + d] = -1.0f;
             }
             if (out_oracle != nullptr) {
                 PvOracleStats os{};
@@ -2324,13 +2474,14 @@ __global__ void pv_k3_block_verify_kernel(
         return;
     }
 
-    // 4. Stochastic Verification (k = 1..3, prop_mode = 1 Dirac copy OR 2 Sparse proposal)
+    // 4. Stochastic Verification (k = 1..6, k_sparse prefix Sparse + suffix Dirac copy!)
+    const int k_sp  = (ld.k_sparse >= 0) ? ld.k_sparse : ((ld.prop_mode == 2) ? k : 0);
     double inv_T    = 1.0 / static_cast<double>(ld.temperature);
     double log_minp = (ld.min_p > 0.0f) ? (static_cast<double>(ld.temperature) * log(static_cast<double>(ld.min_p))) : -1e300;
 
-    __shared__ double  s_w[4];
-    __shared__ double  s_din[3];
-    __shared__ double  s_dout[3];
+    __shared__ double  s_w[8];
+    __shared__ double  s_din[7];
+    __shared__ double  s_dout[7];
     __shared__ double  s_red[8];
     __shared__ int32_t s_tau;
     __shared__ int32_t s_need_inside;
@@ -2346,7 +2497,7 @@ __global__ void pv_k3_block_verify_kernel(
             double z_i    = s_zin[i] + s_zout[i];
             double zv     = static_cast<double>(logits_f32[static_cast<int64_t>(ld.row0 + i) * vocab_size + xi]);
             double p_xi   = (zv >= cut_i && z_i > 0.0) ? (exp((zv - gmax_i) * inv_T) / z_i) : 0.0;
-            double q_xi   = (ld.prop_mode == 1) ? 1.0 : arena_sampled_q[ld.prop_base + i];
+            double q_xi   = (i < k_sp) ? arena_sampled_q[ld.prop_base + i] : 1.0;
             if (use_block_verify) {
                 double ratio = (q_xi > 0.0) ? (p_xi / q_xi) : 0.0;
                 double wi    = s_w[i] * ratio;
@@ -2358,8 +2509,8 @@ __global__ void pv_k3_block_verify_kernel(
             }
         }
         if (out_sw != nullptr) {
-            for (int d = 0; d < 3; ++d) {
-                out_sw[b * 3 + d] = (d < k) ? static_cast<float>(s_w[d + 1]) : -1.0f;
+            for (int d = 0; d < sw_stride; ++d) {
+                out_sw[b * sw_stride + d] = (d < k) ? static_cast<float>(s_w[d + 1]) : -1.0f;
             }
         }
     }
@@ -2370,7 +2521,7 @@ __global__ void pv_k3_block_verify_kernel(
         for (int j = 0; j < k; ++j) {
             double wj = s_w[j];
             double zj = s_zin[j] + s_zout[j];
-            if (ld.prop_mode == 1) {
+            if (j >= k_sp) {
                 if (tid == 0) {
                     s_din[j]  = 0.0;
                     s_dout[j] = (zj > 0.0) ? (wj * (s_zout[j] / zj)) : 0.0;
@@ -2537,7 +2688,7 @@ __global__ void pv_k3_block_verify_kernel(
                 double Dtot = Dout + Din;
                 double u_mix = philox_u64(ld.rng_key, ld.rng_step,
                                           static_cast<uint32_t>(b), static_cast<uint32_t>(tau), 3u, 0u);
-                if (Dtot <= 0.0 || ld.prop_mode == 1 || Din <= 0.0 || (u_mix * Dtot < Dout)) {
+                if (Dtot <= 0.0 || tau >= k_sp || Din <= 0.0 || (u_mix * Dtot < Dout)) {
                     s_need_inside = 0;
                     out_accepted[b] = tau;
                     out_next_tok[b] = (s_out_id[tau] >= 0) ? s_out_id[tau] : s_argmax[tau];
@@ -2566,8 +2717,8 @@ __global__ void pv_k3_block_verify_kernel(
                 out_accepted[b] = k;
                 out_next_tok[b] = (s_out_id[k] >= 0) ? s_out_id[k] : s_argmax[k];
             } else {
-                s_need_inside = (ld.prop_mode == 2) ? 2 : 0; // 2 = need Din with w_eff=1.0
-                if (ld.prop_mode == 1) {
+                s_need_inside = (tau < k_sp) ? 2 : 0; // 2 = need Din with w_eff=1.0
+                if (tau >= k_sp) {
                     out_accepted[b] = tau;
                     out_next_tok[b] = (s_out_id[tau] >= 0) ? s_out_id[tau] : s_argmax[tau];
                 }
@@ -2857,20 +3008,24 @@ void launch_pca_draft_batched(
             }
         }
 
-        // Stage 3: Coalesced Exact Target MXFP8 / BF16 / Row-Major INT4-g32/g16 Gathered Rerank!
-        dim3 rerank_grid((eff_K + 7) / 8, bc);
-        if (lm_head.mode == WeightQuantMode::MXFP8) {
-            pca_rerank_batched_kernel<1><<<rerank_grid, 256, 0, stream>>>(
-                h_sub, lm_head.data, lm_head.scale, ids_sub, logits_sub, eff_K, lm_head.K);
-        } else if (lm_head.mode == WeightQuantMode::INT4_G32) {
-            pca_rerank_batched_kernel<2><<<rerank_grid, 256, 0, stream>>>(
-                h_sub, lm_head.data, lm_head.scale, ids_sub, logits_sub, eff_K, lm_head.K);
-        } else if (lm_head.mode == WeightQuantMode::INT4_G16) {
-            pca_rerank_batched_kernel<3><<<rerank_grid, 256, 0, stream>>>(
-                h_sub, lm_head.data, lm_head.scale, ids_sub, logits_sub, eff_K, lm_head.K);
+        // Stage 3: Coalesced Exact Target MXFP8 / BF16 / Row-Major INT4-g32/g16 / FITQ2 Gathered Rerank!
+        if (lm_head.mode == WeightQuantMode::FITQ2) {
+            launch_fitq_pca_rerank(h_sub, lm_head, ids_sub, logits_sub, bc, eff_K, stream);
         } else {
-            pca_rerank_batched_kernel<0><<<rerank_grid, 256, 0, stream>>>(
-                h_sub, lm_head.data, nullptr, ids_sub, logits_sub, eff_K, lm_head.K);
+            dim3 rerank_grid((eff_K + 7) / 8, bc);
+            if (lm_head.mode == WeightQuantMode::MXFP8) {
+                pca_rerank_batched_kernel<1><<<rerank_grid, 256, 0, stream>>>(
+                    h_sub, lm_head.data, lm_head.scale, ids_sub, logits_sub, eff_K, lm_head.K);
+            } else if (lm_head.mode == WeightQuantMode::INT4_G32) {
+                pca_rerank_batched_kernel<2><<<rerank_grid, 256, 0, stream>>>(
+                    h_sub, lm_head.data, lm_head.scale, ids_sub, logits_sub, eff_K, lm_head.K);
+            } else if (lm_head.mode == WeightQuantMode::INT4_G16) {
+                pca_rerank_batched_kernel<3><<<rerank_grid, 256, 0, stream>>>(
+                    h_sub, lm_head.data, lm_head.scale, ids_sub, logits_sub, eff_K, lm_head.K);
+            } else {
+                pca_rerank_batched_kernel<0><<<rerank_grid, 256, 0, stream>>>(
+                    h_sub, lm_head.data, nullptr, ids_sub, logits_sub, eff_K, lm_head.K);
+            }
         }
 
         // Stage 4: Finalize sparse (id, q) + 32 KiB bitset + Philox draft sample (+ optional DraftRowStats)!
@@ -2914,7 +3069,8 @@ void launch_parallel_block_verify(
     bool use_block_verify,
     cudaStream_t stream,
     float* out_sw,
-    PvOracleStats* out_oracle)
+    PvOracleStats* out_oracle,
+    int sw_stride)
 {
     if (R <= 0 || B <= 0) return;
     dim3 g(PARALLEL_VERIFY_TILES, R);
@@ -2930,7 +3086,7 @@ void launch_parallel_block_verify(
         pv_scratch.tile_max, pv_scratch.tile_argmax,
         pv_scratch.tile_z_in, pv_scratch.tile_z_out,
         pv_scratch.tile_best_key, pv_scratch.tile_best_id,
-        out_accepted, out_next_tok, out_sw, out_oracle, use_block_verify ? 1 : 0);
+        out_accepted, out_next_tok, out_sw, out_oracle, use_block_verify ? 1 : 0, sw_stride);
 }
 
 void launch_parallel_sample_one(
@@ -2957,6 +3113,1295 @@ void launch_parallel_sample_one(
     pv_sample_one_k3_kernel<<<1, 64, 0, stream>>>(
         is_greedy, pv_scratch.tile_max, pv_scratch.tile_argmax,
         pv_scratch.tile_best_key, pv_scratch.tile_best_id, out_token_id);
+}
+
+namespace {
+
+__global__ void scatter_greedy_draft_tokens_kernel(
+    const int32_t* __restrict__ d_argmax,
+    int B_d,
+    const DraftLaneDesc* __restrict__ descs,
+    int32_t* __restrict__ d_verify_window)
+{
+    int b = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+    if (b < B_d) {
+        d_verify_window[descs[b].out_win_idx] = d_argmax[b];
+    }
+}
+
+__global__ void greedy_verify_from_argmax_kernel(
+    const int32_t* __restrict__ d_argmax,
+    int B,
+    const ParallelVerifyLaneDesc* __restrict__ lane_descs,
+    const int32_t* __restrict__ d_verify_window,
+    int32_t* __restrict__ out_accepted,
+    int32_t* __restrict__ out_next_tok,
+    float* __restrict__ out_sw,
+    PvOracleStats* __restrict__ out_oracle,
+    int sw_stride)
+{
+    int b = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+    if (b >= B) return;
+    ParallelVerifyLaneDesc ld = lane_descs[b];
+    int k = ld.k;
+    int tau = k;
+    int32_t next_tok = d_argmax[ld.row0 + k];
+    for (int i = 0; i < k; ++i) {
+        int32_t dtok = d_verify_window[ld.win_base + i + 1];
+        if (d_argmax[ld.row0 + i] != dtok) {
+            tau = i;
+            next_tok = d_argmax[ld.row0 + i];
+            break;
+        }
+    }
+    out_accepted[b] = tau;
+    out_next_tok[b] = next_tok;
+    if (out_sw != nullptr) {
+        for (int d = 0; d < sw_stride; ++d) {
+            out_sw[b * sw_stride + d] = (d < k) ? ((d < tau) ? 1.0f : 0.0f) : -1.0f;
+        }
+    }
+    if (out_oracle != nullptr) {
+        PvOracleStats os{};
+        os.w1 = (0 < k) ? ((0 < tau) ? 1.0f : 0.0f) : -1.0f;
+        os.w2 = (1 < k) ? ((1 < tau) ? 1.0f : 0.0f) : -1.0f;
+        os.w3 = (2 < k) ? ((2 < tau) ? 1.0f : 0.0f) : -1.0f;
+        os.d0 = -1.0f;
+        out_oracle[b] = os;
+    }
+}
+
+} // namespace
+
+void launch_scatter_greedy_draft_tokens(
+    const int32_t* d_argmax,
+    int B_d,
+    const DraftLaneDesc* d_draft_descs,
+    int32_t* d_verify_window,
+    cudaStream_t stream)
+{
+    if (B_d <= 0) return;
+    scatter_greedy_draft_tokens_kernel<<<1, 32, 0, stream>>>(d_argmax, B_d, d_draft_descs, d_verify_window);
+}
+
+void launch_greedy_verify_from_argmax(
+    const int32_t* d_argmax,
+    int B,
+    const ParallelVerifyLaneDesc* d_lane_descs,
+    const int32_t* d_verify_window,
+    int32_t* out_accepted,
+    int32_t* out_next_tok,
+    float* out_sw,
+    PvOracleStats* out_oracle,
+    cudaStream_t stream,
+    int sw_stride)
+{
+    if (B <= 0) return;
+    greedy_verify_from_argmax_kernel<<<1, 32, 0, stream>>>(
+        d_argmax, B, d_lane_descs, d_verify_window, out_accepted, out_next_tok, out_sw, out_oracle, sw_stride);
+}
+
+// ============================================================================
+// P4: Distributed T > 0 Sharded Stochastic Sampling & Block-Verify Kernels
+// ============================================================================
+namespace {
+
+__global__ void dist_draft_local_compact_kernel(
+    const float* __restrict__ logits_local_f32,
+    int cols_local, int global_col_offset, int max_local_k,
+    const DraftLaneDesc* __restrict__ descs,
+    const float* __restrict__ tile_max,
+    RdmaSparsePair* __restrict__ out_local_pairs,
+    int32_t* __restrict__ out_local_cnts,
+    int32_t* __restrict__ out_row_prop_slots)
+{
+    const int tile = blockIdx.x; // 0..31
+    const int b    = blockIdx.y; // 0..B_d-1
+    DraftLaneDesc d = descs[b];
+    if (tile == 0 && threadIdx.x == 0) {
+        out_row_prop_slots[b] = (d.greedy == 0 && d.temperature > 1e-6f) ? d.prop_slot : -1;
+    }
+    if (d.greedy != 0 || d.temperature <= 1e-6f || d.prop_slot < 0) return;
+
+    double gmax   = static_cast<double>(tile_max[b * PARALLEL_VERIFY_TILES + 0]);
+    double cutoff = (d.min_p > 0.0f)
+        ? (gmax + static_cast<double>(d.temperature) * log(static_cast<double>(d.min_p)))
+        : -1e300;
+
+    int chunk = (cols_local + 31) >> 5;
+    int c0 = tile * chunk;
+    int c1 = (c0 + chunk < cols_local) ? (c0 + chunk) : cols_local;
+    const float* row = logits_local_f32 + static_cast<int64_t>(b) * cols_local;
+    RdmaSparsePair* dst = out_local_pairs + static_cast<int64_t>(b) * max_local_k;
+    int32_t* cnt_ptr = out_local_cnts + b;
+
+    for (int c = c0 + static_cast<int>(threadIdx.x); c < c1; c += blockDim.x) {
+        float lv = row[c];
+        if (static_cast<double>(lv) >= cutoff) {
+            int32_t pos = atomicAdd(cnt_ptr, 1);
+            if (pos < max_local_k) {
+                dst[pos] = RdmaSparsePair{global_col_offset + c, lv};
+            }
+        }
+    }
+}
+
+__global__ void dist_draft_finalize_kernel(
+    const DraftLaneDesc* __restrict__ descs,
+    const float* __restrict__ tile_max,
+    const int32_t* __restrict__ tile_argmax,
+    int32_t* __restrict__ arena_ids,
+    double*  __restrict__ arena_probs,
+    int32_t* __restrict__ arena_counts,
+    double*  __restrict__ arena_sampled_q,
+    uint32_t* __restrict__ arena_bitsets,
+    int32_t* __restrict__ d_verify_window)
+{
+    int b    = blockIdx.x;
+    int tid  = threadIdx.x;
+    int warp = tid >> 5;
+    int lane = tid & 31;
+    DraftLaneDesc d = descs[b];
+
+    float   gmax_f  = tile_max[b * PARALLEL_VERIFY_TILES + 0];
+    int32_t gargmax = tile_argmax[b * PARALLEL_VERIFY_TILES + 0];
+
+    if (d.greedy != 0 || d.temperature <= 1e-6f || d.prop_slot < 0) {
+        if (tid == 0) d_verify_window[d.out_win_idx] = gargmax;
+        return;
+    }
+
+    int32_t raw_cnt = arena_counts[d.prop_slot];
+    int32_t cnt = (raw_cnt < SPARSE_DRAFT_MAX_K) ? raw_cnt : SPARSE_DRAFT_MAX_K;
+    if (tid == 0) arena_counts[d.prop_slot] = cnt;
+
+    int32_t*  out_ids   = arena_ids     + static_cast<int64_t>(d.prop_slot) * SPARSE_DRAFT_MAX_K;
+    double*   out_probs = arena_probs   + static_cast<int64_t>(d.prop_slot) * SPARSE_DRAFT_MAX_K;
+    uint32_t* bs        = arena_bitsets + static_cast<int64_t>(d.prop_slot) * SPARSE_BITSET_U32;
+
+    double gmax  = static_cast<double>(gmax_f);
+    double inv_T = 1.0 / static_cast<double>(d.temperature);
+
+    __shared__ double  s_dval[8];
+    __shared__ int32_t s_didx[8];
+    __shared__ double  s_bp[8];
+
+    double local_z = 0.0;
+    for (int m = tid; m < cnt; m += blockDim.x) {
+        double w = exp((out_probs[m] - gmax) * inv_T);
+        out_probs[m] = w;
+        local_z += w;
+        int32_t vid = out_ids[m];
+        atomicOr(&bs[vid >> 5], 1u << (vid & 31));
+    }
+    double wz = warp_reduce_sum_f64(local_z);
+    if (lane == 0) s_dval[warp] = wz;
+    __syncthreads();
+    if (tid == 0) {
+        double tot = 0.0;
+        for (int w = 0; w < 8; ++w) tot += s_dval[w];
+        s_dval[0] = tot;
+    }
+    __syncthreads();
+    double inv_z = (s_dval[0] > 0.0) ? (1.0 / s_dval[0]) : 0.0;
+
+    double best_key = 1e300;
+    int32_t best_id = gargmax;
+    double best_p   = 1.0;
+
+    for (int m = tid; m < cnt; m += blockDim.x) {
+        double p = out_probs[m] * inv_z;
+        out_probs[m] = p;
+        if (p > 0.0) {
+            int32_t vid = out_ids[m];
+            double u = philox_u64(d.rng_key, d.rng_step,
+                                  static_cast<uint32_t>(d.logical_lane),
+                                  static_cast<uint32_t>(d.draft_depth), 1u,
+                                  static_cast<uint32_t>(vid));
+            double key = -log(u) / p;
+            if (key < best_key || (key == best_key && vid < best_id)) {
+                best_key = key; best_id = vid; best_p = p;
+            }
+        }
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        double ok  = __shfl_xor_sync(0xffffffffu, best_key, off);
+        int32_t oi = __shfl_xor_sync(0xffffffffu, best_id, off);
+        double op  = __shfl_xor_sync(0xffffffffu, best_p, off);
+        if (ok < best_key || (ok == best_key && oi < best_id)) {
+            best_key = ok; best_id = oi; best_p = op;
+        }
+    }
+    if (lane == 0) { s_dval[warp] = best_key; s_didx[warp] = best_id; s_bp[warp] = best_p; }
+    __syncthreads();
+    if (tid == 0) {
+        double fk = s_dval[0]; int32_t fi = s_didx[0]; double fp = s_bp[0];
+        for (int w = 1; w < 8; ++w) {
+            if (s_dval[w] < fk || (s_dval[w] == fk && s_didx[w] < fi)) {
+                fk = s_dval[w]; fi = s_didx[w]; fp = s_bp[w];
+            }
+        }
+        d_verify_window[d.out_win_idx] = fi;
+        arena_sampled_q[d.prop_slot]   = fp;
+    }
+}
+
+// Round 3 P1: Pack local exact-MXFP8 reranked candidates into RdmaSparsePair[] for 1-hop AllGather!
+__global__ void pca_dist_pack_pairs_kernel(
+    const int32_t* __restrict__ short_ids,     // [B_d, K_local] local indices [0..vocab_local-1]
+    const float* __restrict__ short_logits,    // [B_d, K_local] exact MXFP8/FITQ2 FP32 logits
+    int K_local, int vocab_row0,
+    const DraftLaneDesc* __restrict__ descs,
+    RdmaSparsePair* __restrict__ out_pairs,    // [B_d, K_local]
+    int32_t* __restrict__ out_cnts,            // [B_d]
+    int32_t* __restrict__ out_prop_slots,      // [B_d]
+    bool local_minp_prefilter)
+{
+    int b    = blockIdx.x;
+    int tid  = threadIdx.x;
+    int warp = tid >> 5;
+    int lane = tid & 31;
+    DraftLaneDesc d = descs[b];
+
+    const int32_t* ids_b = short_ids    + static_cast<int64_t>(b) * K_local;
+    const float*   lgt_b = short_logits + static_cast<int64_t>(b) * K_local;
+    RdmaSparsePair* dst  = out_pairs    + static_cast<int64_t>(b) * K_local;
+
+    const bool is_stoch = (d.greedy == 0 && d.temperature > 1e-6f && d.prop_slot >= 0);
+    const int32_t eff_slot = is_stoch ? d.prop_slot : (d.logical_lane * 4 + d.draft_depth);
+
+    if (is_stoch) {
+        // Round 14 Exact Deterministic Local min_p Pre-Filter: since local_max <= global_max ALWAYS,
+        // any candidate with logit < local_max + T * log(min_p) is guaranteed to fail global min_p!
+        // Preserves exact ascending index order via s_keep_bits -> 0.0 ULP exact parity & ~40x smaller RDMA AllGather!
+        if (local_minp_prefilter && d.min_p > 0.0f && K_local > 32 && K_local <= 4096) {
+            float lmax = -FLT_MAX;
+            for (int i = tid; i < K_local; i += blockDim.x) {
+                float lv = lgt_b[i];
+                if (lv > lmax) lmax = lv;
+            }
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                float ov = __shfl_xor_sync(0xffffffffu, lmax, off);
+                if (ov > lmax) lmax = ov;
+            }
+            __shared__ float s_lmax[8];
+            __shared__ uint32_t s_keep_bits[128]; // up to 4096 bits
+            __shared__ int32_t s_word_off[128];
+            if (lane == 0) s_lmax[warp] = lmax;
+            __syncthreads();
+            if (tid == 0) {
+                float fm = s_lmax[0];
+                for (int w = 1; w < 8; ++w) if (s_lmax[w] > fm) fm = s_lmax[w];
+                s_lmax[0] = fm;
+            }
+            __syncthreads();
+            const double cut = static_cast<double>(s_lmax[0]) +
+                               static_cast<double>(d.temperature) * log(static_cast<double>(d.min_p));
+            const int n_words = (K_local + 31) >> 5;
+            for (int wi = warp; wi < n_words; wi += 8) {
+                int i = (wi << 5) + lane;
+                bool keep = (i < K_local) && (static_cast<double>(lgt_b[i]) >= cut);
+                uint32_t mask = __ballot_sync(0xffffffffu, keep);
+                if (lane == 0) s_keep_bits[wi] = mask;
+            }
+            __syncthreads();
+            if (tid == 0) {
+                int tot = 0;
+                for (int wi = 0; wi < n_words; ++wi) {
+                    s_word_off[wi] = tot;
+                    tot += __popc(s_keep_bits[wi]);
+                }
+                out_cnts[b]       = tot;
+                out_prop_slots[b] = eff_slot;
+            }
+            __syncthreads();
+            for (int wi = warp; wi < n_words; wi += 8) {
+                uint32_t mask = s_keep_bits[wi];
+                if ((mask >> lane) & 1u) {
+                    int i = (wi << 5) + lane;
+                    int pos = s_word_off[wi] + __popc(mask & ((1u << lane) - 1u));
+                    dst[pos] = RdmaSparsePair{vocab_row0 + ids_b[i], lgt_b[i]};
+                }
+            }
+            return;
+        }
+        if (tid == 0) {
+            out_cnts[b]       = K_local;
+            out_prop_slots[b] = eff_slot;
+        }
+        for (int i = tid; i < K_local; i += blockDim.x) {
+            dst[i] = RdmaSparsePair{vocab_row0 + ids_b[i], lgt_b[i]};
+        }
+        return;
+    }
+
+    // Greedy lane: reduce locally to 1 single best (global_id, logit) pair (8 bytes on wire!)
+    float best_v = -FLT_MAX;
+    int32_t best_id = vocab_row0;
+    for (int i = tid; i < K_local; i += blockDim.x) {
+        float lv = lgt_b[i];
+        int32_t gid = vocab_row0 + ids_b[i];
+        if (lv > best_v || (lv == best_v && gid < best_id)) {
+            best_v = lv; best_id = gid;
+        }
+    }
+    warp_reduce_max_f32(best_v, best_id);
+    __shared__ float   s_v[8];
+    __shared__ int32_t s_i[8];
+    if (lane == 0) { s_v[warp] = best_v; s_i[warp] = best_id; }
+    __syncthreads();
+    if (tid == 0) {
+        float fv = s_v[0]; int32_t fi = s_i[0];
+        for (int w = 1; w < 8; ++w) {
+            if (s_v[w] > fv || (s_v[w] == fv && s_i[w] < fi)) { fv = s_v[w]; fi = s_i[w]; }
+        }
+        dst[0] = RdmaSparsePair{fi, fv};
+        out_cnts[b]       = 1;
+        out_prop_slots[b] = eff_slot;
+    }
+}
+
+// Round 3 P1: Single-Hop Global PCA Draft Finalizer (global max + global min_p cutoff + race-free
+// compaction BEFORE populating arena.bitsets + exact FP64 softmax + Philox sampling!)
+__global__ void dist_pca_draft_finalize_kernel(
+    const DraftLaneDesc* __restrict__ descs,
+    int32_t* __restrict__ arena_ids,
+    double*  __restrict__ arena_probs,
+    int32_t* __restrict__ arena_counts,
+    double*  __restrict__ arena_sampled_q,
+    uint32_t* __restrict__ arena_bitsets,
+    int32_t* __restrict__ d_verify_window,
+    DraftRowStats* __restrict__ out_stats)
+{
+    int b    = blockIdx.x;
+    int tid  = threadIdx.x;
+    int warp = tid >> 5;
+    int lane = tid & 31;
+    DraftLaneDesc d = descs[b];
+
+    const bool is_stoch = (d.greedy == 0 && d.temperature > 1e-6f && d.prop_slot >= 0);
+    const int32_t eff_slot = is_stoch ? d.prop_slot : (d.logical_lane * 4 + d.draft_depth);
+
+    int32_t raw_cnt = arena_counts[eff_slot];
+    if (raw_cnt > SPARSE_DRAFT_MAX_K) raw_cnt = SPARSE_DRAFT_MAX_K;
+    if (raw_cnt <= 0) {
+        if (tid == 0) d_verify_window[d.out_win_idx] = 0;
+        return;
+    }
+
+    int32_t* out_ids   = arena_ids   + static_cast<int64_t>(eff_slot) * SPARSE_DRAFT_MAX_K;
+    double*  out_probs = arena_probs + static_cast<int64_t>(eff_slot) * SPARSE_DRAFT_MAX_K;
+
+    __shared__ double   s_dval[8];
+    __shared__ int32_t  s_didx[8];
+    __shared__ double   s_bp[8];
+    __shared__ uint32_t s_surv_bits[128]; // 4096 bits = 512 B SMEM
+
+    double  lmax = -1e300;
+    int32_t larg = INT32_MAX;
+    for (int m = tid; m < raw_cnt; m += blockDim.x) {
+        double  lv  = out_probs[m];
+        int32_t vid = out_ids[m];
+        if (lv > lmax || (lv == lmax && vid < larg)) {
+            lmax = lv; larg = vid;
+        }
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        double  ov = __shfl_xor_sync(0xffffffffu, lmax, off);
+        int32_t oi = __shfl_xor_sync(0xffffffffu, larg, off);
+        if (ov > lmax || (ov == lmax && oi < larg)) { lmax = ov; larg = oi; }
+    }
+    if (lane == 0) { s_dval[warp] = lmax; s_didx[warp] = larg; }
+    __syncthreads();
+    if (tid == 0) {
+        double fv = s_dval[0]; int32_t fi = s_didx[0];
+        for (int w = 1; w < 8; ++w) {
+            if (s_dval[w] > fv || (s_dval[w] == fv && s_didx[w] < fi)) { fv = s_dval[w]; fi = s_didx[w]; }
+        }
+        s_dval[0] = fv;
+        s_didx[0] = fi;
+    }
+    __syncthreads();
+
+    const double  gmax    = s_dval[0];
+    const int32_t gargmax = s_didx[0];
+
+    if (!is_stoch) {
+        if (tid == 0) d_verify_window[d.out_win_idx] = gargmax;
+        return;
+    }
+
+    const double inv_T  = 1.0 / static_cast<double>(d.temperature);
+    const double cutoff = (d.min_p > 0.0f)
+        ? (gmax + static_cast<double>(d.temperature) * log(static_cast<double>(d.min_p)))
+        : -1e300;
+
+    if (tid < 128) s_surv_bits[tid] = 0u;
+    __syncthreads();
+
+    double local_z = 0.0;
+    const int n_words = (raw_cnt + 31) >> 5;
+    for (int widx = warp; widx < n_words; widx += 8) {
+        int m = (widx << 5) + lane;
+        bool keep = false;
+        if (m < raw_cnt) {
+            double lv = out_probs[m];
+            if (lv >= cutoff) {
+                keep = true;
+                double w = exp((lv - gmax) * inv_T);
+                out_probs[m] = w;
+                local_z += w;
+            }
+        }
+        uint32_t mask = __ballot_sync(0xffffffffu, keep);
+        if (lane == 0) s_surv_bits[widx] = mask;
+    }
+    double wz = warp_reduce_sum_f64(local_z);
+    if (lane == 0) s_dval[warp] = wz;
+    __syncthreads();
+
+    uint32_t* bs = arena_bitsets + static_cast<int64_t>(d.prop_slot) * SPARSE_BITSET_U32;
+    if (tid == 0) {
+        double tot_z = 0.0;
+        for (int w = 0; w < 8; ++w) tot_z += s_dval[w];
+        double inv_z = (tot_z > 0.0) ? (1.0 / tot_z) : 0.0;
+        s_dval[0] = inv_z;
+
+        int tot_keep = 0;
+        for (int wi = 0; wi < n_words; ++wi) tot_keep += __popc(s_surv_bits[wi]);
+        s_didx[0] = tot_keep;
+
+        if (tot_keep < raw_cnt) {
+            int dst = 0;
+            for (int wi = 0; wi < n_words; ++wi) {
+                uint32_t bits = s_surv_bits[wi];
+                while (bits != 0u) {
+                    int bpos = __ffs(bits) - 1;
+                    bits &= (bits - 1u);
+                    int src = (wi << 5) + bpos;
+                    int32_t vid = out_ids[src];
+                    double  p   = out_probs[src] * inv_z;
+                    out_ids[dst]   = vid;
+                    out_probs[dst] = p;
+                    bs[vid >> 5] |= (1u << (vid & 31));
+                    dst++;
+                }
+            }
+            arena_counts[d.prop_slot] = dst;
+        } else {
+            arena_counts[d.prop_slot] = raw_cnt;
+        }
+    }
+    __syncthreads();
+
+    const int    cnt   = s_didx[0];
+    const double inv_z = s_dval[0];
+    if (cnt == raw_cnt) {
+        for (int m = tid; m < cnt; m += blockDim.x) {
+            out_probs[m] *= inv_z;
+            int32_t vid = out_ids[m];
+            atomicOr(&bs[vid >> 5], 1u << (vid & 31));
+        }
+        __syncthreads();
+    }
+
+    double  best_key = 1e300;
+    int32_t best_id  = gargmax;
+    double  best_p   = 1.0;
+    double  local_H  = 0.0;
+
+    for (int m = tid; m < cnt; m += blockDim.x) {
+        double p = out_probs[m];
+        if (p > 0.0) {
+            if (out_stats != nullptr) local_H -= p * log(p);
+            int32_t vid = out_ids[m];
+            double u = philox_u64(d.rng_key, d.rng_step,
+                                  static_cast<uint32_t>(d.logical_lane),
+                                  static_cast<uint32_t>(d.draft_depth), 1u,
+                                  static_cast<uint32_t>(vid));
+            double key = -log(u) / p;
+            if (key < best_key || (key == best_key && vid < best_id)) {
+                best_key = key; best_id = vid; best_p = p;
+            }
+        }
+    }
+    double wH = (out_stats != nullptr) ? warp_reduce_sum_f64(local_H) : 0.0;
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        double  ok = __shfl_xor_sync(0xffffffffu, best_key, off);
+        int32_t oi = __shfl_xor_sync(0xffffffffu, best_id, off);
+        double  op = __shfl_xor_sync(0xffffffffu, best_p, off);
+        if (ok < best_key || (ok == best_key && oi < best_id)) {
+            best_key = ok; best_id = oi; best_p = op;
+        }
+    }
+    __shared__ double s_H[8];
+    if (lane == 0) { s_dval[warp] = best_key; s_didx[warp] = best_id; s_bp[warp] = best_p; s_H[warp] = wH; }
+    __syncthreads();
+    if (tid == 0) {
+        double fk = s_dval[0]; int32_t fi = s_didx[0]; double fp = s_bp[0];
+        double tot_H = s_H[0];
+        for (int w = 1; w < 8; ++w) {
+            tot_H += s_H[w];
+            if (s_dval[w] < fk || (s_dval[w] == fk && s_didx[w] < fi)) {
+                fk = s_dval[w]; fi = s_didx[w]; fp = s_bp[w];
+            }
+        }
+        d_verify_window[d.out_win_idx] = fi;
+        arena_sampled_q[d.prop_slot]   = fp;
+        if (out_stats != nullptr) {
+            DraftRowStats st{};
+            st.p_max         = static_cast<float>(inv_z); // exact p_max since gmax has exp(0)=1 in support!
+            st.top12_gap     = static_cast<float>(fp);    // q_sampled of chosen draft token
+            st.entropy       = static_cast<float>(tot_H);
+            st.log_q_sampled = (fp > 0.0) ? static_cast<float>(log(fp)) : -30.0f;
+            st.support_cnt   = cnt;
+            out_stats[d.prop_slot] = st;
+        }
+    }
+}
+
+// Local 16-tile pv_k2 on each rank's [R, cols_local] shard using exact global gmax (handles ALL min_p >= 0!)
+__global__ void dist_pv_k2_local_kernel(
+    const float* __restrict__ logits_local_f32,
+    int cols_local, int global_col_offset,
+    const ParallelVerifyRowDesc* __restrict__ rdescs,
+    const uint32_t* __restrict__ arena_bitsets,
+    const int32_t* __restrict__ d_verify_window,
+    const float* __restrict__ tile_max,
+    double* __restrict__ tile_z_in,
+    double* __restrict__ tile_z_out,
+    double* __restrict__ tile_best_key,
+    int32_t* __restrict__ tile_best_id)
+{
+    const int tile = blockIdx.x; // 0..15
+    const int r    = blockIdx.y; // 0..R-1
+    ParallelVerifyRowDesc rd = rdescs[r];
+    int out_idx = r * PARALLEL_VERIFY_TILES + tile;
+    if (rd.greedy != 0 || rd.temperature <= 1e-6f) {
+        if (threadIdx.x == 0) {
+            tile_z_in[out_idx]     = 0.0;
+            tile_z_out[out_idx]    = 0.0;
+            tile_best_key[out_idx] = 1e300;
+            tile_best_id[out_idx]  = -1;
+        }
+        return;
+    }
+
+    int tid  = threadIdx.x;
+    int warp = tid >> 5;
+    int lane = tid & 31;
+
+    double gmax   = static_cast<double>(tile_max[r * PARALLEL_VERIFY_TILES + 0]);
+    double inv_T  = 1.0 / static_cast<double>(rd.temperature);
+    double cutoff = (rd.min_p > 0.0f)
+        ? (gmax + static_cast<double>(rd.temperature) * log(static_cast<double>(rd.min_p)))
+        : -1e300;
+
+    int chunk = (cols_local + 15) >> 4;
+    int c0 = tile * chunk;
+    int c1 = (c0 + chunk < cols_local) ? (c0 + chunk) : cols_local;
+
+    const float* row = logits_local_f32 + static_cast<int64_t>(r) * cols_local;
+    const uint32_t* bs = (rd.prop_mode == 2 && rd.prop_slot >= 0)
+        ? (arena_bitsets + static_cast<int64_t>(rd.prop_slot) * SPARSE_BITSET_U32)
+        : nullptr;
+    int32_t single_id = (rd.prop_mode == 1) ? d_verify_window[rd.draft_win_idx] : -1;
+    uint32_t purpose  = (rd.prop_mode == 0) ? 6u : 4u;
+
+    double local_zin  = 0.0;
+    double local_zout = 0.0;
+    double best_key   = 1e300;
+    int32_t best_id   = -1;
+
+    for (int c = c0 + tid; c < c1; c += blockDim.x) {
+        double zv = static_cast<double>(row[c]);
+        if (zv >= cutoff) {
+            int32_t v = global_col_offset + c;
+            double scaled = (zv - gmax) * inv_T;
+            double w = exp(scaled);
+            bool is_in = false;
+            if (rd.prop_mode == 2) {
+                is_in = ((bs[v >> 5] >> (v & 31)) & 1u) != 0u;
+            } else if (rd.prop_mode == 1) {
+                is_in = (v == single_id);
+            }
+            if (is_in) {
+                local_zin += w;
+            } else {
+                local_zout += w;
+                double u = philox_u64(rd.rng_key, rd.rng_step,
+                                      static_cast<uint32_t>(rd.lane_idx),
+                                      static_cast<uint32_t>(rd.row_pos),
+                                      purpose, static_cast<uint32_t>(v));
+                double key = log(-log(u)) - scaled;
+                if (key < best_key || (key == best_key && v < best_id)) {
+                    best_key = key;
+                    best_id  = v;
+                }
+            }
+        }
+    }
+
+    double wzin  = warp_reduce_sum_f64(local_zin);
+    double wzout = warp_reduce_sum_f64(local_zout);
+    warp_reduce_min_key_f64(best_key, best_id);
+
+    __shared__ double  s_zin[8];
+    __shared__ double  s_zout[8];
+    __shared__ double  s_bk[8];
+    __shared__ int32_t s_bi[8];
+    if (lane == 0) {
+        s_zin[warp]  = wzin;
+        s_zout[warp] = wzout;
+        s_bk[warp]   = best_key;
+        s_bi[warp]   = best_id;
+    }
+    __syncthreads();
+
+    if (tid == 0) {
+        double t_in = 0.0, t_out = 0.0;
+        double fk = 1e300; int32_t fi = -1;
+        for (int w = 0; w < 8; ++w) {
+            t_in  += s_zin[w];
+            t_out += s_zout[w];
+            if (s_bi[w] >= 0 && (s_bk[w] < fk || (s_bk[w] == fk && s_bi[w] < fi))) {
+                fk = s_bk[w]; fi = s_bi[w];
+            }
+        }
+        tile_z_in[out_idx]     = t_in;
+        tile_z_out[out_idx]    = t_out;
+        tile_best_key[out_idx] = fk;
+        tile_best_id[out_idx]  = fi;
+    }
+}
+
+__global__ void dist_pv_pack_local_kernel(
+    const float* __restrict__ logits_local_f32,
+    int cols_local, int global_col_offset, int max_pairs_cap,
+    const ParallelVerifyRowDesc* __restrict__ rdescs,
+    const int32_t* __restrict__ arena_ids,
+    const int32_t* __restrict__ arena_counts,
+    const int32_t* __restrict__ d_verify_window,
+    const double* __restrict__ tile_z_in,
+    const double* __restrict__ tile_z_out,
+    const double* __restrict__ tile_best_key,
+    const int32_t* __restrict__ tile_best_id,
+    RdmaVerifySummary* __restrict__ out_summaries,
+    RdmaSparsePair* __restrict__ out_pairs,
+    int32_t* __restrict__ out_pair_cnt,
+    int32_t* __restrict__ out_single_owner)
+{
+    const int r   = blockIdx.x;
+    const int tid = threadIdx.x;
+    ParallelVerifyRowDesc rd = rdescs[r];
+    const float* row = logits_local_f32 + static_cast<int64_t>(r) * cols_local;
+
+    if (tid < 32) {
+        double zi  = (tid < 16) ? tile_z_in[r * PARALLEL_VERIFY_TILES + tid] : 0.0;
+        double zo  = (tid < 16) ? tile_z_out[r * PARALLEL_VERIFY_TILES + tid] : 0.0;
+        double bk  = (tid < 16) ? tile_best_key[r * PARALLEL_VERIFY_TILES + tid] : 1e300;
+        int32_t bi = (tid < 16) ? tile_best_id[r * PARALLEL_VERIFY_TILES + tid] : -1;
+        if (bi < 0) bk = 1e300;
+        zi = warp_reduce_sum_f64(zi);
+        zo = warp_reduce_sum_f64(zo);
+        warp_reduce_min_key_f64(bk, bi);
+        if (tid == 0) {
+            float sl = 0.0f;
+            int32_t owner = 0;
+            if ((rd.prop_mode == 1 || rd.prop_mode == 2) && rd.draft_win_idx >= 0) {
+                int32_t xi = d_verify_window[rd.draft_win_idx];
+                owner = (xi >= 0) ? (xi / cols_local) : 0;
+                if (xi >= global_col_offset && xi < global_col_offset + cols_local) {
+                    sl = row[xi - global_col_offset];
+                }
+            }
+            out_single_owner[r] = owner;
+            out_summaries[r] = RdmaVerifySummary{zi, zo, bk, bi, sl};
+        }
+    }
+
+    if (rd.greedy == 0 && rd.temperature > 1e-6f && rd.prop_mode == 2 && rd.prop_slot >= 0) {
+        int32_t cnt = arena_counts[rd.prop_slot];
+        const int32_t* pids = arena_ids + static_cast<int64_t>(rd.prop_slot) * SPARSE_DRAFT_MAX_K;
+        for (int m = tid; m < cnt; m += blockDim.x) {
+            int32_t vid = pids[m];
+            if (vid >= global_col_offset && vid < global_col_offset + cols_local) {
+                int32_t pos = atomicAdd(out_pair_cnt, 1);
+                if (pos < max_pairs_cap) {
+                    out_pairs[pos] = RdmaSparsePair{(rd.prop_slot << 12) | m, row[vid - global_col_offset]};
+                }
+            }
+        }
+    }
+}
+
+// Rank-0 K3 Block Verifier reading ONLY 4-rank summaries + gathered sparse target logits (ZERO 3 MiB logit buffer!)
+__global__ void dist_pv_k3_block_verify_kernel(
+    int world,
+    const ParallelVerifyLaneDesc* __restrict__ ldescs,
+    const int32_t* __restrict__ arena_ids,
+    const double*  __restrict__ arena_probs,
+    const int32_t* __restrict__ arena_counts,
+    const double*  __restrict__ arena_sampled_q,
+    const int32_t* __restrict__ d_verify_window,
+    const float*   __restrict__ tile_max,
+    const int32_t* __restrict__ tile_argmax,
+    const double*  __restrict__ tile_z_in,
+    const double*  __restrict__ tile_z_out,
+    const double*  __restrict__ tile_best_key,
+    const int32_t* __restrict__ tile_best_id,
+    const float*   __restrict__ dist_single_lgt,
+    const float*   __restrict__ dist_target_lgt,
+    int32_t* __restrict__ out_accepted,
+    int32_t* __restrict__ out_next_tok,
+    float*   __restrict__ out_sw,
+    PvOracleStats* __restrict__ out_oracle,
+    int use_block_verify,
+    int sw_stride)
+{
+    int b    = blockIdx.x;
+    int tid  = threadIdx.x;
+    int warp = tid >> 5;
+    int lane = tid & 31;
+
+    ParallelVerifyLaneDesc ld = ldescs[b];
+    int k = (ld.k <= 7) ? ld.k : 7;
+
+    __shared__ float   s_gmax[8];
+    __shared__ int32_t s_argmax[8];
+    __shared__ double  s_zin[8];
+    __shared__ double  s_zout[8];
+    __shared__ int32_t s_out_id[8];
+
+    if (tid == 0) {
+        for (int i = 0; i <= k; ++i) {
+            int r = ld.row0 + i;
+            s_gmax[i]   = tile_max[r * PARALLEL_VERIFY_TILES + 0];
+            s_argmax[i] = tile_argmax[r * PARALLEL_VERIFY_TILES + 0];
+            if (ld.greedy == 0 && ld.temperature > 1e-6f) {
+                double zi = 0.0, zo = 0.0;
+                double fk = 1e300; int32_t fi = -1;
+                for (int rk = 0; rk < world; ++rk) {
+                    int idx = r * PARALLEL_VERIFY_TILES + rk;
+                    zi += tile_z_in[idx];
+                    zo += tile_z_out[idx];
+                    double bk  = tile_best_key[idx];
+                    int32_t bi = tile_best_id[idx];
+                    if (bi >= 0 && (bk < fk || (bk == fk && bi < fi))) {
+                        fk = bk; fi = bi;
+                    }
+                }
+                s_zin[i]    = zi;
+                s_zout[i]   = zo;
+                s_out_id[i] = fi;
+            }
+        }
+    }
+    __syncthreads();
+
+    if (ld.greedy != 0 || ld.temperature <= 1e-6f) {
+        if (tid == 0) {
+            int tau = k;
+            int32_t next_tok = s_argmax[k];
+            for (int i = 0; i < k; ++i) {
+                int32_t dtok = d_verify_window[ld.win_base + i + 1];
+                if (s_argmax[i] != dtok) {
+                    tau = i; next_tok = s_argmax[i]; break;
+                }
+            }
+            out_accepted[b] = tau;
+            out_next_tok[b] = next_tok;
+            if (out_sw != nullptr) {
+                for (int d = 0; d < sw_stride; ++d) out_sw[b * sw_stride + d] = (d < k) ? ((d < tau) ? 1.0f : 0.0f) : -1.0f;
+            }
+            if (out_oracle != nullptr) {
+                PvOracleStats os{};
+                os.w1 = (0 < k) ? ((0 < tau) ? 1.0f : 0.0f) : -1.0f;
+                os.w2 = (1 < k) ? ((1 < tau) ? 1.0f : 0.0f) : -1.0f;
+                os.w3 = (2 < k) ? ((2 < tau) ? 1.0f : 0.0f) : -1.0f;
+                os.d0 = -1.0f;
+                out_oracle[b] = os;
+            }
+        }
+        return;
+    }
+
+    if (k == 0 || ld.prop_mode == 0) {
+        if (tid == 0) {
+            out_accepted[b] = 0;
+            out_next_tok[b] = (s_out_id[0] >= 0) ? s_out_id[0] : s_argmax[0];
+            if (out_sw != nullptr) { for (int d = 0; d < sw_stride; ++d) out_sw[b * sw_stride + d] = -1.0f; }
+            if (out_oracle != nullptr) { PvOracleStats os{}; os.w1 = -1.0f; os.w2 = -1.0f; os.w3 = -1.0f; os.d0 = -1.0f; out_oracle[b] = os; }
+        }
+        return;
+    }
+
+    const int k_sp  = (ld.k_sparse >= 0) ? ld.k_sparse : ((ld.prop_mode == 2) ? k : 0);
+    double inv_T    = 1.0 / static_cast<double>(ld.temperature);
+    double log_minp = (ld.min_p > 0.0f) ? (static_cast<double>(ld.temperature) * log(static_cast<double>(ld.min_p))) : -1e300;
+
+    __shared__ double  s_w[8];
+    __shared__ double  s_din[7];
+    __shared__ double  s_dout[7];
+    __shared__ double  s_red[8];
+    __shared__ int32_t s_tau;
+    __shared__ int32_t s_need_inside;
+    __shared__ double  s_w_eff;
+
+    if (tid == 0) {
+        s_w[0] = 1.0;
+        for (int i = 0; i < k; ++i) {
+            double gmax_i = static_cast<double>(s_gmax[i]);
+            double cut_i  = (ld.min_p > 0.0f) ? (gmax_i + log_minp) : -1e300;
+            double z_i    = s_zin[i] + s_zout[i];
+            double zv     = static_cast<double>(dist_single_lgt[ld.row0 + i]);
+            double p_xi   = (zv >= cut_i && z_i > 0.0) ? (exp((zv - gmax_i) * inv_T) / z_i) : 0.0;
+            double q_xi   = (i < k_sp) ? arena_sampled_q[ld.prop_base + i] : 1.0;
+            double ratio  = (q_xi > 0.0) ? (p_xi / q_xi) : 0.0;
+            if (use_block_verify) {
+                double wi = s_w[i] * ratio;
+                s_w[i + 1] = (wi < 1.0) ? wi : 1.0;
+            } else {
+                s_w[i + 1] = (ratio < 1.0) ? ratio : 1.0;
+            }
+        }
+        if (out_sw != nullptr) {
+            for (int d = 0; d < sw_stride; ++d) out_sw[b * sw_stride + d] = (d < k) ? static_cast<float>(s_w[d + 1]) : -1.0f;
+        }
+    }
+    __syncthreads();
+
+    if (use_block_verify) {
+        for (int j = 0; j < k; ++j) {
+            double wj = s_w[j];
+            double zj = s_zin[j] + s_zout[j];
+            if (j >= k_sp) {
+                if (tid == 0) {
+                    s_din[j]  = 0.0;
+                    s_dout[j] = (zj > 0.0) ? (wj * (s_zout[j] / zj)) : 0.0;
+                    if (j == 0 && out_oracle != nullptr) {
+                        PvOracleStats os{};
+                        os.w1 = (0 < k) ? static_cast<float>(s_w[1]) : -1.0f;
+                        os.w2 = (1 < k) ? static_cast<float>(s_w[2]) : -1.0f;
+                        os.w3 = (2 < k) ? static_cast<float>(s_w[3]) : -1.0f;
+                        os.d0 = -1.0f;
+                        out_oracle[b] = os;
+                    }
+                }
+            } else {
+                int slot = ld.prop_base + j;
+                int cnt  = arena_counts[slot];
+                const int32_t* pids = arena_ids       + static_cast<int64_t>(slot) * SPARSE_DRAFT_MAX_K;
+                const double*  pprb = arena_probs     + static_cast<int64_t>(slot) * SPARSE_DRAFT_MAX_K;
+                const float*   tlgt = dist_target_lgt + static_cast<int64_t>(slot) * SPARSE_DRAFT_MAX_K;
+                double gmax_j = static_cast<double>(s_gmax[j]);
+                double cut_j  = (ld.min_p > 0.0f) ? (gmax_j + log_minp) : -1e300;
+                double inv_zj = (zj > 0.0) ? (1.0 / zj) : 0.0;
+
+                double local_din = 0.0;
+                double local_max_diff = 0.0;
+                double q1 = -1.0, q2 = -1.0, p1 = 0.0, p2 = 0.0;
+                int32_t id1 = -1, id2 = -1;
+                const bool do_oracle = (j == 0 && out_oracle != nullptr);
+
+                for (int m = tid; m < cnt; m += blockDim.x) {
+                    int32_t vid = pids[m];
+                    double qv   = pprb[m];
+                    double zv   = static_cast<double>(tlgt[m]);
+                    double pv   = (zv >= cut_j) ? (exp((zv - gmax_j) * inv_T) * inv_zj) : 0.0;
+                    double diff = wj * pv - qv;
+                    if (diff > 0.0) {
+                        local_din += diff;
+                        if (do_oracle && diff > local_max_diff) local_max_diff = diff;
+                    }
+                    if (do_oracle) {
+                        if (qv > q1 || (qv == q1 && vid < id1)) {
+                            q2 = q1; id2 = id1; p2 = p1;
+                            q1 = qv; id1 = vid; p1 = pv;
+                        } else if (qv > q2 || (qv == q2 && vid < id2)) {
+                            q2 = qv; id2 = vid; p2 = pv;
+                        }
+                    }
+                }
+                double wd = warp_reduce_sum_f64(local_din);
+                if (lane == 0) s_red[warp] = wd;
+                __syncthreads();
+                if (tid == 0) {
+                    double tot = 0.0;
+                    for (int w = 0; w < 8; ++w) tot += s_red[w];
+                    s_din[j]  = tot;
+                    s_dout[j] = (zj > 0.0) ? (wj * (s_zout[j] / zj)) : 0.0;
+                }
+                if (do_oracle) {
+                    __shared__ double  s_omd[8];
+                    __shared__ double  s_oq1[8], s_oq2[8], s_op1[8], s_op2[8];
+                    __shared__ int32_t s_oi1[8], s_oi2[8];
+                    #pragma unroll
+                    for (int off = 16; off > 0; off >>= 1) {
+                        double omd = __shfl_xor_sync(0xffffffffu, local_max_diff, off);
+                        if (omd > local_max_diff) local_max_diff = omd;
+                        double oq1  = __shfl_xor_sync(0xffffffffu, q1, off);
+                        double op1  = __shfl_xor_sync(0xffffffffu, p1, off);
+                        int32_t oi1 = __shfl_xor_sync(0xffffffffu, id1, off);
+                        double oq2  = __shfl_xor_sync(0xffffffffu, q2, off);
+                        double op2  = __shfl_xor_sync(0xffffffffu, p2, off);
+                        int32_t oi2 = __shfl_xor_sync(0xffffffffu, id2, off);
+                        auto ins = [&](double cq, double cp, int32_t cid) {
+                            if (cid < 0 || cid == id1 || cid == id2) return;
+                            if (cq > q1 || (cq == q1 && cid < id1)) { q2 = q1; id2 = id1; p2 = p1; q1 = cq; id1 = cid; p1 = cp; }
+                            else if (cq > q2 || (cq == q2 && cid < id2)) { q2 = cq; id2 = cid; p2 = cp; }
+                        };
+                        ins(oq1, op1, oi1); ins(oq2, op2, oi2);
+                    }
+                    if (lane == 0) {
+                        s_omd[warp] = local_max_diff;
+                        s_oq1[warp] = q1; s_op1[warp] = p1; s_oi1[warp] = id1;
+                        s_oq2[warp] = q2; s_op2[warp] = p2; s_oi2[warp] = id2;
+                    }
+                    __syncthreads();
+                    if (tid == 0) {
+                        double g_md = 0.0, bq1 = -1.0, bq2 = -1.0, bp1 = 0.0, bp2 = 0.0;
+                        int32_t bi1 = -1, bi2 = -1;
+                        auto insb = [&](double cq, double cp, int32_t cid) {
+                            if (cid < 0 || cid == bi1 || cid == bi2) return;
+                            if (cq > bq1 || (cq == bq1 && cid < bi1)) { bq2 = bq1; bi2 = bi1; bp2 = bp1; bq1 = cq; bi1 = cid; bp1 = cp; }
+                            else if (cq > bq2 || (cq == bq2 && cid < bi2)) { bq2 = cq; bi2 = cid; bp2 = cp; }
+                        };
+                        for (int w = 0; w < 8; ++w) {
+                            if (s_omd[w] > g_md) g_md = s_omd[w];
+                            insb(s_oq1[w], s_op1[w], s_oi1[w]); insb(s_oq2[w], s_op2[w], s_oi2[w]);
+                        }
+                        double d0_tot = s_din[0] + s_dout[0];
+                        double du = (bi1 >= 0 && bp1 > bq1) ? (bp1 - bq1) : 0.0;
+                        double dv = (bi2 >= 0 && bp2 > bq2) ? (bp2 - bq2) : 0.0;
+                        double ex_u = (bi1 >= 0 && bq1 > bp1) ? (bq1 - bp1) : 0.0;
+                        double g_top2 = du + ((d0_tot > 0.0) ? (ex_u / d0_tot) * dv : 0.0);
+                        int32_t a_tok = d_verify_window[ld.win_base + 1];
+                        double ds = (a_tok == bi1) ? dv : du;
+                        double g_cond = (d0_tot > 0.0) ? ((1.0 - s_w[1]) * ds / d0_tot) : 0.0;
+                        PvOracleStats os{};
+                        os.w1 = (0 < k) ? static_cast<float>(s_w[1]) : -1.0f;
+                        os.w2 = (1 < k) ? static_cast<float>(s_w[2]) : -1.0f;
+                        os.w3 = (2 < k) ? static_cast<float>(s_w[3]) : -1.0f;
+                        os.d0 = static_cast<float>(d0_tot);
+                        os.d0_out = static_cast<float>(s_dout[0]);
+                        os.g_top2 = static_cast<float>(g_top2);
+                        os.g_oracle_in = static_cast<float>(g_md);
+                        os.g_cond_s = static_cast<float>(g_cond);
+                        out_oracle[b] = os;
+                    }
+                }
+            }
+            __syncthreads();
+        }
+
+        if (tid == 0) {
+            int tau = 0;
+            double u_k = philox_u64(ld.rng_key, ld.rng_step, static_cast<uint32_t>(b), static_cast<uint32_t>(k), 2u, 0u);
+            if (u_k < s_w[k]) {
+                tau = k;
+            } else {
+                for (int j = k - 1; j >= 1; --j) {
+                    double Dj = s_dout[j] + s_din[j];
+                    double denom = Dj + (1.0 - s_w[j]);
+                    double hj = (denom > 0.0) ? (Dj / denom) : 0.0;
+                    double u_j = philox_u64(ld.rng_key, ld.rng_step, static_cast<uint32_t>(b), static_cast<uint32_t>(j), 2u, 0u);
+                    if (u_j < hj) { tau = j; break; }
+                }
+            }
+            s_tau = tau;
+            if (tau == k) {
+                s_need_inside = 0; out_accepted[b] = k;
+                out_next_tok[b] = (s_out_id[k] >= 0) ? s_out_id[k] : s_argmax[k];
+            } else {
+                double Dout = s_dout[tau], Din = s_din[tau], Dtot = Dout + Din;
+                double u_mix = philox_u64(ld.rng_key, ld.rng_step, static_cast<uint32_t>(b), static_cast<uint32_t>(tau), 3u, 0u);
+                if (Dtot <= 0.0 || tau >= k_sp || Din <= 0.0 || (u_mix * Dtot < Dout)) {
+                    s_need_inside = 0; out_accepted[b] = tau;
+                    out_next_tok[b] = (s_out_id[tau] >= 0) ? s_out_id[tau] : s_argmax[tau];
+                } else {
+                    s_need_inside = 1; s_w_eff = s_w[tau];
+                }
+            }
+        }
+        __syncthreads();
+    } else {
+        if (tid == 0) {
+            int tau = k;
+            for (int i = 0; i < k; ++i) {
+                double u_i = philox_u64(ld.rng_key, ld.rng_step, static_cast<uint32_t>(b), static_cast<uint32_t>(i + 1), 2u, 0u);
+                if (!(u_i < s_w[i + 1])) { tau = i; break; }
+            }
+            s_tau = tau;
+            if (tau == k) {
+                s_need_inside = 0; out_accepted[b] = k;
+                out_next_tok[b] = (s_out_id[k] >= 0) ? s_out_id[k] : s_argmax[k];
+            } else {
+                s_need_inside = (tau < k_sp) ? 2 : 0;
+                if (tau >= k_sp) {
+                    out_accepted[b] = tau;
+                    out_next_tok[b] = (s_out_id[tau] >= 0) ? s_out_id[tau] : s_argmax[tau];
+                }
+            }
+        }
+        __syncthreads();
+        if (s_need_inside == 2) {
+            int tau = s_tau, slot = ld.prop_base + tau, cnt = arena_counts[slot];
+            const double* pprb = arena_probs + static_cast<int64_t>(slot) * SPARSE_DRAFT_MAX_K;
+            const float*  tlgt = dist_target_lgt + static_cast<int64_t>(slot) * SPARSE_DRAFT_MAX_K;
+            double zt = s_zin[tau] + s_zout[tau], gmax_t = static_cast<double>(s_gmax[tau]);
+            double cut_t = (ld.min_p > 0.0f) ? (gmax_t + log_minp) : -1e300;
+            double inv_zt = (zt > 0.0) ? (1.0 / zt) : 0.0;
+            double local_din = 0.0;
+            for (int m = tid; m < cnt; m += blockDim.x) {
+                double zv = static_cast<double>(tlgt[m]);
+                double pv = (zv >= cut_t) ? (exp((zv - gmax_t) * inv_T) * inv_zt) : 0.0;
+                double diff = pv - pprb[m];
+                if (diff > 0.0) local_din += diff;
+            }
+            double wd = warp_reduce_sum_f64(local_din);
+            if (lane == 0) s_red[warp] = wd;
+            __syncthreads();
+            if (tid == 0) {
+                double Din = 0.0; for (int w = 0; w < 8; ++w) Din += s_red[w];
+                double Dout = (zt > 0.0) ? (s_zout[tau] / zt) : 0.0;
+                double Dtot = Dout + Din;
+                double u_mix = philox_u64(ld.rng_key, ld.rng_step, static_cast<uint32_t>(b), static_cast<uint32_t>(tau), 3u, 0u);
+                if (Dtot <= 0.0 || Din <= 0.0 || (u_mix * Dtot < Dout)) {
+                    s_need_inside = 0; out_accepted[b] = tau;
+                    out_next_tok[b] = (s_out_id[tau] >= 0) ? s_out_id[tau] : s_argmax[tau];
+                } else { s_need_inside = 1; s_w_eff = 1.0; }
+            }
+            __syncthreads();
+        }
+    }
+
+    if (s_need_inside == 1) {
+        int tau = s_tau, slot = ld.prop_base + tau, cnt = arena_counts[slot];
+        double we = s_w_eff;
+        const int32_t* pids = arena_ids       + static_cast<int64_t>(slot) * SPARSE_DRAFT_MAX_K;
+        const double*  pprb = arena_probs     + static_cast<int64_t>(slot) * SPARSE_DRAFT_MAX_K;
+        const float*   tlgt = dist_target_lgt + static_cast<int64_t>(slot) * SPARSE_DRAFT_MAX_K;
+        double zt = s_zin[tau] + s_zout[tau], gmax_t = static_cast<double>(s_gmax[tau]);
+        double cut_t = (ld.min_p > 0.0f) ? (gmax_t + log_minp) : -1e300;
+        double inv_zt = (zt > 0.0) ? (1.0 / zt) : 0.0;
+
+        double best_key = 1e300; int32_t best_id = -1;
+        for (int m = tid; m < cnt; m += blockDim.x) {
+            int32_t vid = pids[m];
+            double zv   = static_cast<double>(tlgt[m]);
+            double pv   = (zv >= cut_t) ? (exp((zv - gmax_t) * inv_T) * inv_zt) : 0.0;
+            double diff = we * pv - pprb[m];
+            if (diff > 0.0) {
+                double u = philox_u64(ld.rng_key, ld.rng_step, static_cast<uint32_t>(b), static_cast<uint32_t>(tau), 5u, static_cast<uint32_t>(vid));
+                double key = -log(u) / diff;
+                if (key < best_key || (key == best_key && vid < best_id)) { best_key = key; best_id = vid; }
+            }
+        }
+        warp_reduce_min_key_f64(best_key, best_id);
+        __shared__ double s_ik[8]; __shared__ int32_t s_ii[8];
+        if (lane == 0) { s_ik[warp] = best_key; s_ii[warp] = best_id; }
+        __syncthreads();
+        if (tid == 0) {
+            double fk = 1e300; int32_t fi = -1;
+            for (int w = 0; w < 8; ++w) {
+                if (s_ii[w] >= 0 && (s_ik[w] < fk || (s_ik[w] == fk && s_ii[w] < fi))) { fk = s_ik[w]; fi = s_ii[w]; }
+            }
+            out_accepted[b] = tau;
+            out_next_tok[b] = (fi >= 0) ? fi : s_argmax[tau];
+        }
+    }
+}
+
+} // namespace
+
+void launch_dist_draft_local_compact(
+    const float* logits_local_f32,
+    int B_d, int cols_local, int global_col_offset, int max_local_k,
+    const DraftLaneDesc* d_draft_descs,
+    const float* tile_max,
+    RdmaSparsePair* out_local_pairs,
+    int32_t* out_local_cnts,
+    int32_t* out_row_prop_slots,
+    cudaStream_t stream)
+{
+    if (B_d <= 0) return;
+    cudaMemsetAsync(out_local_cnts, 0, static_cast<size_t>(B_d) * sizeof(int32_t), stream);
+    dim3 g(32, B_d);
+    dist_draft_local_compact_kernel<<<g, 256, 0, stream>>>(
+        logits_local_f32, cols_local, global_col_offset, max_local_k,
+        d_draft_descs, tile_max, out_local_pairs, out_local_cnts, out_row_prop_slots);
+}
+
+void launch_dist_draft_finalize(
+    const DraftLaneDesc* d_draft_descs,
+    int B_d,
+    const float* tile_max,
+    const int32_t* tile_argmax,
+    SparseDraftArena& arena,
+    int32_t* d_verify_window,
+    cudaStream_t stream)
+{
+    if (B_d <= 0) return;
+    dist_draft_finalize_kernel<<<B_d, 256, 0, stream>>>(
+        d_draft_descs, tile_max, tile_argmax,
+        arena.ids, arena.probs, arena.counts, arena.sampled_q, arena.bitsets, d_verify_window);
+}
+
+void launch_pca_draft_dist_local(
+    const __nv_bfloat16* h_batch,
+    int B_d,
+    const PcaDraftHead& pca,
+    const LinearWeight& lm_head_local,
+    const DraftLaneDesc* d_draft_descs,
+    int K_local,
+    float* d_pca_h_proj,
+    int32_t* d_pca_short_ids,
+    float* d_pca_short_logits,
+    RdmaSparsePair* out_local_pairs,
+    int32_t* out_local_cnts,
+    int32_t* out_row_prop_slots,
+    cudaStream_t stream)
+{
+    if (B_d <= 0 || B_d > 16 || !pca.enabled || pca.rank != 256) return;
+    const int tile_rows = (pca.tile_rows == 512) ? 512 : 1024;
+    const int num_tiles = pca.vocab_local / tile_rows;
+    const int top_per_tile = (tile_rows == 512)
+        ? ((K_local >= num_tiles * 8) ? 8 : 4)
+        : ((K_local >= num_tiles * 16) ? 16 : 8);
+    const int eff_K = num_tiles * top_per_tile;
+
+    for (int b0 = 0; b0 < B_d; b0 += 4) {
+        const int bc = (B_d - b0 >= 4) ? 4 : (B_d - b0);
+        const __nv_bfloat16* h_sub = h_batch + static_cast<size_t>(b0) * pca.dim;
+        float*   proj_sub   = d_pca_h_proj       + static_cast<size_t>(b0) * pca.rank;
+        int32_t* ids_sub    = d_pca_short_ids    + static_cast<size_t>(b0) * eff_K;
+        float*   logits_sub = d_pca_short_logits + static_cast<size_t>(b0) * eff_K;
+
+        int proj_grid = (pca.rank + 3) / 4;
+        if (bc == 1)      pca_project_h_batched_kernel<1><<<proj_grid, 128, 0, stream>>>(h_sub, pca.V_r, proj_sub, pca.rank, pca.dim);
+        else if (bc == 2) pca_project_h_batched_kernel<2><<<proj_grid, 128, 0, stream>>>(h_sub, pca.V_r, proj_sub, pca.rank, pca.dim);
+        else if (bc == 3) pca_project_h_batched_kernel<3><<<proj_grid, 128, 0, stream>>>(h_sub, pca.V_r, proj_sub, pca.rank, pca.dim);
+        else              pca_project_h_batched_kernel<4><<<proj_grid, 128, 0, stream>>>(h_sub, pca.V_r, proj_sub, pca.rank, pca.dim);
+
+        if (tile_rows == 512) {
+            if (top_per_tile == 8) {
+                if (bc == 1)      pca_fused_shortlist_r256_tile512_kernel<1, 8><<<num_tiles, 256, 0, stream>>>(proj_sub, pca.U_r_fp8, pca.U_r_scale, ids_sub, num_tiles, pca.strided_tiles);
+                else if (bc == 2) pca_fused_shortlist_r256_tile512_kernel<2, 8><<<num_tiles, 256, 0, stream>>>(proj_sub, pca.U_r_fp8, pca.U_r_scale, ids_sub, num_tiles, pca.strided_tiles);
+                else if (bc == 3) pca_fused_shortlist_r256_tile512_kernel<3, 8><<<num_tiles, 256, 0, stream>>>(proj_sub, pca.U_r_fp8, pca.U_r_scale, ids_sub, num_tiles, pca.strided_tiles);
+                else              pca_fused_shortlist_r256_tile512_kernel<4, 8><<<num_tiles, 256, 0, stream>>>(proj_sub, pca.U_r_fp8, pca.U_r_scale, ids_sub, num_tiles, pca.strided_tiles);
+            } else {
+                if (bc == 1)      pca_fused_shortlist_r256_tile512_kernel<1, 4><<<num_tiles, 256, 0, stream>>>(proj_sub, pca.U_r_fp8, pca.U_r_scale, ids_sub, num_tiles, pca.strided_tiles);
+                else if (bc == 2) pca_fused_shortlist_r256_tile512_kernel<2, 4><<<num_tiles, 256, 0, stream>>>(proj_sub, pca.U_r_fp8, pca.U_r_scale, ids_sub, num_tiles, pca.strided_tiles);
+                else if (bc == 3) pca_fused_shortlist_r256_tile512_kernel<3, 4><<<num_tiles, 256, 0, stream>>>(proj_sub, pca.U_r_fp8, pca.U_r_scale, ids_sub, num_tiles, pca.strided_tiles);
+                else              pca_fused_shortlist_r256_tile512_kernel<4, 4><<<num_tiles, 256, 0, stream>>>(proj_sub, pca.U_r_fp8, pca.U_r_scale, ids_sub, num_tiles, pca.strided_tiles);
+            }
+        } else {
+            if (top_per_tile == 16) {
+                if (bc == 1)      pca_fused_shortlist_r256_kernel<1, 16><<<num_tiles, 256, 0, stream>>>(proj_sub, pca.U_r_fp8, pca.U_r_scale, ids_sub, num_tiles, pca.strided_tiles);
+                else if (bc == 2) pca_fused_shortlist_r256_kernel<2, 16><<<num_tiles, 256, 0, stream>>>(proj_sub, pca.U_r_fp8, pca.U_r_scale, ids_sub, num_tiles, pca.strided_tiles);
+                else if (bc == 3) pca_fused_shortlist_r256_kernel<3, 16><<<num_tiles, 256, 0, stream>>>(proj_sub, pca.U_r_fp8, pca.U_r_scale, ids_sub, num_tiles, pca.strided_tiles);
+                else              pca_fused_shortlist_r256_kernel<4, 16><<<num_tiles, 256, 0, stream>>>(proj_sub, pca.U_r_fp8, pca.U_r_scale, ids_sub, num_tiles, pca.strided_tiles);
+            } else {
+                if (bc == 1)      pca_fused_shortlist_r256_kernel<1, 8><<<num_tiles, 256, 0, stream>>>(proj_sub, pca.U_r_fp8, pca.U_r_scale, ids_sub, num_tiles, pca.strided_tiles);
+                else if (bc == 2) pca_fused_shortlist_r256_kernel<2, 8><<<num_tiles, 256, 0, stream>>>(proj_sub, pca.U_r_fp8, pca.U_r_scale, ids_sub, num_tiles, pca.strided_tiles);
+                else if (bc == 3) pca_fused_shortlist_r256_kernel<3, 8><<<num_tiles, 256, 0, stream>>>(proj_sub, pca.U_r_fp8, pca.U_r_scale, ids_sub, num_tiles, pca.strided_tiles);
+                else              pca_fused_shortlist_r256_kernel<4, 8><<<num_tiles, 256, 0, stream>>>(proj_sub, pca.U_r_fp8, pca.U_r_scale, ids_sub, num_tiles, pca.strided_tiles);
+            }
+        }
+
+        if (lm_head_local.mode == WeightQuantMode::FITQ2) {
+            launch_fitq_pca_rerank(h_sub, lm_head_local, ids_sub, logits_sub, bc, eff_K, stream);
+        } else {
+            dim3 rerank_grid((eff_K + 7) / 8, bc);
+            if (lm_head_local.mode == WeightQuantMode::MXFP8) {
+                pca_rerank_batched_kernel<1><<<rerank_grid, 256, 0, stream>>>(
+                    h_sub, lm_head_local.data, lm_head_local.scale, ids_sub, logits_sub, eff_K, lm_head_local.K);
+            } else {
+                pca_rerank_batched_kernel<0><<<rerank_grid, 256, 0, stream>>>(
+                    h_sub, lm_head_local.data, nullptr, ids_sub, logits_sub, eff_K, lm_head_local.K);
+            }
+        }
+    }
+
+    const bool use_local_minp_pf = (lm_head_local.mode == WeightQuantMode::FITQ2);
+    pca_dist_pack_pairs_kernel<<<B_d, 256, 0, stream>>>(
+        d_pca_short_ids, d_pca_short_logits, eff_K, pca.vocab_row0,
+        d_draft_descs, out_local_pairs, out_local_cnts, out_row_prop_slots, use_local_minp_pf);
+}
+
+void launch_dist_pca_draft_finalize(
+    const DraftLaneDesc* d_draft_descs,
+    int B_d,
+    SparseDraftArena& arena,
+    int32_t* d_verify_window,
+    cudaStream_t stream,
+    DraftRowStats* out_stats)
+{
+    if (B_d <= 0) return;
+    dist_pca_draft_finalize_kernel<<<B_d, 256, 0, stream>>>(
+        d_draft_descs, arena.ids, arena.probs, arena.counts, arena.sampled_q, arena.bitsets,
+        d_verify_window, out_stats);
+}
+
+void launch_dist_pv_k2_local(
+    const float* logits_local_f32,
+    int R, int cols_local, int global_col_offset, int max_pairs_cap,
+    const ParallelVerifyRowDesc* d_row_descs,
+    const SparseDraftArena& arena,
+    const int32_t* d_verify_window,
+    ParallelVerifyScratch& pv_scratch,
+    RdmaVerifySummary* out_summaries,
+    RdmaSparsePair* out_pairs,
+    int32_t* out_pair_cnt,
+    int32_t* out_single_owner,
+    cudaStream_t stream)
+{
+    if (R <= 0) return;
+    cudaMemsetAsync(out_pair_cnt, 0, sizeof(int32_t), stream);
+    dim3 g(16, R);
+    dist_pv_k2_local_kernel<<<g, 256, 0, stream>>>(
+        logits_local_f32, cols_local, global_col_offset,
+        d_row_descs, arena.bitsets, d_verify_window,
+        pv_scratch.tile_max, pv_scratch.tile_z_in, pv_scratch.tile_z_out,
+        pv_scratch.tile_best_key, pv_scratch.tile_best_id);
+    dist_pv_pack_local_kernel<<<R, 256, 0, stream>>>(
+        logits_local_f32, cols_local, global_col_offset, max_pairs_cap,
+        d_row_descs, arena.ids, arena.counts, d_verify_window,
+        pv_scratch.tile_z_in, pv_scratch.tile_z_out,
+        pv_scratch.tile_best_key, pv_scratch.tile_best_id,
+        out_summaries, out_pairs, out_pair_cnt, out_single_owner);
+}
+
+void launch_dist_pv_k3_verify(
+    int B, int world,
+    const ParallelVerifyLaneDesc* d_lane_descs,
+    const SparseDraftArena& arena,
+    const int32_t* d_verify_window,
+    const ParallelVerifyScratch& pv_scratch,
+    const float* dist_single_lgt,
+    const float* dist_target_lgt,
+    int32_t* out_accepted,
+    int32_t* out_next_tok,
+    bool use_block_verify,
+    cudaStream_t stream,
+    float* out_sw,
+    PvOracleStats* out_oracle,
+    int sw_stride)
+{
+    if (B <= 0) return;
+    dist_pv_k3_block_verify_kernel<<<B, 256, 0, stream>>>(
+        world, d_lane_descs,
+        arena.ids, arena.probs, arena.counts, arena.sampled_q, d_verify_window,
+        pv_scratch.tile_max, pv_scratch.tile_argmax,
+        pv_scratch.tile_z_in, pv_scratch.tile_z_out,
+        pv_scratch.tile_best_key, pv_scratch.tile_best_id,
+        dist_single_lgt, dist_target_lgt,
+        out_accepted, out_next_tok, out_sw, out_oracle, use_block_verify ? 1 : 0, sw_stride);
 }
 
 } // namespace nc

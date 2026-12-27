@@ -86,56 +86,169 @@ def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--model-dir", required=True)
     ap.add_argument("--out", required=True)
-    ap.add_argument("--rank", type=int, default=64)
+    ap.add_argument("--rank", type=int, default=256)
     ap.add_argument("--oversample", type=int, default=16)
     ap.add_argument("--chunk-rows", type=int, default=32768)
+    ap.add_argument("--exact-gram", action="store_true",
+                    help="Compute exact FP64 vocabulary-centered Gram eigendecomposition W_c^T W_c (strictly optimal subspace!)")
+    ap.add_argument("--cov-traces", default="",
+                    help="Optional NCHMTP01 (or raw BF16 [N,D]) hidden-state trace for covariance-weighted oblique-U PCA-256")
+    ap.add_argument("--cov-lambda", type=float, default=1.0,
+                    help="Isotropic shrinkage weight lambda for Sigma_reg = Sigma_hat + lambda * I (default 1.0)")
+    ap.add_argument("--cov-iters", type=int, default=8,
+                    help="Subspace iteration count for covariance-weighted generalized eigenproblem")
+    ap.add_argument("--cov-oversample", type=int, default=44,
+                    help="Oversampling width for covariance-weighted subspace iteration")
     args = ap.parse_args()
 
     shard_path, data_off, _, vocab, dim = find_output_weight(args.model_dir)
     print(f"[pca] Found output.weight [{vocab}, {dim}] in {os.path.basename(shard_path)}")
 
     r = args.rank
-    k = r + args.oversample
-    rng = np.random.default_rng(12345)
-    omega = rng.standard_normal((dim, k), dtype=np.float32)
+    M_proj = None
+    if args.cov_traces:
+        print(f"[pca-cov] Loading h_mtp traces from {args.cov_traces} (lambda={args.cov_lambda})...")
+        with open(args.cov_traces, "rb") as tf:
+            magic = tf.read(8)
+            if magic == b"NCHMTP01":
+                n_rows, t_dim = struct.unpack("<ii", tf.read(8))
+                assert t_dim == dim, f"trace dim {t_dim} != output.weight dim {dim}"
+                raw_off = 16
+            else:
+                tf.seek(0, os.SEEK_END)
+                nbytes = tf.tell()
+                assert nbytes % (dim * 2) == 0
+                n_rows = nbytes // (dim * 2)
+                raw_off = 0
+            Sg = np.zeros((dim, dim), dtype=np.float64)
+            tf.seek(raw_off)
+            step = 4096
+            for r0 in range(0, n_rows, step):
+                nr = min(step, n_rows - r0)
+                h_chunk = bf16_bytes_to_f32(tf.read(nr * dim * 2), (nr, dim))
+                Sg += (h_chunk.T @ h_chunk).astype(np.float64)
+        Sg = 0.5 * (Sg + Sg.T)
+        tr_sg = float(np.trace(Sg))
+        assert tr_sg > 0.0
+        Sg /= (tr_sg / float(dim))
+        print(f"[pca-cov] Accumulated Sigma_hat from {n_rows} rows (normalized tr/D = 1.0)")
 
-    # Streaming randomized range finder (2 power iterations over W^T W for sharp singular vectors!)
-    # Computes B = W^T (W Omega) in chunks without ever holding W in RAM as float32!
-    def matmul_wtw(mat_dk: np.ndarray) -> np.ndarray:
-        accum = np.zeros_like(mat_dk, dtype=np.float64)
+        print(f"[pca-cov] Computing exact FP64 centered Gram matrix [{dim}, {dim}] (chunk={args.chunk_rows})...")
+        col_sum = np.zeros((dim,), dtype=np.float64)
+        gram = np.zeros((dim, dim), dtype=np.float64)
         with open(shard_path, "rb") as f:
             for r0 in range(0, vocab, args.chunk_rows):
                 nr = min(args.chunk_rows, vocab - r0)
                 f.seek(data_off + r0 * dim * 2)
                 w_chunk = bf16_bytes_to_f32(f.read(nr * dim * 2), (nr, dim))
-                y = w_chunk @ mat_dk  # [nr, k]
-                accum += w_chunk.T @ y  # [dim, k]
-        q, _ = np.linalg.qr(accum.astype(np.float32))
-        return q
+                col_sum += w_chunk.sum(axis=0, dtype=np.float64)
+                gram += (w_chunk.T @ w_chunk).astype(np.float64)
+        mu = col_sum / float(vocab)
+        gram_c = gram - float(vocab) * np.outer(mu, mu)
+        gram_c = 0.5 * (gram_c + gram_c.T)
+        tr_gc = float(np.trace(gram_c))
+        gram_c /= tr_gc
 
-    print(f"[pca] Running streaming randomized SVD (rank={r}, chunk={args.chunk_rows})...")
-    Q = matmul_wtw(omega)
-    Q = matmul_wtw(Q)  # 2nd power iteration -> near-exact top-r right singular subspace!
+        lam = float(args.cov_lambda)
+        def apply_s(mat: np.ndarray) -> np.ndarray:
+            return Sg @ mat + lam * mat
 
-    # Compute small [k, k] Gram matrix G = Q^T (W^T W) Q to order exact top-r right singular vectors V_r
-    gram = np.zeros((k, k), dtype=np.float64)
-    with open(shard_path, "rb") as f:
-        for r0 in range(0, vocab, args.chunk_rows):
-            nr = min(args.chunk_rows, vocab - r0)
-            f.seek(data_off + r0 * dim * 2)
-            w_chunk = bf16_bytes_to_f32(f.read(nr * dim * 2), (nr, dim))
-            wq = w_chunk @ Q  # [nr, k]
-            gram += wq.T @ wq
+        k = min(r + args.cov_oversample, dim)
+        rng = np.random.default_rng(12345)
+        X, _ = np.linalg.qr(rng.standard_normal((dim, k)))
+        print(f"[pca-cov] Subspace iteration (k={k}, iters={args.cov_iters})...")
+        for it in range(args.cov_iters):
+            X, _ = np.linalg.qr(gram_c @ apply_s(X))
+        Y = apply_s(X)
+        A = Y.T @ gram_c @ Y
+        A = 0.5 * (A + A.T)
+        B = X.T @ Y
+        B = 0.5 * (B + B.T)
+        L = np.linalg.cholesky(B)
+        Li = np.linalg.inv(L)
+        He = Li @ A @ Li.T
+        He = 0.5 * (He + He.T)
+        eigvals, Q = np.linalg.eigh(He)
+        top_idx = np.argsort(eigvals)[::-1][:r]
+        tot_e = float(np.trace(gram_c @ (Sg + lam * np.eye(dim))))
+        cap_e = float(eigvals[top_idx].sum())
+        print(f"[pca-cov] Captured covariance-weighted logit energy: {cap_e / tot_e * 100:.2f}% "
+              f"(eig[0]={eigvals[top_idx[0]]:.6f}, eig[{r-1}]={eigvals[top_idx[-1]]:.6f})")
+        C = X @ Li.T @ Q[:, top_idx]
+        Vo, _ = np.linalg.qr(C)
+        Z = apply_s(Vo)
+        M_proj = (Z @ np.linalg.inv(Vo.T @ Z)).astype(np.float32)  # [dim, r]
+        V_r = Vo.T.astype(np.float32)  # [r, dim]
+        V_r_bf16 = f32_to_bf16_u16(V_r)
+        mu_f32 = mu.astype(np.float32)
+    elif args.exact_gram:
+        print(f"[pca] Computing exact FP64 vocabulary-centered Gram matrix [{dim}, {dim}] (chunk={args.chunk_rows})...")
+        col_sum = np.zeros((dim,), dtype=np.float64)
+        gram = np.zeros((dim, dim), dtype=np.float64)
+        with open(shard_path, "rb") as f:
+            for r0 in range(0, vocab, args.chunk_rows):
+                nr = min(args.chunk_rows, vocab - r0)
+                f.seek(data_off + r0 * dim * 2)
+                w_chunk = bf16_bytes_to_f32(f.read(nr * dim * 2), (nr, dim))
+                col_sum += w_chunk.sum(axis=0, dtype=np.float64)
+                # Accumulate W^T W in FP64 (using float32 GEMM into float64 accumulator -> fast & accurate)
+                gram += (w_chunk.T @ w_chunk).astype(np.float64)
+        mu = col_sum / float(vocab)
+        # Centered Gram: (W - 1*mu^T)^T (W - 1*mu^T) = W^T W - V * mu mu^T
+        # Notice: subtracting row mean mu cancels identically under softmax (w_i - mu)^T h = w_i^T h - mu^T h!
+        gram_c = gram - float(vocab) * np.outer(mu, mu)
+        tot_raw = float(np.trace(gram))
+        tot_c = float(np.trace(gram_c))
+        eigvals, eigvecs = np.linalg.eigh(gram_c)
+        top_idx = np.argsort(eigvals)[::-1][:r]
+        top_energy = float(eigvals[top_idx].sum())
+        print(f"[pca] Exact centered Gram energy: mean_share={(tot_raw - tot_c)/tot_raw*100:.2f}%, "
+              f"top-{r} centered_energy={top_energy/tot_c*100:.2f}% (eig[0]={eigvals[top_idx[0]]:.1f}, eig[{r-1}]={eigvals[top_idx[-1]]:.1f})")
+        V_r = eigvecs[:, top_idx].T.astype(np.float32)  # [r, dim]
+        V_r_bf16 = f32_to_bf16_u16(V_r)
+        # Project centered rows (W - 1*mu^T) @ V_r^T so shortlist scores rank exact softmax differences!
+        mu_f32 = mu.astype(np.float32)
+    else:
+        k = r + args.oversample
+        rng = np.random.default_rng(12345)
+        omega = rng.standard_normal((dim, k), dtype=np.float32)
 
-    eigvals, eigvecs = np.linalg.eigh(gram)
-    top_idx = np.argsort(eigvals)[::-1][:r]
-    V_r = (Q @ eigvecs[:, top_idx]).T.astype(np.float32)  # [r, dim]
-    V_r_bf16 = f32_to_bf16_u16(V_r)
+        def matmul_wtw(mat_dk: np.ndarray) -> np.ndarray:
+            accum = np.zeros_like(mat_dk, dtype=np.float64)
+            with open(shard_path, "rb") as f:
+                for r0 in range(0, vocab, args.chunk_rows):
+                    nr = min(args.chunk_rows, vocab - r0)
+                    f.seek(data_off + r0 * dim * 2)
+                    w_chunk = bf16_bytes_to_f32(f.read(nr * dim * 2), (nr, dim))
+                    y = w_chunk @ mat_dk  # [nr, k]
+                    accum += w_chunk.T @ y  # [dim, k]
+            q, _ = np.linalg.qr(accum.astype(np.float32))
+            return q
 
-    # Project full output.weight onto V_r^T -> U_r = W @ V_r^T ([vocab, r]) and quantize to FP8 E4M3!
+        print(f"[pca] Running streaming randomized SVD (rank={r}, chunk={args.chunk_rows})...")
+        Q = matmul_wtw(omega)
+        Q = matmul_wtw(Q)
+
+        gram = np.zeros((k, k), dtype=np.float64)
+        with open(shard_path, "rb") as f:
+            for r0 in range(0, vocab, args.chunk_rows):
+                nr = min(args.chunk_rows, vocab - r0)
+                f.seek(data_off + r0 * dim * 2)
+                w_chunk = bf16_bytes_to_f32(f.read(nr * dim * 2), (nr, dim))
+                wq = w_chunk @ Q
+                gram += wq.T @ wq
+
+        eigvals, eigvecs = np.linalg.eigh(gram)
+        top_idx = np.argsort(eigvals)[::-1][:r]
+        V_r = (Q @ eigvecs[:, top_idx]).T.astype(np.float32)
+        V_r_bf16 = f32_to_bf16_u16(V_r)
+        mu_f32 = None
+
+    # Project output.weight onto V_r^T -> U_r ([vocab, r]) and quantize per-row to FP8 E4M3!
     U_fp8 = np.empty((vocab, r), dtype=np.uint8)
     U_scale = np.empty((vocab,), dtype=np.float32)
-    Vt = V_r.T.copy()
+    Vt = M_proj.copy() if M_proj is not None else V_r.T.copy()
+    mu_proj = (mu_f32 @ Vt) if mu_f32 is not None else None
 
     with open(shard_path, "rb") as f:
         for r0 in range(0, vocab, args.chunk_rows):
@@ -143,6 +256,8 @@ def main() -> None:
             f.seek(data_off + r0 * dim * 2)
             w_chunk = bf16_bytes_to_f32(f.read(nr * dim * 2), (nr, dim))
             u_chunk = w_chunk @ Vt  # [nr, r]
+            if mu_proj is not None:
+                u_chunk -= mu_proj[None, :]
             q_chunk, s_chunk = f32_to_fp8_e4m3_rows(u_chunk)
             U_fp8[r0 : r0 + nr] = q_chunk
             U_scale[r0 : r0 + nr] = s_chunk

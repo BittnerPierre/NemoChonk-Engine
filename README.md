@@ -1,16 +1,35 @@
-<h1 align="center">NemoChonk Nano for DGX &amp; RTX Spark</h1>
+<h1 align="center">NemoChonk-Engine for DGX &amp; RTX Spark</h1>
 
 <p align="center">
-  <img src="assets/hero.gif" alt="NemoChonk Nano for DGX & RTX Spark" width="100%">
+  <img src="assets/hero.gif" alt="NemoChonk-Engine for DGX & RTX Spark" width="100%">
 </p>
 
 <p align="center">
   <a href="https://x.com/MiaAI_lab" target="_blank" rel="noopener noreferrer"><img src="https://img.shields.io/badge/Follow%20me%20on%20X-000000?style=for-the-badge&logo=x&logoColor=white" alt="Follow Mia on X" height="42" /></a>
 </p>
 
-<p align="center"><strong><a href="CHANGELOG.md">v1.02</a> · Powered by <code>nemochonk-engine</code> — created by <a href="https://github.com/MiaAI-Lab">MiaAI-Lab</a>.</strong></p>
+<p align="center"><strong><a href="CHANGELOG.md">v1.04+</a> · Powered by <code>nemochonk-engine</code> — created by <a href="https://github.com/MiaAI-Lab">MiaAI-Lab</a>.</strong></p>
 
-A custom, bare-metal **C++17 / C11 / CUDA 13** inference engine built from scratch for **`mistralai/NemoChonk-Nano-95B-A7B-Preview`** on **NVIDIA DGX Spark (`SM121` / GB10)** and **NVIDIA RTX PRO 6000 Blackwell (`SM120`)**.
+A custom, bare-metal **C++17 / C11 / CUDA 13** inference engine built from scratch for **`mistralai/NemoChonk-Nano-95B-A7B-Preview`** (single GPU) and **`mistralai/NemoChonk-Flash-422B-A24B-Preview`** (multi-Spark TP=2 / TP=4 over ConnectX-7 RoCE v2 + NFSv4.2) on **NVIDIA DGX Spark (`SM121` / GB10)** and **NVIDIA RTX PRO 6000 Blackwell (`SM120`)**.
+
+---
+
+## Supported Models, Modes & Shared KV Pool
+
+All modes share a single dynamic **paged FP8 KV + planar FP8 DSA Lightning Indexer pool** (`256` tokens/page) with copy-on-write (COW) prefix sharing across concurrent sessions. Every session can grow up to **`max_seq_len`** (default **`1,048,576`** / `1M` on Flash) drawn from the shared pool.
+
+| Model | Mode | GPUs / TP | Default Launcher | Max Slots | Max Context / Session | Shared KV Pool (Pages) | Shared KV Pool (Tokens) | KV Pool / Rank | Vision Placement | `HTTP_WORKERS` | Reserve / Rank |
+|---|---|---|---|---:|---:|---:|---:|---:|---|---:|---:|
+| **`NemoChonk-Nano-95B`** | MXFP8 (Track B default) | 1 GPU | `./start.sh` | `8` *(up to `32`)* | `524,288` *(up to `1M`)* | `16,384` | **`4,194,304`** (`4.19M`) | `23.20 GiB` | GPU 0 | `4` | — |
+| **`NemoChonk-Flash-422B`** *(TP=4 default)* | **Lossless** (MXFP8/MXFP4) | 4× Spark (TP=4) | `./start-flash-tp4.sh` | **`16`** | **`1,048,576`** (`1M`) | **`14,080`** | **`3,604,480`** (`3.60M`) | **`28.80 GiB`** | Rank 1 (`spark2`) | **`2`** | `7 GiB` |
+| **`NemoChonk-Flash-422B`** | **FITQ-2 3.5 bpw** | 4× Spark (TP=4) | `./start-flash-fitq-tp4.sh` | **`16`** | **`1,048,576`** (`1M`) | **`23,296`** | **`5,963,776`** (`5.96M`) | **`47.66 GiB`** | Rank 1 (`spark2`) | `16` | `7 GiB` |
+| **`NemoChonk-Flash-422B`** | **FITQ-2 3.5 bpw** | 2× Spark (TP=2) | `./start-flash-fitq-tp2.sh` | **`4`** | **`1,048,576`** (`1M`) | **`6,400`** | **`1,638,400`** (`1.64M`) | **`13.09 GiB`** | Rank 1 (`spark2`) | `4` | `5 GiB` |
+
+> **Shared KV Pool math (Flash-422B):** Sparse MQA uses `attn_n_kv_heads=1` across **13 layers** (`12` trunk + `1` MTP): **`528 B/tok/layer`** FP8 KV + **`132 B/tok/layer`** FP8 DSA indexer = **`8,580 B/tok`** = **`2.0947 MiB` per 256-token page**, replicated on every TP rank.
+>
+> **Vision rank-1 offload:** On Flash TP=2 and TP=4 (`NC_FITQ2_TP2_VISION_RANK1=1`, default ON), the ~`3.16 GiB` BF16 Pixtral Vision encoder lives on **rank 1 (`spark2`)** to free unified RAM on the API/NFS head node (`spark1`). Rank 0 invokes it over remote `TpOp::VISION_ENCODE` RPC — **`/health` reporting `"vision": false` on rank 0 is expected** and Vision remains fully enabled.
+>
+> **Note on `HTTP_WORKERS`:** `http_server.py` already uses `ThreadingHTTPServer`, so `HTTP_WORKERS` only sets the number of independent Python/tokenizer worker processes (`~280 MiB` each) — it does **not** limit model concurrency (controlled by `MAX_SLOTS`). Lowering `HTTP_WORKERS=16 → 2` on lossless TP=4 freed **`~3.93 GiB`** on `spark1` (with `MAX_SLOTS=16` unchanged).
 
 ---
 
@@ -21,7 +40,7 @@ General-purpose serving frameworks (`vLLM`, `SGLang`, `llama.cpp`) treat NemoCho
 | Engine | How `nemochonk-engine` compares on SM120 / SM121 |
 |---|---|
 | **vLLM / SGLang** | Mistral's reference vLLM fork only whitelists `SM100`/`SM103` for its CuTe-DSL MXFP4 MoE and FlashMLA kernels — leaving `SM120`/`SM121` blocked. `nemochonk-engine` compiles natively as a dual-arch **`sm_120a` + `sm_121a`** fatbin with **zero Python, PyTorch, or vLLM runtime dependencies**, while still supporting paged KV with COW prefix sharing, 32-slot concurrent batching, MTP=3 speculative decoding, and an OpenAI-compatible HTTP API. |
-| **TensorFold** | Closest in philosophy (compiled native runtime + bespoke SM121 CUDA kernels + CUDA Graphs). TensorFold is a multi-model/EXL3 engine suited for multi-Spark TP=2 (e.g., NemoChonk-Flash-422B); `nemochonk-engine` is a single-GPU C++/CUDA engine specialized directly for Nano's exact MXFP8/MXFP4 weights, `ReLU²` activation sparsity, and PCA-256 MTP=3 draft head. |
+| **TensorFold** | Closest in philosophy (compiled native runtime + bespoke SM121 CUDA kernels + CUDA Graphs). TensorFold is a multi-model/EXL3 engine suited for multi-Spark serving; `nemochonk-engine` is specialized directly for NemoChonk-Nano and NemoChonk-Flash's exact MXFP8/MXFP4/FITQ-2 weights, `ReLU²` activation sparsity, PCA-256 MTP=3 draft head, and custom dual-rail RoCE v2 RDMA collectives. |
 | **`llama.cpp`** | Similar minimal native footprint, but without Nano-specific Blackwell `m16n8k32` MXFP8/MXFP4 kernels, `W2StripeK32` sparse MoE execution, register-resident Rank-3 Householder GDP with exact rollback, 1M-context FP8 DSA sparse MQA, or dual-stream shortcut MoE overlap. |
 
 ---
@@ -95,7 +114,7 @@ Default via `./start.sh` on DGX Spark: **Track B prefill** (MXFP8 cuBLASLt dense
 
 *Track B prefill quantizes prefill activations to MXFP8 and runs the routed MoE via native QMMA (`E4M3 × E2M1`) instead of the bitwise-exact BF16 shadow path. On a 26-task greedy QA/needle suite both tracks scored 26/26 with identical answers, while open-ended greedy generations are not bit-identical to Track A. Set `NC_DENSE_PREFILL_MX8=0 NC_MOE_PREFILL_QMMA=0` to restore strict Track A. The engine/CLI default remains strict Track A (`33 / 33` kernel tests unchanged).*
 
-*Trade-offs worth noting:* `nemochonk-engine` is intentionally **single-GPU** and **model-specific** (multi-GPU TP/EP and general multi-model serving are out of scope). Initial cold startup performs on-the-fly quantization and `W2StripeK32` repacking from safetensors (~17 min measured on RTX Spark N1X / SM121), which takes longer than pre-quantized checkpoint formats.
+*Trade-offs worth noting:* `nemochonk-engine` is intentionally **model-specific** (general multi-model serving is out of scope), supporting **NemoChonk-Nano-95B** (single GPU) and **NemoChonk-Flash-422B** (multi-Spark TP=2/TP=4 over ConnectX-7 RoCE v2). For Nano, initial cold startup performs on-the-fly quantization and `W2StripeK32` repacking from safetensors (~17 min measured on RTX Spark N1X / SM121; ~79–83s reported on DGX Spark GB10), which takes longer than pre-quantized checkpoint formats.
 
 ---
 
@@ -189,7 +208,7 @@ make -j$(nproc) TARGET=pro6000   # RTX PRO 6000 Blackwell (sm_120a)
 make test
 ```
 
-## Quick Start
+## Quick Start — NemoChonk-Nano (Single GPU)
 
 ```bash
 # 0. Install lightweight Python frontend deps into .venv (numpy, pillow, mistral-common[opencv], huggingface_hub)
@@ -215,6 +234,62 @@ make test
 DRY_RUN=1 ./start.sh
 ./stop.sh
 ```
+
+## Quick Start — NemoChonk-Flash-422B (Multi-Spark TP=4 / TP=2)
+
+Flash runs across DGX Sparks connected via **ConnectX-7 RoCE v2**. Rank 0 (`HEAD_HOST`) hosts the model weights, exports them read-only over **NFSv4.2** (NFS-Ganesha sidecar), and serves the OpenAI/Anthropic-compatible HTTP API on port `8888`.
+
+### 1. Configure your cluster (`scripts/local.sh`)
+
+Copy the gitignored example config and set your hostnames, RDMA master/NFS IP, and port:
+
+```bash
+cp scripts/local.sh.example scripts/local.sh
+# Edit HEAD_HOST, WORKER1, WORKER2, WORKER3, MASTER_ADDR, NFS_SERVER, PORT
+```
+
+### 2. Launch (TP=4 lossless is the default)
+
+```bash
+# TP=4 Lossless (DEFAULT) — mistralai/NemoChonk-Flash-422B-A24B-Preview
+#   16 slots · 1M ctx · 14,080 pages (3,604,480 pooled KV tok, 28.80 GiB/rank) · Vision on rank 1 · HTTP_WORKERS=2
+./start-flash-tp4.sh
+
+# TP=4 FITQ-2 3.5 bpw — Mia-AiLab/NemoChonk-Flash-422B-A24B-Preview-FITQ2-3.5bpw
+#   16 slots · 1M ctx · 23,296 pages (5,963,776 pooled KV tok, 47.66 GiB/rank) · Vision on rank 1
+./start-flash-fitq-tp4.sh
+
+# TP=2 FITQ-2 3.5 bpw — runs on HEAD_HOST + WORKER1 only
+#   4 slots · 1M ctx · 6,400 pages (1,638,400 pooled KV tok, 13.09 GiB/rank) · Vision on rank 1
+./start-flash-fitq-tp2.sh
+
+# Stop cluster & archive logs under logs-tp4/
+./stop-flash-tp4.sh
+```
+
+> **Optional Derisked checkpoint:** `DERISKED=1 ./start-flash-tp4.sh` launches `Blackfrost-Research/NemoChonk-Flash-422B-A24B-Derisked` at TP=4.
+
+### Flash Runtime & Shared KV Pool Overrides
+
+All Flash launchers accept environment overrides (precedence: exported env > `scripts/local.sh` > `.env` > launcher defaults):
+
+| Env Flag | TP=4 Lossless Default | TP=4 FITQ-2 Default | TP=2 FITQ-2 Default | Purpose |
+|---|---:|---:|---:|---|
+| `TP` | `4` | `4` | `2` | Tensor-parallel world size (`2` or `4`) |
+| `FITQ` | `0` | `1` | `1` | `0` = lossless (`~241 GiB`, 13 shards), `1` = FITQ-2 3.5 bpw (`~170 GiB`, 36 shards) |
+| `MAX_SLOTS` | `16` | `16` | `4` | Concurrent engine batch slots |
+| `MAX_SEQ_LEN` | `1048576` | `1048576` | `1048576` | Per-session maximum context (`1M`) |
+| `NC_KV_POOL_PAGES` | `14080` (`3.60M` tok, `28.80 GiB`) | `23296` (`5.96M` tok, `47.66 GiB`) | `6400` (`1.64M` tok, `13.09 GiB`) | Shared paged FP8 KV+Idx pool (`256` tok/page, `2.0947 MiB`/page/rank) |
+| `NC_SPARK_MEM_RESERVE_GIB` | `7` | `7` | `5` | Headroom reserve kept free per rank during `Bet 1A` / `Bet #2` / `Bet #3` admission (reads `MemAvailable` on Spark) |
+| `NC_FITQ2_TP2_VISION_RANK1` | `1` | `1` | `1` | `1` = offload ~`3.16 GiB` Pixtral Vision encoder to rank 1 (`spark2`); `0` = keep on rank 0 |
+| `HTTP_WORKERS` | `2` | `16` | `4` | Python/tokenizer frontend worker processes (`~280 MiB` each; override e.g. `HTTP_WORKERS=2`) |
+| `MAX_BATCH` | `8192` | `10240` | `16384` | Prefill chunk batch cap |
+
+> **Verified balanced RAM on TP=4 lossless (`16` slots, `1M` ctx, `14,080` pages / `3.60M` shared KV tok):**
+> - Rank 0 (`spark1`): `98.34 GiB` GPU resident (`59.37 GiB` weights + `28.80 GiB` KV + `6.17 GiB` `198/198` `Bet 1A` BF16 shadows), `~11–13 GiB` `MemAvailable`
+> - Rank 1 (`spark2`): `101.53 GiB` GPU resident (`62.53 GiB` weights incl. Vision + `28.80 GiB` KV + `6.17 GiB` `198/198` shadows), `~11–12 GiB` `MemAvailable`
+> - Rank 2 (`spark3`): `98.34 GiB` GPU resident, `~13–14 GiB` `MemAvailable`
+> - Rank 3 (`spark4`): `98.34 GiB` GPU resident, `~14–15 GiB` `MemAvailable`
 
 ## Windows RTX Spark (`start.bat`)
 
@@ -392,7 +467,7 @@ python3 -m unittest discover -s tests -p 'test_*.py'
 ## Credits
 
 - **Engine & launcher:** created by **[MiaAI-Lab](https://github.com/MiaAI-Lab)** (`nemochonk-engine`, custom SM120/SM121 CUDA kernels, speculative PCA draft head, paged FP8 DSA stack, serving runtime, and DGX/RTX Spark launchers).
-- **Model & tokenizer:** **[Mistral AI](https://mistral.ai/)** for [`mistralai/NemoChonk-Nano-95B-A7B-Preview`](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) and `mistral_common` (downloaded/installed at runtime, subject to their respective licenses).
+- **Models & tokenizer:** **[Mistral AI](https://mistral.ai/)** for [`mistralai/NemoChonk-Nano-95B-A7B-Preview`](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview), [`mistralai/NemoChonk-Flash-422B-A24B-Preview`](https://huggingface.co/mistralai/NemoChonk-Flash-422B-A24B-Preview), and `mistral_common` (downloaded/installed at runtime, subject to their respective licenses); **[MiaAI-Lab](https://huggingface.co/Mia-AiLab)** for [`NemoChonk-Flash-422B-A24B-Preview-FITQ2-3.5bpw`](https://huggingface.co/Mia-AiLab/NemoChonk-Flash-422B-A24B-Preview-FITQ2-3.5bpw).
 - **Inspiration:** thanks to **Ash Hart / [TensorFold](https://github.com/ashhart/TensorFold)** for the roofline multi-stream draft-depth allocator idea referenced in `src/engine.cu`.
 
 ## License

@@ -2474,7 +2474,7 @@ void run_cublas_bf16_gemm_impl(
     float alpha = 1.0f;
     float beta  = accumulate_y ? 1.0f : 0.0f;
     // Col-major: Y^T[N, M] = W^T[K, N]^T @ X^T[K, M]
-    NC_CUBLAS_CHECK(cublasGemmEx(
+    cublasStatus_t cb_st = cublasGemmEx(
         handle,
         CUBLAS_OP_T, CUBLAS_OP_N,
         N, M, K,
@@ -2484,7 +2484,18 @@ void run_cublas_bf16_gemm_impl(
         &beta,
         Y, CUDA_R_16BF, ldy,
         CUBLAS_COMPUTE_32F,
-        CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+        CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+    if (cb_st != CUBLAS_STATUS_SUCCESS) {
+        cudaError_t last_cu = cudaPeekAtLastError();
+        std::fprintf(stderr,
+                     "cuBLAS error %d at %s:%d | M=%d N=%d K=%d ldy=%d acc=%d X=%p W=%p Y=%p stream=%p last_cuda=%d(%s)\n",
+                     static_cast<int>(cb_st), __FILE__, __LINE__,
+                     M, N, K, ldy, accumulate_y ? 1 : 0,
+                     static_cast<const void*>(X), static_cast<const void*>(W),
+                     static_cast<const void*>(Y), static_cast<void*>(stream),
+                     static_cast<int>(last_cu), cudaGetErrorString(last_cu));
+        std::exit(EXIT_FAILURE);
+    }
 }
 
 // Fast Tensor Core BF16 -> FP32 GEMM (used for MoE router gate during prefill!)

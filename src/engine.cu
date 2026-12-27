@@ -828,7 +828,7 @@ bool NemoChonkEngine::init(const RuntimeConfig& rt) {
     has_vision_    = (weights_.vision && weights_.vision->loaded);
     remote_vision_ = false;
     if (has_vision_) vision_cfg_ = weights_.vision->cfg;
-    if (tp_.active() && (tp_.world() == 2 || tp_.world() == 4) && weights_.lm_head.mode == WeightQuantMode::FITQ2) {
+    if (tp_.active() && (tp_.world() == 2 || tp_.world() == 4)) {
         struct VisionProbeWire {
             int32_t loaded;
             VisionConfig cfg;
@@ -1250,8 +1250,9 @@ void NemoChonkEngine::prepare_prefill_dense_weights() {
             std::string unit;
             while (mi >> key >> kb >> unit) {
                 if (key == "MemAvailable:") {
-                    size_t os_avail = kb * 1024ULL;
-                    if (os_avail < avail) avail = os_avail;
+                    // On DGX Spark unified memory, MemAvailable includes reclaimable file page cache
+                    // (cudaMemGetInfo can severely under-report right after loading safetensors).
+                    avail = kb * 1024ULL;
                     break;
                 }
             }

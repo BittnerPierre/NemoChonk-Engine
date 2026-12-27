@@ -99,6 +99,82 @@ Default via `./start.sh` on DGX Spark: **Track B prefill** (MXFP8 cuBLASLt dense
 
 ---
 
+## Verified NemoChonk-Flash-422B GB10 (`SM121`) Performance
+
+Measured on DGX Spark (`SM121`, GB10) connected via dual-rail ConnectX-7 RoCE v2.
+
+### TP=2 — `NemoChonk-Flash-422B-FITQ2-3.5bpw`
+
+**Decode** (Prose, `temperature=1`, thinking on):
+
+| Concurrency | Aggregate | Per-stream | TTFT |
+|---|---:|---:|---:|
+| **`×1`** | **`50.2 tok/s`** | `50.2 tok/s` | `59 ms` |
+| **`×2`** | **`76.1 tok/s`** | `38.9 tok/s` | `235 ms` |
+| **`×4`** | **`111.7 tok/s`** | `28.8 tok/s` | `281 ms` |
+
+**Prefill**:
+
+| Context | Throughput | TTFT | Prompt tokens |
+|---|---:|---:|---:|
+| **`4k`** | **`3,017.5 tok/s`** | `1.53 s` | `4,132` |
+| **`8k`** | **`3,049.9 tok/s`** | `2.86 s` | `8,223` |
+| **`16k`** | **`3,007.1 tok/s`** | `5.62 s` | `16,416` |
+| **`32k`** | **`2,972.0 tok/s`** | `11.20 s` | `32,804` |
+| **`64k`** | **`2,931.1 tok/s`** | `22.53 s` | `65,566` |
+| **`128k`** | **`2,877.0 tok/s`** | `45.73 s` | `131,105` |
+| **`256k`** | **`2,790.1 tok/s`** | `94.13 s` | `262,177` |
+
+### TP=4 — `NemoChonk-Flash-422B-FITQ2-3.5bpw`
+
+**Decode** (Prose, `temperature=1`, thinking on):
+
+| Concurrency | Aggregate | Per-stream | TTFT |
+|---|---:|---:|---:|
+| **`×1`** | **`78.0 tok/s`** | `78.0 tok/s` | `35 ms` |
+| **`×2`** | **`120.8 tok/s`** | `61.2 tok/s` | `236 ms` |
+| **`×4`** | **`183.4 tok/s`** | `46.3 tok/s` | `195 ms` |
+| **`×8`** | **`263.6 tok/s`** | `34.1 tok/s` | `235 ms` |
+| **`×16`** | **`317.7 tok/s`** | `20.7 tok/s` | `389 ms` |
+
+**Prefill**:
+
+| Context | Throughput | TTFT | Prompt tokens |
+|---|---:|---:|---:|
+| **`4k`** | **`6,501.4 tok/s`** | `753 ms` | `4,128` |
+| **`8k`** | **`6,531.4 tok/s`** | `1.38 s` | `8,224` |
+| **`16k`** | **`6,303.2 tok/s`** | `2.72 s` | `16,418` |
+| **`32k`** | **`6,205.4 tok/s`** | `5.40 s` | `32,799` |
+| **`64k`** | **`6,090.3 tok/s`** | `10.88 s` | `65,570` |
+| **`128k`** | **`6,036.2 tok/s`** | `21.84 s` | `131,104` |
+| **`256k`** | **`5,882.4 tok/s`** | `44.69 s` | `262,176` |
+
+### TP=4 — `NemoChonk-Flash-422B` (lossless)
+
+**Decode** (Prose, `temperature=1`, thinking on):
+
+| Concurrency | Aggregate | Per-stream | TTFT |
+|---|---:|---:|---:|
+| **`×1`** | **`62.3 tok/s`** | `62.3 tok/s` | `46 ms` |
+| **`×2`** | **`98.8 tok/s`** | `50.4 tok/s` | `324 ms` |
+| **`×4`** | **`144.9 tok/s`** | `38.5 tok/s` | `380 ms` |
+| **`×8`** | **`209.4 tok/s`** | `27.0 tok/s` | `420 ms` |
+| **`×16`** | **`282.9 tok/s`** | `18.2 tok/s` | `515 ms` |
+
+**Prefill**:
+
+| Context | Throughput | TTFT | Prompt tokens |
+|---|---:|---:|---:|
+| **`4k`** | **`3,286.8 tok/s`** | `1.48 s` | `4,130` |
+| **`8k`** | **`3,148.7 tok/s`** | `2.83 s` | `8,225` |
+| **`16k`** | **`3,150.3 tok/s`** | `5.43 s` | `16,414` |
+| **`32k`** | **`3,096.7 tok/s`** | `10.81 s` | `32,802` |
+| **`64k`** | **`3,095.4 tok/s`** | `21.40 s` | `65,571` |
+| **`128k`** | **`3,085.5 tok/s`** | `42.71 s` | `131,106` |
+| **`256k`** | **`3,053.0 tok/s`** | `86.10 s` | `262,177` |
+
+---
+
 ## Build
 
 ```bash

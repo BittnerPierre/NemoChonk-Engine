@@ -270,6 +270,7 @@ class ChatOptionsTest(unittest.TestCase):
 
     def test_invalid_output_never_reaches_clients_as_a_call(self):
         for stream in (False, True):
+            expected_mime = "text/event-stream" if stream else "application/json"
             for pieces in ((), (EOS,), ("answer", EOS), ("{", EOS), ("[]", EOS), ('{"n":NaN}', EOS),
                            ('{"x":NaN,"x":1}', EOS), ('{"x":{"y":1,"y":2}}', EOS), ('{"x":1e999}', EOS),
                            ('{"x":"', ARGS, '"}', EOS),
@@ -278,20 +279,32 @@ class ChatOptionsTest(unittest.TestCase):
                 with self.subTest(stream=stream, pieces=pieces):
                     status, mime, payload = self.post((START, *b"lookup", ARGS, *pieces), tools=[SECOND, *TOOLS], tool_choice=NAMED,
                                                      stream=stream)
-                    self.assertEqual((status, mime), (502, "application/json"))
-                    self.assertEqual(json.loads(payload)["error"]["code"], "invalid_tool_call")
+                    self.assertEqual((status, mime), (200, expected_mime))
                     self.assertNotIn(b"tool_calls", payload)
+                    expected_finish = "stop" if EOS in pieces else "length"
+                    if stream:
+                        events = [line[6:] for line in payload.splitlines() if line.startswith(b"data: ")]
+                        self.assertEqual(events[-1], b"[DONE]")
+                        last = json.loads(events[-2])
+                        self.assertEqual(last["choices"][0]["finish_reason"], expected_finish)
+                        self.assertIn("usage", last)
+                    else:
+                        body = json.loads(payload)
+                        self.assertEqual(body["choices"][0]["finish_reason"], expected_finish)
+                        self.assertNotIn("tool_calls", body["choices"][0]["message"])
             for pieces in ((START, *b"unknown", ARGS, "{}", EOS), ("lookup[ARGS]{}", EOS),
                            (START, *b"lookup", CALL_ID, ARGS, "{}", EOS)):
-                status, _, _ = self.post(pieces, tools=[SECOND, *TOOLS], tool_choice="required", stream=stream)
-                self.assertEqual(status, 502)
+                status, _, payload = self.post(pieces, tools=[SECOND, *TOOLS], tool_choice="required", stream=stream)
+                self.assertEqual(status, 200)
+                self.assertNotIn(b"tool_calls", payload)
             valid = (START, *b"lookup", ARGS, "{}", EOS)
             for flags in ({"done": False}, {"confirmed": False}):
                 status, _, _ = self.post(valid, tools=TOOLS, tool_choice="required", stream=stream, **flags)
                 self.assertEqual(status, 502)
             wrong = (START, *b"calculator", ARGS, "{}", EOS)
-            status, _, _ = self.post(wrong, tools=[SECOND, *TOOLS], tool_choice=NAMED, stream=stream)
-            self.assertEqual(status, 502)
+            status, _, payload = self.post(wrong, tools=[SECOND, *TOOLS], tool_choice=NAMED, stream=stream)
+            self.assertEqual(status, 200)
+            self.assertNotIn(b"tool_calls", payload)
 
     def test_other_unsupported_tool_choices(self):
         for choice in ("invalid", {}, [], False):

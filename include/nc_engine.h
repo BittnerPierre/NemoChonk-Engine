@@ -12,6 +12,8 @@
 
 #include "nc_config.h"
 #include "nc_kernels.cuh"
+#include "nc_think_budget.h"
+#include "nc_tool_choice.h"
 #include "nc_tp.h"
 #include "nc_types.h"
 #include "nc_vision.h"
@@ -72,12 +74,15 @@ struct SpecLane {
 };
 
 struct ConcurrentRequest {
+    ToolHeader tool_header;
+    ThinkBudget think_budget;
     std::vector<int> prompt_ids;
     std::vector<int> prediction_ids; // Optional OpenAI "prediction" tokens for instant copy-drafting!
     std::vector<ImageInput> images;
     SamplingParams params;
     std::function<bool(int)> on_token;
     std::function<void(const GenerationStats&)> on_done;
+    int cache_before_suffix = 0;  // Transient assistant prefix, still part of prompt_ids.
 };
 
 class NemoChonkEngine {

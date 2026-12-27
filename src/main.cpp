@@ -80,15 +80,16 @@ std::vector<int> extract_json_int_array(const std::string& line, const std::stri
     return parse_int_list(line.substr(p + 1, e - p - 1));
 }
 
-std::vector<nc::ImageInput> extract_json_images(const std::string& line, nc_shm_ring_t* shm_ring) {
-    std::vector<nc::ImageInput> imgs;
+// The request's images, in order. False when one of them cannot be read: the prompt still holds its [IMG] tokens,
+// and the next image's embeddings would shift into its span.
+bool extract_json_images(const std::string& line, nc_shm_ring_t* shm_ring, std::vector<nc::ImageInput>& imgs) {
     std::string pat = "\"images\"";
     auto p = line.find(pat);
-    if (p == std::string::npos) return imgs;
+    if (p == std::string::npos) return true;
     p = line.find('[', p + pat.size());
-    if (p == std::string::npos) return imgs;
+    if (p == std::string::npos) return true;
     auto end = line.find(']', p + 1);
-    if (end == std::string::npos) return imgs;
+    if (end == std::string::npos) return true;
     std::string arr = line.substr(p + 1, end - p - 1);
 
     size_t pos = 0;
@@ -130,10 +131,12 @@ std::vector<nc::ImageInput> extract_json_images(const std::string& line, nc_shm_
             if (f.read(reinterpret_cast<char*>(img.rgb_chw.data()), n_floats * sizeof(float))) {
                 img.content_hash = img.ensure_hash();
                 imgs.push_back(std::move(img));
+                continue;
             }
         }
+        return false;
     }
-    return imgs;
+    return true;
 }
 
 bool send_all(int fd, const std::string& s) {
@@ -251,6 +254,13 @@ private:
     }
 
     void close_conn(int fd, std::shared_ptr<Conn>& c) {
+        {
+            // Erase before close(): from then on accept() can give this fd number to a new connection, and an erase
+            // after it would remove the new connection's entry, leaving its tokens unflushed and the request hung
+            std::lock_guard<std::mutex> lk(map_mu_);
+            auto it = conns_.find(fd);
+            if (it != conns_.end() && it->second == c) conns_.erase(it);
+        }
         if (c) {
             c->dead.store(true, std::memory_order_release);
             if (c->registered) {
@@ -262,8 +272,6 @@ private:
                 c->fd = -1;
             }
         }
-        std::lock_guard<std::mutex> lk(map_mu_);
-        conns_.erase(fd);
     }
 
     void flush_conn(int fd, std::shared_ptr<Conn>& c) {
@@ -361,7 +369,8 @@ private:
                     auto it = conns_.find(fd);
                     if (it != conns_.end()) c = it->second;
                 }
-                if (!c) continue;
+                // An unregistered entry is a new connection on a reused fd number, and the event is the closed one's
+                if (!c || !c->registered) continue;
                 if (evf & (EPOLLERR | EPOLLHUP | EPOLLRDHUP)) {
                     close_conn(fd, c);
                 } else if (evf & EPOLLOUT) {
@@ -472,9 +481,35 @@ void run_unix_socket_server(nc::NemoChonkEngine& engine, const std::string& sock
                 }
 
                 nc::ConcurrentRequest creq;
+                const bool forced = req.find("\"tool_header_ids\"") != std::string::npos;
+                if (forced) {
+                    bool valid = false;
+                    try {
+                        valid = creq.tool_header.init(extract_json_int_array(req, "tool_header_ids"),
+                                                      engine.weights().cfg.vocab_size);
+                    } catch (const std::exception&) {
+                        valid = false;
+                    }
+                    if (!valid) {
+                        send_all(cli, "{\"error\":\"invalid tool_header_ids\"}\n");
+                        close(cli);
+                        return;
+                    }
+                }
                 creq.prompt_ids     = extract_json_int_array(req, "prompt_ids");
                 creq.prediction_ids = extract_json_int_array(req, "prediction_ids");
-                creq.images         = extract_json_images(req, shm_ring);
+                if (!extract_json_images(req, shm_ring, creq.images)) {
+                    send_all(cli, "{\"error\":\"image " + std::to_string(creq.images.size()) +
+                                  " could not be read from shared memory or its file\"}\n");
+                    close(cli);
+                    return;
+                }
+                // Internal hint from the direct-answer handler. Only a two-token
+                // suffix on a nonempty text prefix is currently supported.
+                if (!forced && creq.images.empty() && creq.prompt_ids.size() > 2 &&
+                    extract_json_num(req, "cache_before_suffix", 0) == 2) {
+                    creq.cache_before_suffix = 2;
+                }
                 creq.params.temperature = static_cast<float>(extract_json_num(req, "temperature", 1.0));
                 creq.params.top_p       = static_cast<float>(extract_json_num(req, "top_p", 1.0));
                 creq.params.min_p       = static_cast<float>(extract_json_num(req, "min_p", 0.005));
@@ -482,6 +517,11 @@ void run_unix_socket_server(nc::NemoChonkEngine& engine, const std::string& sock
                 creq.params.seed        = static_cast<uint64_t>(extract_json_num(req, "seed", 42));
                 creq.params.greedy      = (creq.params.temperature <= 1e-6f);
                 creq.params.stop_token_ids = extract_json_int_array(req, "stop_ids");
+                const std::vector<int> think_ids = extract_json_int_array(req, "think_ids");
+                if (think_ids.size() == 2) {
+                    creq.think_budget.init(static_cast<int>(extract_json_num(req, "thinking_budget", 0)),
+                                           think_ids[0], think_ids[1], extract_json_num(req, "in_think", 0) != 0);
+                }
 
                 if (use_async) {
                     auto conn = async_writer.register_conn(cli);
@@ -490,9 +530,10 @@ void run_unix_socket_server(nc::NemoChonkEngine& engine, const std::string& sock
                         int n = std::snprintf(tmp, sizeof(tmp), "{\"token\":%d}\n", tok);
                         return async_writer.enqueue(conn, tmp, static_cast<size_t>(n), false);
                     };
-                    creq.on_done = [&async_writer, conn](const nc::GenerationStats& stats) {
+                    creq.on_done = [&async_writer, conn, forced](const nc::GenerationStats& stats) {
                         std::ostringstream done;
                         done << "{\"done\":true,\"prompt_tokens\":" << stats.prompt_tokens
+                             << (forced ? ",\"tool_header\":true" : "")
                              << ",\"cached_tokens\":" << stats.cached_tokens
                              << ",\"generated_tokens\":" << stats.generated_tokens
                              << ",\"prefill_ms\":" << stats.prefill_ms
@@ -515,9 +556,10 @@ void run_unix_socket_server(nc::NemoChonkEngine& engine, const std::string& sock
                         std::string msg = "{\"token\":" + std::to_string(tok) + "}\n";
                         return send_all(cli, msg);
                     };
-                    creq.on_done = [cli](const nc::GenerationStats& stats) {
+                    creq.on_done = [cli, forced](const nc::GenerationStats& stats) {
                         std::ostringstream done;
                         done << "{\"done\":true,\"prompt_tokens\":" << stats.prompt_tokens
+                             << (forced ? ",\"tool_header\":true" : "")
                              << ",\"cached_tokens\":" << stats.cached_tokens
                              << ",\"generated_tokens\":" << stats.generated_tokens
                              << ",\"prefill_ms\":" << stats.prefill_ms

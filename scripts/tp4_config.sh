@@ -84,6 +84,11 @@ case "${DERISKED}" in
     exit 1
     ;;
 esac
+  MAX_SEQ_LEN="${MAX_SEQ_LEN:-1048576}"
+  MAX_SLOTS="${MAX_SLOTS:-16}"
+  HTTP_WORKERS="${HTTP_WORKERS:-16}"
+  export NC_KV_POOL_PAGES="${NC_KV_POOL_PAGES:-14080}"
+  export NC_SPARK_MEM_RESERVE_GIB="${NC_SPARK_MEM_RESERVE_GIB:-7}"
 fi
 HF_REPO_ID="${HF_REPO_ID:-${_nc_default_repo}}"
 HF_CACHE_DIR="${HF_HUB_CACHE:-${HF_HOME:-${HOME}/.cache/huggingface}/hub}"

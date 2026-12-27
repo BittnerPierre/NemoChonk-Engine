@@ -9,6 +9,17 @@ source "${ROOT}/scripts/banner.sh"
 
 resolve_model_dir
 
+# On DGX/RTX Spark (compute capability 12.1), default the launcher to Track B prefill
+# (MXFP8 cuBLASLt dense GEMMs + QMMA.SF MoE, ~22% faster prefill on GB10). The engine and
+# CLI defaults stay strict Track A; set both flags to 0 to force strict Track A here too.
+if [[ -z "${NC_DENSE_PREFILL_MX8+x}" && -z "${NC_MOE_PREFILL_QMMA+x}" ]] && command -v nvidia-smi >/dev/null 2>&1; then
+  _nc_cap="$(nvidia-smi --query-gpu=compute_cap --format=csv,noheader 2>/dev/null | head -n 1 | tr -d '[:space:]' || true)"
+  if [[ "${_nc_cap}" == "12.1" ]]; then
+    export NC_DENSE_PREFILL_MX8=15
+    export NC_MOE_PREFILL_QMMA=1
+  fi
+fi
+
 USE_SYSTEMD=0
 if command -v systemd-run >/dev/null 2>&1 && systemctl --user is-system-running >/dev/null 2>&1; then
   USE_SYSTEMD=1
@@ -31,6 +42,7 @@ fi
 HTTP_ARGS=(
   --socket "${SOCK_PATH}"
   --model-dir "${MODEL_DIR}"
+  --model-name "${MODEL_NAME}"
   --host "${HOST}"
   --port "${PORT}"
   --workers "${HTTP_WORKERS}"
@@ -41,7 +53,7 @@ ENV_VARS=(
   NC_MTP_CACHE_ONLY NC_USE_BATCHED_SMQA NC_DRAFT_TEMP_SCALE NC_DRAFT_MIN_P
   NC_DRAFT_TEMP_D0 NC_DRAFT_TEMP_D1 NC_DRAFT_TEMP_D2
   NC_DRAFT_MINP_D0 NC_DRAFT_MINP_D1 NC_DRAFT_MINP_D2
-  NC_ALLOC_V2 NC_ALLOC_V3 NC_HIER_COPY NC_STOP_GATE_PMAX
+  NC_ALLOC_V2 NC_ALLOC_V3 NC_HIER_COPY NC_LONG_COPY NC_STOP_GATE_PMAX
   NC_PREFILL_BF16_SHADOW NC_SKIP_MXFP4_DRAFT_HEAD
   NC_DENSE_PREFILL_MX8 NC_DENSE_PREFILL_FUSE
   NC_MOE_PREFILL_V2 NC_MOE_PREFILL_QMMA
@@ -61,6 +73,8 @@ ENV_VARS=(
 
 HTTP_ENV_VARS=(
   API_KEY NC_API_KEY NC_ALLOW_LOCAL_IMAGES NC_ALLOW_REMOTE_IMAGES NC_MAX_BODY_BYTES NC_MAX_IMAGE_BYTES
+  NC_THINKING_BUDGET NC_DEFAULT_MAX_TOKENS NC_MAX_OUTPUT_TOKENS NC_DEFAULT_REASONING_EFFORT NC_IPC_TIMEOUT
+  NC_DIRECT_PREFIX_CACHE
 )
 
 archive_previous_logs() {
@@ -231,6 +245,12 @@ if [[ ! -S "${SOCK_PATH}" ]]; then
   echo "[ERROR] Timed out waiting for engine socket ${SOCK_PATH}. Log:"
   tail -n 40 "${RUN_DIR}/engine.log" || true
   exit 1
+fi
+
+if ! "${PY_BIN}" -c "import mistral_common" >/dev/null 2>&1; then
+  echo "[WARN] mistral_common not found in ${PY_BIN}; run ./scripts/setup_wsl.sh for the official Tekken v15 tokenizer." >&2
+elif ! "${PY_BIN}" -c "import cv2" >/dev/null 2>&1; then
+  echo "[WARN] opencv (cv2) not found in ${PY_BIN}; multimodal image requests will fail with 500. Install mistral-common[opencv] (or run ./scripts/setup_wsl.sh)." >&2
 fi
 
 echo "[start] Launching OpenAI multimodal HTTP server on http://${HOST}:${PORT}..."

@@ -8,7 +8,7 @@
   <a href="https://x.com/MiaAI_lab" target="_blank" rel="noopener noreferrer"><img src="https://img.shields.io/badge/Follow%20me%20on%20X-000000?style=for-the-badge&logo=x&logoColor=white" alt="Follow Mia on X" height="42" /></a>
 </p>
 
-<p align="center"><strong>Powered by <code>nemochonk-engine</code> — created by <a href="https://github.com/MiaAI-Lab">MiaAI-Lab</a>.</strong></p>
+<p align="center"><strong><a href="CHANGELOG.md">v1.02</a> · Powered by <code>nemochonk-engine</code> — created by <a href="https://github.com/MiaAI-Lab">MiaAI-Lab</a>.</strong></p>
 
 A custom, bare-metal **C++17 / C11 / CUDA 13** inference engine built from scratch for **`mistralai/NemoChonk-Nano-95B-A7B-Preview`** on **NVIDIA DGX Spark (`SM121` / GB10)** and **NVIDIA RTX PRO 6000 Blackwell (`SM120`)**.
 
@@ -32,7 +32,7 @@ General-purpose serving frameworks (`vLLM`, `SGLang`, `llama.cpp`) treat NemoCho
    - Repacks routed MoE W2 (`[E=512, N=768, K=4096]`) at load into `W2StripeK32` and exploits empirical clamped-`ReLU²` joint-zero sparsity (**78–86% dead at `C=1`, 74–77% at `C=32`, ~40.5% on `BM=96` prefill**).
    - Non-atomic W1 zero masks drive predicated 2-stage 16 B `cp.async.cg.L2::256B` loads in W2 with UE8M0 pre-scaling and `split_k = 4` across `T=2..32` — eliminating hot-expert straggler tails and dropping `C=1` step latency by **`-4.0 ms/step`**.
 2. **Register-Resident Rank-3 Householder GDP with Exact MTP Rollback**
-   - On-the-fly load-time quantization of the 32 BF16 GDP layers to **MXFP8** (`2.04 GB`) or **MXFP4** (`1.05 GB`).
+   - On-the-fly load-time quantization of the 32 BF16 GDP layers to **MXFP8** (`2.04 GB`) by default; `GDP_QUANT=mxfp4` keeps the MXFP8 weights for prefill and adds **MXFP4** decode copies (`1.05 GB`) used for decode batches up to `R=32` rows.
    - Single-pass kernel keeps `24` heads × `64×128` FP32 state in registers across all 3 Householder updates and 4-token MTP verification, with exact `conv_state` & `ssm_state` rollback.
 3. **Two-Stage PCA-256 MTP=3 Speculative Draft LM Head**
    - Keeps target verification **exact** (full 262,144-vocab MXFP8/BF16 FP32 logits via 64-tile multi-SM parallel verification), while the 3 MTP draft steps run through a tiny **`66.5 MiB` PCA-256 sidecar** (`nc_pca256.bin`, or `nc_pca64.bin` via `scripts/build_pca_head.py`), cutting draft LM-head DRAM traffic dramatically with zero loss in target distribution exactness.
@@ -53,7 +53,7 @@ General-purpose serving frameworks (`vLLM`, `SGLang`, `llama.cpp`) treat NemoCho
 
 ## Verified GB10 (`SM121`) Performance
 
-Strict lossless **8-bit MXFP8** default (`gdp=mxfp8, trunk=mxfp8, lm_head=mxfp8`, `mtp=3`, `slots=32`, `ctx=1048576`, `kv_paged=true`, **`55.18 GiB`** GPU weights, **`33 / 33` kernel tests passing**):
+Default via `./start.sh` on DGX Spark: **Track B prefill** (MXFP8 cuBLASLt dense GEMMs + QMMA MoE) with 8-bit MXFP8 weights (`gdp=mxfp8, trunk=mxfp8, lm_head=mxfp8`, `mtp=3`, `slots=32`, `ctx=1048576`, `kv_paged=true`, **`55.18 GiB`** GPU weights, **`33 / 33` kernel tests passing**):
 
 | Workload | Throughput / Latency | Notes |
 |---|---|---|
@@ -62,11 +62,11 @@ Strict lossless **8-bit MXFP8** default (`gdp=mxfp8, trunk=mxfp8, lm_head=mxfp8`
 | **Decode `C=16`** | **`232.1 agg tok/s`** | `247.4–251.4 sum tok/s` |
 | **Decode `C=28`** | **`273.0 agg tok/s`** | `NC_PARTIAL_SPEC_MAX_B=28` |
 | **Decode `C=32`** | **`287.4 – 291.0 agg tok/s`** | `300.35 agg` with opt-in `INT4-g32` trunk |
-| **Track A Prefill (`32K – 256K`)** | **`3,430 – 3,500 tok/s`** | `256K` Needle **PASS** (`73.66s` TTFT) |
-| **Track B Prefill (opt-in)** | **`4,272 tok/s` @ `64K`** | `NC_DENSE_PREFILL_MX8=15 NC_MOE_PREFILL_QMMA=1` |
+| **Track B Prefill (default via `./start.sh` on DGX Spark)** | **`4,272 tok/s` @ `64K`** | `NC_DENSE_PREFILL_MX8=15 NC_MOE_PREFILL_QMMA=1` (opt-out: set both `0`) |
+| **Track A Prefill (strict, opt-out)** | **`3,430 – 3,500 tok/s`** | Engine default; launcher opt-out: `NC_DENSE_PREFILL_MX8=0 NC_MOE_PREFILL_QMMA=0`; `256K` Needle **PASS** (`73.66s` TTFT) |
 | **Dense Causal MQA (`T=2048`, 8L)** | **`10.05 ms` (`1.50×`)** | `BQ=4` + `L2::256B` + `exp2f` (vs `15.08 ms` legacy) |
 | **Decode MQA Split-K (`B=16..32`)** | **`0.0767 ms/layer` (`-8.4%`)** | `L2::256B` + `exp2f` (vs `0.0837 ms`) |
-| **Measured Restart (`ctx=524288`, `slots=8`)** | **`17m 10s`** (`1,030s`) | `86.79 GiB` resident GPU mem (`55.18 GiB` weights, `23.20 GiB` paged FP8 KV+Idx pool / `4,194,304` tok, `5.95 GiB` BF16 shadows) |
+| **Measured Restart (`ctx=524288`, `slots=8`)** | **`17m 10s`** (`1,030s`) on RTX Spark N1X; **`~79–83s`** reported on DGX Spark GB10 (`NC_KV_POOL_PAGES=8192`) | `86.79 GiB` resident GPU mem with strict Track A; `81.00 GiB` with Track B prefill (`5.95 GiB` BF16 shadows drop to `0.02 GiB`; `55.18 GiB` weights, `23.20 GiB` paged FP8 KV+Idx pool / `4,194,304` tok) |
 
 ### sparkDash live benchmarks (`ctx=524288`, `slots=8`)
 
@@ -91,6 +91,10 @@ Strict lossless **8-bit MXFP8** default (`gdp=mxfp8, trunk=mxfp8, lm_head=mxfp8`
 | **`128k`** | **`3,494.1 tok/s`** | `37.74 s` | `131,102` |
 | **`256k`** | **`3,440.1 tok/s`** | `76.43 s` | `262,172` |
 
+*The sparkDash prefill table above was measured with strict Track A; Track B prefill (launcher default on DGX Spark) is ~22% faster on GB10 (4,270–4,520 tok/s across 2K–64K prompts vs 3,040–3,520 tok/s for Track A).*
+
+*Track B prefill quantizes prefill activations to MXFP8 and runs the routed MoE via native QMMA (`E4M3 × E2M1`) instead of the bitwise-exact BF16 shadow path. On a 26-task greedy QA/needle suite both tracks scored 26/26 with identical answers, while open-ended greedy generations are not bit-identical to Track A. Set `NC_DENSE_PREFILL_MX8=0 NC_MOE_PREFILL_QMMA=0` to restore strict Track A. The engine/CLI default remains strict Track A (`33 / 33` kernel tests unchanged).*
+
 *Trade-offs worth noting:* `nemochonk-engine` is intentionally **single-GPU** and **model-specific** (multi-GPU TP/EP and general multi-model serving are out of scope). Initial cold startup performs on-the-fly quantization and `W2StripeK32` repacking from safetensors (~17 min measured on RTX Spark N1X / SM121), which takes longer than pre-quantized checkpoint formats.
 
 ---
@@ -105,20 +109,26 @@ make -j$(nproc)
 make -j$(nproc) TARGET=spark     # DGX Spark (GB10, sm_121a)
 make -j$(nproc) TARGET=pro6000   # RTX PRO 6000 Blackwell (sm_120a)
 
-# Run GPU numerical parity & microbenchmark suite (33/33 suites, < 200 MiB VRAM):
+# Run host tests, then GPU numerical parity & microbenchmark suite (33/33 suites, < 200 MiB VRAM):
 make test
 ```
 
 ## Quick Start
 
 ```bash
+# 0. Install lightweight Python frontend deps into .venv (numpy, pillow, mistral-common[opencv], huggingface_hub)
+#    (Works on both DGX Spark Linux and Windows RTX Spark WSL2; or install system python3-numpy manually.)
+./scripts/setup_wsl.sh
+
 # 1. Download checkpoint (~59 GiB; includes low-RAM safety guard for DGX Spark)
 ./scripts/download_model.sh ~/models/hf/NemoChonk-Nano-95B-A7B-Preview
 
 # 2. (Optional, auto-run by start.sh) Build the PCA MTP draft head sidecar
-python3 scripts/build_pca_head.py \
+#    Requires numpy (included in .venv above, or: sudo apt install -y python3-numpy)
+.venv/bin/python scripts/build_pca_head.py \
   --model-dir ~/models/hf/NemoChonk-Nano-95B-A7B-Preview \
-  --out ~/models/hf/NemoChonk-Nano-95B-A7B-Preview/nc_pca256.bin
+  --out ~/models/hf/NemoChonk-Nano-95B-A7B-Preview/nc_pca256.bin \
+  --rank 256
 
 # 3. Launch engine daemon + OpenAI HTTP server (keyless 0.0.0.0:8888 by default)
 ./start.sh
@@ -188,15 +198,25 @@ New-NetFirewallRule -DisplayName "NemoChonk 8888" -Direction Inbound -Protocol T
 
 | Env Flag | Default | Purpose |
 |---|---|---|
-| `GDP_QUANT` / `TRUNK_QUANT` / `LM_HEAD_QUANT` | `mxfp8` | `bf16` \| `mxfp8` \| `mxfp4` (opt-in `int4_g32` trunk for max decode) |
+| `GDP_QUANT` / `TRUNK_QUANT` / `LM_HEAD_QUANT` | `mxfp8` | `bf16` \| `mxfp8` \| `mxfp4` (`GDP_QUANT=mxfp4` / `TRUNK_QUANT=mxfp4`: keep MXFP8 weights for prefill, add MXFP4 copies for decode up to 32 rows; opt-in `int4_g32` trunk for max decode) |
+| `MODEL_NAME` | `NemoChonk-Nano` | Exposed model ID in `/v1/models`, responses, and `/metrics` (CLI: `--model-name` or vLLM-style `--served-model-name`) |
 | `MAX_SEQ_LEN` / `MAX_SLOTS` | `524288` / `8` | Max context length & concurrent slots (override in `scripts/local.sh` or `.env`) |
 | `HOST` / `PORT` | `0.0.0.0` / `8888` | HTTP bind host & port (keyless by default) |
 | `API_KEY` | *(unset)* | Optional opt-in Bearer token for `/v1/*` endpoints (keyless when unset) |
 | `NC_ALLOW_LOCAL_IMAGES` | `0` | Opt-in to allow local filesystem image paths in `image_url` |
 | `NC_ALLOW_REMOTE_IMAGES` | `1` | Allow fetching `http://`/`https://` URLs in `image_url` (`0` to disable) |
+| `NC_THINKING_BUDGET` | `0` | Most reasoning tokens a reply may think before `[/THINK]` is inserted and it answers (`0`: no limit). A request's `thinking_budget` field overrides it |
+| `NC_DEFAULT_MAX_TOKENS` / `NC_MAX_OUTPUT_TOKENS` | *(unset)* | Reply cap for requests that send no `max_tokens` (CLI: `--max-output-tokens`; unset: the rest of the context window) |
+| `NC_DEFAULT_REASONING_EFFORT` | `high` | Default reasoning effort when omitted (`low`, `high`, `max`, or `none`) |
+| `NC_DIRECT_PREFIX_CACHE` | `1` | Snapshot the hybrid prefix before transient `[THINK][/THINK]` direct-answer markers (`0` to disable) |
+| `NC_IPC_TIMEOUT` | `600` | Socket read timeout (seconds) for non-keepalive IPC requests |
 | `NC_W2_KMAJOR` | `1` | Single-copy `W2StripeK32` sparse ReLU² MoE W2 |
 | `NC_DSA_SHARED_PREFIX` | `1` | CUDA-graph-safe 4-query shared-prefix DSA scorer |
 | `NC_DSA_DENSE_BQ4` | `1` | Dense causal `BQ=4` Flash-MQA prefill (`exp2f`, `L2::256B`) |
+| `NC_DENSE_PREFILL_MX8` | `15` via `start.sh` on DGX Spark; engine default `0` | Track B dense prefill mask (bits: `1` FFN, `2` SMQA, `4` GDP `wo`, `8` GDP `wqkv_gate`); `0` = strict Track A |
+| `NC_MOE_PREFILL_QMMA` | `1` via `start.sh` on DGX Spark; engine default `0` | Track B QMMA.SF (`E4M3 × E2M1`) MoE prefill; `0` = BF16 TC |
+| `NC_DRAFT_TEMP_SCALE` | `0.92` | MTP draft sampling temperature scale (exact target distribution preserved; `0.80` reported +7–10% `C=1` decode on DGX Spark GB10 in #10) |
+| `NC_LONG_COPY` | `7` | Copied drafts per step after a 12-token match, with one decoding session (`0` = at most 3) |
 | `NC_STREAM_PRIO` | `1` | High-priority main stream / low-priority MoE stream |
 | `NC_PARTIAL_SPEC_MAX_B` | `28` | Max concurrency for partial speculative drafting (`R <= 32`) |
 
@@ -217,6 +237,81 @@ curl http://localhost:8888/v1/chat/completions \
 ```
 
 ---
+
+## Direct answers (experimental)
+
+On `/v1/chat/completions`, pass either `"reasoning_effort": "none"` or
+`"chat_template_kwargs": {"enable_thinking": false}`. Either setting requests
+a direct answer, even if the other field requests thinking. Omit both to
+keep the default (high). Low, high and max are the native effort levels.
+
+For ordinary chat and automatic tools, the server encodes low effort and
+prefills the two native Tekken v15 tokens `[THINK][/THINK]` at the start of
+the assistant reply. These count as prompt tokens. Required and named tool
+calls keep their existing constrained headers. This requires the official
+tokenizer. The direct answer itself works with the existing engine.
+
+This is a prompt hint. The model can still generate a new reasoning block,
+show its work in the answer or lose accuracy. The server keeps any generated
+reasoning visible to the client. Previously, `"none"` fell back to high,
+including for clients that send it automatically on background requests.
+
+### Caching direct answers
+
+Rebuild the engine and restart both services to reuse the part of a direct
+chat prompt before the empty thinking block. The next request omits that
+block when serializing the assistant reply. For text-only chat with paged
+KV, the server asks the engine to snapshot the real state just before the
+two markers. The model still receives both. Exact prompt retries can also
+hit the cache. For direct answers this replaces saving the generated tail,
+which usually cannot match re-encoded chat history.
+
+An extra prefill step may cost time on cold requests, reduce batching or
+change sampled output. Cache entries are shared and can be evicted. To
+disable this optimization while keeping direct answers, set
+`NC_DIRECT_PREFIX_CACHE=0` for the HTTP service and restart it.
+
+For the native regression test use an idle, isolated paged-KV engine with
+at least two slots, 16 prefix entries, 8192 context tokens and MTP enabled.
+Omit `--expect-mtp` if MTP is disabled.
+
+```sh
+python3 tests/direct_cache_test.py --socket "$TEST_SOCKET" --expect-mtp
+```
+
+## Required and named function calls
+
+Rebuild the engine and restart the HTTP server together. The official Tekken
+v15 tokenizer supplies token IDs for the function names and control markers.
+Provide 1 to 128 function tools with distinct names and one of these options.
+
+- `"tool_choice": "required"` lets the model choose one declared function.
+- `"tool_choice": {"type":"function","function":{"name":"calculator"}}` limits the choice to that function.
+
+Named requests expose only the requested function definition to the model.
+Changing this selection can reduce prompt cache reuse across turns.
+
+The engine masks the next token through the function name and argument marker.
+The header counts toward the completion budget and starts immediately, skipping
+free-form reasoning. Speculative decoding resumes for arguments. The server
+checks that arguments form a complete JSON object. Validate them against the
+function schema before execution. Strict function schemas in forced mode
+and JSON response formats return HTTP 400. `tool_choice: "none"` keeps the
+tools in the prompt and ends the reply at a call.
+
+Forced streams wait for the full call before emitting the tool delta, finish
+event with usage and `[DONE]`. Invalid or truncated calls return HTTP 502
+before any tool delta is sent. Ordinary automatic streaming stays incremental.
+
+Run the host tests without a GPU from the repository root.
+
+```sh
+make test-host
+python3 -m unittest discover -s tests -p 'test_*.py'
+```
+
+`tests/test_conversations.py` encodes prompts with the real Tekken v15 tokenizer, so it reads `tekken.json` from
+`MODEL_DIR` (default: `DEFAULT_MODEL_DIR` in `scripts/config.sh`) and skips when the file is missing.
 
 ## Credits
 

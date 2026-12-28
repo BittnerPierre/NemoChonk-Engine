@@ -36,10 +36,16 @@ class ChatOptionsTest(unittest.TestCase):
             native = self.tokenizer._mc_tok.instruct_tokenizer.tokenizer
             native.get_special_token.side_effect = MARKERS.__getitem__
             native.encode.side_effect = lambda text, **kw: list(text.encode())
-        # Integers are control IDs. Strings represent ordinary decoded tokens.
+        # Integers are control IDs or ASCII bytes. Strings represent ordinary decoded tokens.
         vocab = {i: piece for i, piece in enumerate(pieces) if isinstance(piece, str)}
         vocab.update({v: k for k, v in MARKERS.items()})
-        self.tokenizer.decode_ids = lambda ids, **kw: "".join(vocab[i] for i in ids)
+        special = {*MARKERS.values(), EOS}
+
+        def decode_ids(ids, skip_special=False):
+            return "".join(vocab[i] if i in vocab else chr(i) for i in ids
+                           if not (skip_special and i in special))
+
+        self.tokenizer.decode_ids = decode_ids
         events = [{"token": i if isinstance(piece, str) else piece} for i, piece in enumerate(pieces)]
         if done:
             events.append({"done": True, "tool_header": confirmed, "generated_tokens": len(pieces), "cached_tokens": 7})
@@ -281,16 +287,20 @@ class ChatOptionsTest(unittest.TestCase):
                                                      stream=stream)
                     self.assertEqual((status, mime), (200, expected_mime))
                     self.assertNotIn(b"tool_calls", payload)
+                    expected_content = "lookup" + "".join(p for p in pieces if isinstance(p, str))
                     expected_finish = "stop" if EOS in pieces else "length"
                     if stream:
                         events = [line[6:] for line in payload.splitlines() if line.startswith(b"data: ")]
                         self.assertEqual(events[-1], b"[DONE]")
+                        delta = json.loads(events[0])["choices"][0]["delta"]
+                        self.assertEqual(delta["content"], expected_content)
                         last = json.loads(events[-2])
                         self.assertEqual(last["choices"][0]["finish_reason"], expected_finish)
                         self.assertIn("usage", last)
                     else:
                         body = json.loads(payload)
                         self.assertEqual(body["choices"][0]["finish_reason"], expected_finish)
+                        self.assertEqual(body["choices"][0]["message"]["content"], expected_content)
                         self.assertNotIn("tool_calls", body["choices"][0]["message"])
             for pieces in ((START, *b"unknown", ARGS, "{}", EOS), ("lookup[ARGS]{}", EOS),
                            (START, *b"lookup", CALL_ID, ARGS, "{}", EOS)):

@@ -1345,11 +1345,8 @@ def make_handler(
                     except (ValueError, RecursionError):
                         # Return a plain text 200 response with no tool_calls so OpenAI SDK clients can retry formatting.
                         raw_ids = [t for t in gen_ids if t != tokenizer.eos_id]
-                        try:
-                            reasoning, content, _ = tokenizer.split_reply(
-                                [think_ids[0], *raw_ids] if open_think else raw_ids)
-                        except KeyError:
-                            reasoning, content = None, ""
+                        reasoning = None
+                        content = tokenizer.decode_ids(raw_ids, skip_special=True).strip()
                         tool_calls = []
                 else:
                     reasoning, content, tool_calls = tokenizer.split_reply(

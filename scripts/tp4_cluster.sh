@@ -117,8 +117,13 @@ tp4_check_memory() {
 
 # --- ConnectX-7 RoCE v2 fabric discovery ------------------------------------------------------------------------------
 node_inventory() {
-  local n dev hca cidr want idx f u
-  echo "default $(ip -o -4 route show default 2>/dev/null | sed -n 's/.* dev \([^ ]*\).*/\1/p' | head -n 1)"
+  local n dev hca cidr want idx f u def_if mgmt_ip
+  def_if="$(ip -o -4 route show default 2>/dev/null | sed -n 's/.* dev \([^ ]*\).*/\1/p' | head -n 1)"
+  echo "default ${def_if:-none}"
+  if [[ -n "${def_if}" && "${def_if}" != "none" ]]; then
+    mgmt_ip="$(ip -o -4 addr show dev "${def_if}" 2>/dev/null | awk '{ split($4, x, "/"); print x[1]; exit }')"
+    [[ -n "${mgmt_ip}" ]] && echo "mgmtip ${mgmt_ip}"
+  fi
   if [[ -n "${1:-}" ]]; then
     ip -o -4 route get "$1" >/dev/null 2>&1 && echo "master ok" || echo "master none"
     f="$(ip -o -4 addr show | awk -v a="$1" '{split($4, x, "/"); if (x[1] == a) {print $2; exit}}')"
@@ -157,37 +162,15 @@ node_inventory() {
   done
 }
 
-pair_links() {
-  python3 -c '
-import ipaddress, sys
-nodes, default = {}, {}
-for line in sys.stdin:
-    f = line.split()
-    if len(f) == 3 and f[1] == "default":
-        default[int(f[0])] = f[2]
-    elif len(f) == 5:
-        nodes.setdefault(int(f[0]), []).append((f[1], f[2], ipaddress.ip_interface(f[3]), f[4]))
-ranks = [int(x) for x in sys.argv[1:]]
-linked = lambda e, others: any(e[2].network == o[2].network for o in others)
-for r in ranks:
-    used = set()
-    for s in ranks:
-        if s == r:
-            continue
-        mine = [e for e in nodes.get(r, []) if linked(e, nodes.get(s, []))]
-        if not mine:
-            if r < s:
-                print("missing", r, s)
-            continue
-        used.update(id(e) for e in mine)
-        if r == 0:
-            print("peer", s, min(o[2].ip for o in nodes[s] if linked(o, mine)))
-    hcas, gids = [], set()
-    for e in nodes.get(r, []):
-        if id(e) in used and e[1] not in hcas:
-            hcas.append(e[1]); gids.add(e[3])
-    print("rank", r, default.get(r) or "-", ",".join(hcas) or "-", gids.pop() if len(gids) == 1 else "-")
-' "$@"
+inventory_mgmt_ip() {
+  local key val
+  while read -r key val _; do
+    if [[ "${key}" == "mgmtip" && -n "${val:-}" ]]; then
+      printf '%s' "${val}"
+      return 0
+    fi
+  done <<< "$1"
+  return 1
 }
 
 pick_master_addr() {
@@ -215,22 +198,40 @@ for e in r0:
 }
 
 declare -a NODE_DEV=() NODE_HCAS=() NODE_GID=() LINK_HEAD_ADDR=() LINK_WORKER_ADDR=()
+declare -a RING_CW=() RING_CCW=() RING_DEV_CW=() RING_DEV_CCW=()
+RING_RAILS=0
+TOPO=""
 
 tp4_detect_links() {
-  local i r kind a b c d pairs missing="" peer picked
-  local -a inv=()
+  local i r kind a b c d e pairs missing="" peer picked py="${PY_BIN:-python3}" want="${NC_RDMA_TOPO:-auto}"
+  local -a inv=() raw=()
+  if [[ "${NC_RDMA_RING:-0}" == "1" && "${want}" == "auto" ]]; then
+    want="ring"
+  fi
+
+  # Probe all ranks before resolving the default MASTER_ADDR (ring may not share
+  # one CX7 subnet across all ranks, so a management-address fallback is needed).
+  raw[0]="$(node_inventory)"
+  for i in $(worker_ids); do
+    raw[i]="$(wfn_n "${i}" node_inventory -- node_inventory)" \
+      || die "Could not inspect ConnectX-7 links on rank ${i} ($(whost "${i}"))."
+  done
 
   if ! ip -o -4 addr show | awk '{ split($4, x, "/"); print x[1] }' | grep -qxF "${MASTER_ADDR}"; then
     if [[ "${MASTER_ADDR_DEFAULT:-0}" == "1" ]]; then
       picked="$({
-        node_inventory | sed 's/^/0 /'
-        for i in $(worker_ids); do wfn_n "${i}" node_inventory -- node_inventory | sed "s/^/${i} /"; done
+        for r in $(seq 0 $(( TP - 1 ))); do sed "s/^/${r} /" <<< "${raw[r]}"; done
       } | pick_master_addr $(worker_ids))"
-      [[ -n "${picked}" ]] || die "Default MASTER_ADDR=${MASTER_ADDR} is not local and no shared CX7 subnet with $(active_workers ', ') was found."
-      warn "Default MASTER_ADDR=${MASTER_ADDR} is not local on $(hostname); using shared CX7 address ${picked}."
+      if [[ -z "${picked}" ]]; then
+        picked="$(inventory_mgmt_ip "${raw[0]}" || true)"
+        [[ -n "${picked}" ]] || die "Default MASTER_ADDR=${MASTER_ADDR} is not local and no management address was found on $(hostname)."
+        warn "Default MASTER_ADDR=${MASTER_ADDR} is not local on $(hostname); using management address ${picked}."
+      else
+        warn "Default MASTER_ADDR=${MASTER_ADDR} is not local on $(hostname); using shared CX7 address ${picked}."
+      fi
       MASTER_ADDR="${picked}"
     else
-      die "MASTER_ADDR=${MASTER_ADDR} is not an address of $(hostname). Set MASTER_ADDR to this Spark's CX7 IP."
+      die "MASTER_ADDR=${MASTER_ADDR} is not an address of $(hostname). Set MASTER_ADDR to this Spark's management or CX7 IP."
     fi
   fi
 
@@ -242,11 +243,26 @@ tp4_detect_links() {
       || die "Rank ${i} ($(whost "${i}")) has no route to MASTER_ADDR=${MASTER_ADDR}."
   done
 
-  pairs="$(for r in $(seq 0 $(( TP - 1 ))); do sed "s/^/${r} /" <<< "${inv[r]}"; done | pair_links $(seq 0 $(( TP - 1 ))))" \
-    || die "Could not pair ConnectX-7 subnets across ranks 0..$((TP - 1))."
+  pairs="$(for r in $(seq 0 $(( TP - 1 ))); do sed "s/^/${r} /" <<< "${inv[r]}"; done \
+    | "${py}" "${ROOT}/scripts/tp4_fabric.py" --ranks $(seq 0 $(( TP - 1 ))) --want "${want}")" \
+    || die "Could not analyze ConnectX-7 fabric across ranks 0..$((TP - 1))."
 
-  while read -r kind a b c d; do
+  TOPO=""; RING_RAILS=0; missing=""
+  RING_CW=(); RING_CCW=(); RING_DEV_CW=(); RING_DEV_CCW=()
+  while read -r kind a b c d e; do
     case "${kind}" in
+      topo)
+        TOPO="${a:-}"
+        ;;
+      rails)
+        RING_RAILS="${a:-0}"
+        ;;
+      ring)
+        RING_CW[a]="${b:-}"
+        RING_CCW[a]="${c:-}"
+        RING_DEV_CW[a]="${d:-}"
+        RING_DEV_CCW[a]="${e:-}"
+        ;;
       rank)
         NODE_DEV[a]="${SOCKET_IFNAME:-${b}}"
         NODE_HCAS[a]="${c}"
@@ -262,30 +278,56 @@ tp4_detect_links() {
     esac
   done <<< "${pairs}"
 
-  [[ -z "${missing}" ]] || die "Missing shared ConnectX-7 RoCE subnet between rank pairs:${missing}"
+  case "${TOPO}" in
+    mesh)
+      [[ -z "${missing}" ]] || die "Missing shared ConnectX-7 RoCE subnet between rank pairs:${missing}"
 
-  local dev speed
-  for r in $(seq 0 $(( TP - 1 ))); do
-    read -r _ dev speed < <(grep '^bootdev ' <<< "${inv[r]}" || echo "bootdev - none")
-    [[ "${dev}" != "-" ]] || die "Rank ${r} has no interface toward MASTER_ADDR=${MASTER_ADDR}."
-    [[ "${speed}" != "wireless" ]] || die "Rank ${r} reaches MASTER_ADDR=${MASTER_ADDR} over Wi-Fi (${dev}); use CX7."
-    [[ "${speed}" =~ ^[0-9]+$ ]] && (( speed >= 1000 )) \
-      || die "Rank ${r} route to MASTER_ADDR=${MASTER_ADDR} is ${dev} at ${speed} Mb/s."
-    NODE_DEV[r]="${SOCKET_IFNAME:-${dev}}"
-  done
+      local dev speed
+      for r in $(seq 0 $(( TP - 1 ))); do
+        read -r _ dev speed < <(grep '^bootdev ' <<< "${inv[r]}" || echo "bootdev - none")
+        [[ "${dev}" != "-" ]] || die "Rank ${r} has no interface toward MASTER_ADDR=${MASTER_ADDR}."
+        [[ "${speed}" != "wireless" ]] || die "Rank ${r} reaches MASTER_ADDR=${MASTER_ADDR} over Wi-Fi (${dev}); use CX7."
+        [[ "${speed}" =~ ^[0-9]+$ ]] && (( speed >= 1000 )) \
+          || die "Rank ${r} route to MASTER_ADDR=${MASTER_ADDR} is ${dev} at ${speed} Mb/s."
+        NODE_DEV[r]="${SOCKET_IFNAME:-${dev}}"
+      done
 
-  for i in $(worker_ids); do
-    peer="${LINK_WORKER_ADDR[i]:-}"
-    [[ -n "${peer}" ]] || peer="$(getent ahostsv4 "$(whost "${i}")" | awk 'NR==1{print $1}')"
-    LINK_HEAD_ADDR[i]="$(ip -o -4 route get "${peer}" 2>/dev/null | sed -n 's/.* src \([^ ]*\).*/\1/p' | head -n 1)"
-    [[ -n "${LINK_HEAD_ADDR[i]:-}" ]] || die "No route from $(hostname) to ${peer} (rank ${i})."
-  done
+      for i in $(worker_ids); do
+        peer="${LINK_WORKER_ADDR[i]:-}"
+        [[ -n "${peer}" ]] || peer="$(getent ahostsv4 "$(whost "${i}")" | awk 'NR==1{print $1}')"
+        LINK_HEAD_ADDR[i]="$(ip -o -4 route get "${peer}" 2>/dev/null | sed -n 's/.* src \([^ ]*\).*/\1/p' | head -n 1)"
+        [[ -n "${LINK_HEAD_ADDR[i]:-}" ]] || die "No route from $(hostname) to ${peer} (rank ${i})."
+      done
 
-  for r in $(seq 0 $(( TP - 1 ))); do
-    [[ -n "${NODE_DEV[r]:-}" && "${NODE_DEV[r]}" != "-" ]] || die "Rank ${r} has no bootstrap interface."
-    [[ -n "${NODE_HCAS[r]:-}" && "${NODE_HCAS[r]}" != "-" ]] || die "Rank ${r} has no RoCE HCA on the shared CX7 subnet."
-    log "Fabric rank ${r}: HCAs=${NODE_HCAS[r]} GID=${NODE_GID[r]:-auto} bootstrap=${NODE_DEV[r]}"
-  done
+      for r in $(seq 0 $(( TP - 1 ))); do
+        [[ -n "${NODE_DEV[r]:-}" && "${NODE_DEV[r]}" != "-" ]] || die "Rank ${r} has no bootstrap interface."
+        [[ -n "${NODE_HCAS[r]:-}" && "${NODE_HCAS[r]}" != "-" ]] || die "Rank ${r} has no RoCE HCA on the shared CX7 subnet."
+        log "Fabric topology: switched full mesh (rank ${r}: HCAs=${NODE_HCAS[r]} GID=${NODE_GID[r]:-auto} bootstrap=${NODE_DEV[r]})"
+      done
+      ;;
+    ring)
+      [[ "${TP}" == "4" ]] || die "Switchless ring RDMA requires TP=4 (got TP=${TP})."
+      [[ "${RING_RAILS:-0}" =~ ^[12]$ ]] || die "Ring topology requires 1 or 2 RoCE links per adjacent rank pair (got ${RING_RAILS:-0})."
+      local head_mgmt w_mgmt
+      head_mgmt="$(inventory_mgmt_ip "${inv[0]}" || true)"
+      [[ -n "${head_mgmt}" ]] || head_mgmt="${MASTER_ADDR}"
+      for i in $(worker_ids); do
+        w_mgmt="$(inventory_mgmt_ip "${inv[i]}" || true)"
+        [[ -n "${w_mgmt}" ]] || w_mgmt="$(getent ahostsv4 "$(whost "${i}")" | awk 'NR==1{print $1}')"
+        [[ -n "${w_mgmt}" ]] || die "Could not determine management address of rank ${i} ($(whost "${i}")) for ring NFS."
+        LINK_HEAD_ADDR[i]="${head_mgmt}"
+        LINK_WORKER_ADDR[i]="${w_mgmt}"
+      done
+      for r in $(seq 0 $(( TP - 1 ))); do
+        [[ -n "${RING_CW[r]:-}" && -n "${RING_CCW[r]:-}" && -n "${RING_DEV_CW[r]:-}" && -n "${RING_DEV_CCW[r]:-}" ]] \
+          || die "Incomplete ring topology plan for rank ${r}."
+        log "Fabric topology: switchless 4-node ring (rank ${r}: CW->${RING_CW[r]} [${RING_DEV_CW[r]}], CCW->${RING_CCW[r]} [${RING_DEV_CCW[r]}], rails=${RING_RAILS})"
+      done
+      ;;
+    *)
+      die "Unsupported ConnectX-7 fabric: need a switched full mesh or a switchless 4-node ring (TP=4)${missing:+; missing direct links:${missing}}."
+      ;;
+  esac
 }
 
 # --- Userspace NFS-Ganesha export on spark5 (no host sudo) ------------------------------------------------------------
@@ -306,12 +348,17 @@ tp4_ensure_nfs_export() {
   local bind_ip="${NFS_SERVER:-${LINK_HEAD_ADDR[1]:-${MASTER_ADDR}}}"
   local -a client_ips=()
   local i ip
-  for i in $(worker_ids); do
-    ip="${LINK_WORKER_ADDR[i]:-}"
-    [[ -n "${ip}" ]] || ip="$(ssh -G "$(wtarget "${i}")" 2>/dev/null | awk '/^hostname / {print $2}')"
-    [[ -n "${ip}" ]] || die "Could not resolve ConnectX-7 IP for rank ${i} ($(whost "${i}"))."
-    client_ips+=("${ip}")
-  done
+  if [[ -n "${NFS_CLIENT_IPS:-}" ]]; then
+    read -r -a client_ips <<< "${NFS_CLIENT_IPS//,/ }"
+  else
+    for i in $(worker_ids); do
+      ip="${LINK_WORKER_ADDR[i]:-}"
+      [[ -n "${ip}" ]] || ip="$(ssh -G "$(wtarget "${i}")" 2>/dev/null | awk '/^hostname / {print $2}')"
+      [[ -n "${ip}" ]] || die "Could not resolve ConnectX-7 IP for rank ${i} ($(whost "${i}"))."
+      client_ips+=("${ip}")
+    done
+  fi
+  (( ${#client_ips[@]} > 0 )) || die "No NFS client IPs resolved; set NFS_CLIENT_IPS."
 
   if [[ "${DRY_RUN}" == "1" ]]; then
     log "DRY_RUN: would start NFS-Ganesha sidecar ${NFS_DOCKER_CONTAINER} (${NFS_DOCKER_IMAGE}) on ${bind_ip}:${NFS_PORT}"
@@ -628,23 +675,36 @@ tp4_rank_env() {
     -e "NC_TP_RANK=${r}"
     -e "NC_TP_MASTER=${MASTER_ADDR}"
     -e "NC_TP_MASTER_PORT=${MASTER_PORT}"
-    -e "NCCL_COMM_ID=${MASTER_ADDR}:${NCCL_PORT}"
-    -e "NCCL_IB_DISABLE=0"
-    -e "NCCL_IB_HCA=${NODE_HCAS[r]}"
-    -e "NCCL_SOCKET_IFNAME=${NODE_DEV[r]}"
-    -e "NCCL_P2P_DISABLE=1"
-    -e "NCCL_SHM_DISABLE=1"
-    -e "NCCL_RUNTIME_CONNECT=1"
-    -e "NCCL_CUMEM_ENABLE=1"
-    -e "NCCL_CUMEM_HOST_ENABLE=0"
-    -e "NCCL_MIN_NCHANNELS=${NCCL_CHANNELS}"
-    -e "NCCL_MAX_NCHANNELS=${NCCL_CHANNELS}"
   )
-  if [[ -n "${NODE_GID[r]:-}" ]]; then
-    RANK_ENV+=(-e "NCCL_IB_GID_INDEX=${NODE_GID[r]}")
-  fi
-  if [[ -n "${NCCL_PROTO:-}" ]]; then
-    RANK_ENV+=(-e "NCCL_PROTO=${NCCL_PROTO}")
+  if [[ "${TOPO:-mesh}" == "ring" ]]; then
+    RANK_ENV+=(
+      -e "NC_RDMA_TOPO=ring"
+      -e "NC_RDMA_RING=1"
+      -e "NC_RDMA_RING_PEER_CW=${RING_CW[r]}"
+      -e "NC_RDMA_RING_PEER_CCW=${RING_CCW[r]}"
+      -e "NC_RDMA_RING_DEV_CW=${RING_DEV_CW[r]}"
+      -e "NC_RDMA_RING_DEV_CCW=${RING_DEV_CCW[r]}"
+    )
+  else
+    RANK_ENV+=(
+      -e "NCCL_COMM_ID=${MASTER_ADDR}:${NCCL_PORT}"
+      -e "NCCL_IB_DISABLE=0"
+      -e "NCCL_IB_HCA=${NODE_HCAS[r]}"
+      -e "NCCL_SOCKET_IFNAME=${NODE_DEV[r]}"
+      -e "NCCL_P2P_DISABLE=1"
+      -e "NCCL_SHM_DISABLE=1"
+      -e "NCCL_RUNTIME_CONNECT=1"
+      -e "NCCL_CUMEM_ENABLE=1"
+      -e "NCCL_CUMEM_HOST_ENABLE=0"
+      -e "NCCL_MIN_NCHANNELS=${NCCL_CHANNELS}"
+      -e "NCCL_MAX_NCHANNELS=${NCCL_CHANNELS}"
+    )
+    if [[ -n "${NODE_GID[r]:-}" ]]; then
+      RANK_ENV+=(-e "NCCL_IB_GID_INDEX=${NODE_GID[r]}")
+    fi
+    if [[ -n "${NCCL_PROTO:-}" ]]; then
+      RANK_ENV+=(-e "NCCL_PROTO=${NCCL_PROTO}")
+    fi
   fi
   for var in "${NC_FORWARD_ENV_VARS[@]}"; do
     if [[ -n "${!var:-}" ]]; then

@@ -301,6 +301,17 @@ All Flash launchers accept environment overrides (precedence: exported env > `sc
 > - Rank 2 (`spark3`): `98.34 GiB` GPU resident, `~13–14 GiB` `MemAvailable`
 > - Rank 3 (`spark4`): `98.34 GiB` GPU resident, `~14–15 GiB` `MemAvailable`
 
+### Switchless 4-Spark Ring Fabric (TP=4)
+
+The Flash launcher automatically discovers the ConnectX-7 RoCE fabric and supports both a switched full mesh and a **switchless 4-node ring** (`0 -> 1 -> 2 -> 3 -> 0`, in any rank/cable order):
+
+- Each adjacent rank pair can share **one or two** RoCE links (rails). HCA device names, GIDs, and CW/CCW rail ordering are derived from the discovered IPv4 subnets — no hardcoded interface or HCA names are required.
+- In ring mode all TP collectives (AllReduce, Reduce-Scatter + AllGather, Gather-to-Root, Broadcast, fused collectives) run over the direct RDMA ring with a CPU proxy relay for opposite-rank hops. The NCCL communicator is skipped entirely in this mode, so no NCCL graph file or newer NCCL library is needed.
+- The default NFS export uses the head management IP in ring mode (a ring head has no shared CX7 subnet with every worker). Set `NFS_SERVER` (and `NFS_CLIENT_IPS` for the Ganesha client allowlist) to use routed CX7 addresses for faster weight loading.
+- Override topology selection with `NC_RDMA_TOPO=auto` (default), `mesh`, or `ring`. For manual engine invocations in ring mode, the launcher passes `NC_RDMA_TOPO=ring`, `NC_RDMA_RING_PEER_CW/CCW`, and `NC_RDMA_RING_DEV_CW/CCW` per rank.
+
+Run the topology planner tests with `python3 tests/test_tp4_fabric.py` and preview the resolved plan with `DRY_RUN=1 ./start-flash-tp4.sh`.
+
 ## Windows RTX Spark (`start.bat`)
 
 NVIDIA **RTX Spark** uses the same Blackwell `SM121` chip as DGX Spark, running Windows. Because `nemochonk_engine` uses Linux/POSIX APIs (`epoll`, `AF_UNIX`, `shm_open`, `mmap`, `posix_fadvise`), [`start.bat`](start.bat) runs the full native CUDA 13 engine end-to-end inside **WSL2 (Ubuntu)** with direct GPU pass-through.

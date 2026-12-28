@@ -146,6 +146,8 @@ class ReusePortThreadingHTTPServer(ThreadingHTTPServer):
 
     def __init__(self, server_address, RequestHandlerClass, reuse_port: bool = False):
         self._reuse_port = reuse_port
+        if ":" in server_address[0]:
+            self.address_family = socket.AF_INET6
         super().__init__(server_address, RequestHandlerClass)
 
     def server_bind(self) -> None:
@@ -2067,6 +2069,10 @@ def make_handler(
     return Handler
 
 
+def _http_address(host: str, port: int) -> str:
+    return f"http://[{host}]:{port}" if ":" in host else f"http://{host}:{port}"
+
+
 def _run_multiprocess_master(args: argparse.Namespace) -> None:
     workers = max(1, int(args.workers))
     base_cmd = [
@@ -2100,7 +2106,7 @@ def _run_multiprocess_master(args: argparse.Namespace) -> None:
 
     print(
         f"[http-master] Launching {workers} independent SO_REUSEPORT HTTP/tokenizer workers "
-        f"on http://{args.host}:{args.port} (OMP/OPENBLAS/RAYON_NUM_THREADS=1)",
+        f"on {_http_address(args.host, args.port)} (OMP/OPENBLAS/RAYON_NUM_THREADS=1)",
         flush=True,
     )
     for wid in range(workers):
@@ -2157,7 +2163,7 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=(os.environ.get("NC_DEFAULT_MAX_TOKENS") or os.environ.get("NC_MAX_OUTPUT_TOKENS") or None),
         help="Default output tokens when omitted (NC_DEFAULT_MAX_TOKENS / NC_MAX_OUTPUT_TOKENS)",
     )
-    ap.add_argument("--host", default="0.0.0.0")
+    ap.add_argument("--host", default="0.0.0.0", help="Bind address (e.g. :: for IPv6)")
     ap.add_argument("--port", type=int, default=8888)
     ap.add_argument("--workers", type=int, default=int(os.environ.get("HTTP_WORKERS", "4")))
     ap.add_argument("--reuse-port", action="store_true", help="Enable SO_REUSEPORT (used by multiprocess workers)")
@@ -2181,7 +2187,7 @@ def main() -> None:
         reuse_port=args.reuse_port,
     )
     print(
-        f"[http-w{wid}] OpenAI-compatible multimodal server listening on http://{args.host}:{args.port} "
+        f"[http-w{wid}] OpenAI-compatible multimodal server listening on {_http_address(args.host, args.port)} "
         f"(reuse_port={args.reuse_port}, shm_ring={'on' if shm_ring._ring else 'fallback'})",
         flush=True,
     )

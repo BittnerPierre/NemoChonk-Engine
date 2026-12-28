@@ -341,8 +341,10 @@ primary_lan_addr() {
 
 health_host() {
   local h="${HOST}"
-  if [[ "${h}" == "0.0.0.0" || "${h}" == "::" ]]; then
+  if [[ "${h}" == "0.0.0.0" ]]; then
     h="127.0.0.1"
+  elif [[ "${h}" == "::" ]]; then
+    h="[::1]"
   elif [[ "${h}" == *:* && "${h}" != \[*\] ]]; then
     h="[${h}]"
   fi

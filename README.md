@@ -305,8 +305,9 @@ All Flash launchers accept environment overrides (precedence: exported env > `sc
 
 The Flash launcher automatically discovers the ConnectX-7 RoCE fabric and supports both a switched full mesh and a **switchless 4-node ring** (`0 -> 1 -> 2 -> 3 -> 0`, in any rank/cable order):
 
-- Each adjacent rank pair can share **one or two** RoCE links (rails). HCA device names, GIDs, and CW/CCW rail ordering are derived from the discovered IPv4 subnets — no hardcoded interface or HCA names are required.
+- Each adjacent rank pair can share **one or two** RoCE links (rails). HCA device names, GIDs, and CW/CCW rail ordering are derived from the discovered IPv4 subnets — no hardcoded interface or HCA names are required. On hosts where two HCAs share one PCIe uplink, the planner flips edge rail order when possible so the two heaviest ring rails (CW rail 0 and CCW rail 1) do not share one uplink.
 - In ring mode all TP collectives (AllReduce, Reduce-Scatter + AllGather, Gather-to-Root, Broadcast, fused collectives) run over the direct RDMA ring with a CPU proxy relay for opposite-rank hops. The NCCL communicator is skipped entirely in this mode, so no NCCL graph file or newer NCCL library is needed.
+- Ring mode uses a lower single-CTA threshold for small AllReduce payloads (`NC_RDMA_RING_SMALL_CTA`, default `1024` elements) so decode-sized ~11 KiB all-reduces use multi-CTA host-slab bandwidth; switched full-mesh keeps the original `8192`-element threshold.
 - The default NFS export uses the head management IP in ring mode (a ring head has no shared CX7 subnet with every worker). Set `NFS_SERVER` (and `NFS_CLIENT_IPS` for the Ganesha client allowlist) to use routed CX7 addresses for faster weight loading.
 - Override topology selection with `NC_RDMA_TOPO=auto` (default), `mesh`, or `ring`. For manual engine invocations in ring mode, the launcher passes `NC_RDMA_TOPO=ring`, `NC_RDMA_RING_PEER_CW/CCW`, and `NC_RDMA_RING_DEV_CW/CCW` per rank.
 

@@ -117,7 +117,7 @@ tp4_check_memory() {
 
 # --- ConnectX-7 RoCE v2 fabric discovery ------------------------------------------------------------------------------
 node_inventory() {
-  local n dev hca cidr want idx f u def_if mgmt_ip
+  local n dev hca cidr want idx f u def_if mgmt_ip pci_parent
   def_if="$(ip -o -4 route show default 2>/dev/null | sed -n 's/.* dev \([^ ]*\).*/\1/p' | head -n 1)"
   echo "default ${def_if:-none}"
   if [[ -n "${def_if}" && "${def_if}" != "none" ]]; then
@@ -159,6 +159,8 @@ node_inventory() {
       done
       echo "${dev} ${hca} ${cidr} ${idx}"
     done
+    pci_parent="$(basename "$(dirname "$(readlink -f "/sys/class/net/${dev}/device" 2>/dev/null || true)")")"
+    [[ -n "${pci_parent}" ]] && echo "pci ${dev} ${pci_parent}"
   done
 }
 
@@ -651,7 +653,7 @@ NC_FORWARD_ENV_VARS=(
   NC_W2_KMAJOR NC_DSA_SHARED_PREFIX NC_DSA_DENSE_BQ4 NC_STREAM_PRIO
   NC_PV_TELEMETRY NC_TRUNK_GRAPH NC_MTP_GRAPH NC_ALLOC_R_BASE NC_ALLOC_R_EXTRA
   NC_TP_BACKEND NC_TP_ROCE_HCA NC_TP_ROCE_GID
-  NC_RDMA_MESH NC_RDMA_HCAS NC_RDMA_PROXY_CPU NC_RDMA_L2PF_KB NC_RDMA_DUAL_RAIL_BYTES NC_RDMA_PIPE_RSAG NC_RDMA_PEER_STRIPE NC_RDMA_PIPE_CONT
+  NC_RDMA_MESH NC_RDMA_HCAS NC_RDMA_PROXY_CPU NC_RDMA_L2PF_KB NC_RDMA_DUAL_RAIL_BYTES NC_RDMA_PIPE_RSAG NC_RDMA_PEER_STRIPE NC_RDMA_PIPE_CONT NC_RDMA_RING_SMALL_CTA
   NC_SHARD_LM_HEAD NC_COALESCE_MOE_AR NC_FUSED_AR_WIDE
   NC_SHARD_MOE_UP NC_SHARD_MOE_PRE NC_SHARD_MTP_LINEAR NC_DIST_STOCH_VERIFY NC_TP4_MTP_GRAPHS NC_MOE_DIRECT_W1_GATHER NC_PREFILL_KSHARD_UP NC_PREFILL_RDMA_OVERLAP NC_PREFILL_RDMA_WIN2
   NC_FLASH_TC_PREFILL NC_FLASH_SMQA_H8_V2 NC_MOE_W1_FLASH1536 NC_TP4_CUDA_GRAPHS NC_PREFILL_PROFILE NC_STEP_PROFILE NC_GDP_WY_MACRO

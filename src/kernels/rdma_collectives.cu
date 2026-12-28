@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <cuda_bf16.h>
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
@@ -13,6 +14,11 @@ namespace nc {
 namespace {
 
 static bool g_rdma_wide_vec4_opt = false;
+
+static bool rdma_ring_topo_env() {
+    const char* t = std::getenv("NC_RDMA_TOPO");
+    return t && std::strcmp(t, "ring") == 0;
+}
 
 static inline bool use_rdma_wide_vec4(int D) {
     return g_rdma_wide_vec4_opt && ((D & 7) == 0) && (D > 0) && (D <= 6144);
@@ -5255,12 +5261,21 @@ void launch_rdma_allreduce_bf16(
     cudaStream_t stream)
 {
     if (count == 0) return;
+    static const size_t small_cta_elems = []() -> size_t {
+        const char* e = std::getenv("NC_RDMA_RING_SMALL_CTA");
+        if (e && rdma_ring_topo_env()) {
+            long v = std::atol(e);
+            if (v >= 1) return static_cast<size_t>(v);
+        }
+        return rdma_ring_topo_env() ? 1024ULL : 8192ULL;
+    }();
     const size_t max_elems = static_cast<size_t>(ch.cap) / sizeof(__nv_bfloat16);
     size_t off = 0;
     while (off < count) {
         size_t chunk = (count - off > max_elems) ? max_elems : (count - off);
-        // Single-CTA fast path for decode-sized payloads (<= 8192 elems = 16 KiB): ZERO arrive/depart grid atomics!
-        int blocks = (chunk <= 8192) ? 1 : static_cast<int>((chunk + 2047) / 2048);
+        // Single-CTA fast path for decode-sized payloads; ring uses a lower threshold
+        // so ~11 KiB ARs use multi-CTA host-slab bandwidth.
+        int blocks = (chunk <= small_cta_elems) ? 1 : static_cast<int>((chunk + 2047) / 2048);
         if (blocks > 32) blocks = 32;
         rdma_allreduce_bf16_kernel<<<blocks, 256, 0, stream>>>(
             ch, in + off, out + off, static_cast<uint32_t>(chunk));

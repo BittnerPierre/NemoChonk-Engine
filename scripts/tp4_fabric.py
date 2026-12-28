@@ -25,6 +25,7 @@ import sys
 def parse_inventory(lines, ranks):
     nodes = {r: [] for r in ranks}
     default = {}
+    pci_groups = {}
     for raw in lines:
         fields = raw.split()
         if not fields or not fields[0].isdigit():
@@ -38,6 +39,9 @@ def parse_inventory(lines, ranks):
         if rest[0] == "default" and len(rest) >= 2:
             default[rank] = rest[1]
             continue
+        if rest[0] == "pci" and len(rest) >= 3:
+            pci_groups[(rank, rest[1])] = rest[2]
+            continue
         if len(rest) != 4:
             continue
         dev, hca, cidr, gid = rest
@@ -48,7 +52,7 @@ def parse_inventory(lines, ranks):
         if iface.version != 4:
             continue
         nodes[rank].append((dev, hca, iface, None if gid == "-" else gid))
-    return nodes, default
+    return nodes, default, pci_groups
 
 
 def pair_links(nodes, a, b):
@@ -152,21 +156,57 @@ def emit_mesh(nodes, default, ranks, edge_map):
             print("peer", other, min(ips))
 
 
-def emit_ring(ranks, edge_map):
+def emit_ring(ranks, edge_map, pci_groups):
     found = find_ring(ranks, edge_map)
     if not found:
         return False
     order, rails = found
+    edge_keys = []
+    for i, r in enumerate(order):
+        nxt = order[(i + 1) % 4]
+        edge_keys.append((min(r, nxt), max(r, nxt)))
+
+    def pick_links(edge_idx, flipped):
+        links = edge_map[edge_keys[edge_idx]][:rails]
+        if flipped:
+            links = list(reversed(links))
+        return links
+
+    def rank_dev(rank_id, key, link):
+        return link[1][1] if rank_id == key[0] else link[2][1]
+
+    # Heavy rails are CW rail 0 and CCW rail 1. On hosts where two HCAs
+    # share one PCIe uplink, keep those two heavy rails on different uplinks.
+    best_flips = None
+    best_bad = None
+    if all(len(edge_map[key]) >= rails for key in edge_keys):
+        for mask in range(1 << len(edge_keys)):
+            flips = [(mask >> i) & 1 for i in range(len(edge_keys))]
+            bad = 0
+            for i, r in enumerate(order):
+                cw_links = pick_links(i, flips[i])
+                ccw_links = pick_links((i - 1) % 4, flips[(i - 1) % 4])
+                cw_heavy = rank_dev(r, edge_keys[i], cw_links[0])
+                ccw_heavy = rank_dev(r, edge_keys[(i - 1) % 4], ccw_links[-1])
+                g1 = pci_groups.get((r, cw_heavy))
+                g2 = pci_groups.get((r, ccw_heavy))
+                if g1 and g2 and g1 == g2:
+                    bad += 1
+            if best_bad is None or bad < best_bad:
+                best_bad = bad
+                best_flips = flips
+        flips = best_flips or [0] * len(edge_keys)
+    else:
+        flips = [0] * len(edge_keys)
+
     rows = []
     for i, r in enumerate(order):
         cw = order[(i + 1) % 4]
         ccw = order[(i - 1) % 4]
-        cw_key = (min(r, cw), max(r, cw))
-        ccw_key = (min(r, ccw), max(r, ccw))
-        cw_links = edge_map[cw_key][:rails]
-        ccw_links = edge_map[ccw_key][:rails]
-        cw_devs = [left[1] if r == cw_key[0] else right[1] for _, left, right in cw_links]
-        ccw_devs = [left[1] if r == ccw_key[0] else right[1] for _, left, right in ccw_links]
+        cw_links = pick_links(i, flips[i])
+        ccw_links = pick_links((i - 1) % 4, flips[(i - 1) % 4])
+        cw_devs = [rank_dev(r, edge_keys[i], link) for link in cw_links]
+        ccw_devs = [rank_dev(r, edge_keys[(i - 1) % 4], link) for link in ccw_links]
         if len(set(cw_devs)) != len(cw_devs) or len(set(ccw_devs)) != len(ccw_devs):
             return False
         rows.append((r, cw, ccw, ",".join(cw_devs), ",".join(ccw_devs)))
@@ -184,7 +224,7 @@ def main():
     parser.add_argument("--want", choices=("auto", "mesh", "ring"), default="auto")
     args = parser.parse_args()
     ranks = args.ranks
-    nodes, default = parse_inventory(sys.stdin, ranks)
+    nodes, default, pci_groups = parse_inventory(sys.stdin, ranks)
     edge_map = build_edge_map(nodes, ranks)
 
     mesh_ok = all(
@@ -204,7 +244,7 @@ def main():
     if chosen == "mesh":
         emit_mesh(nodes, default, ranks, edge_map)
         return 0
-    if chosen == "ring" and emit_ring(ranks, edge_map):
+    if chosen == "ring" and emit_ring(ranks, edge_map, pci_groups):
         return 0
 
     print("topo unsupported")

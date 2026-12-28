@@ -10,6 +10,7 @@
 #include <netdb.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+#include <poll.h>
 #include <sys/socket.h>
 #include <thread>
 #include <unistd.h>
@@ -94,6 +95,12 @@ void set_tcp_nodelay(int fd) {
     int one = 1;
     setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
     setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &one, sizeof(one));
+    // a node that vanishes without closing is noticed after about 25 s, not after two hours
+    const int idle_s = 10, interval_s = 5, count = 3, unanswered_ms = 25000;
+    setsockopt(fd, IPPROTO_TCP, TCP_KEEPIDLE, &idle_s, sizeof(idle_s));
+    setsockopt(fd, IPPROTO_TCP, TCP_KEEPINTVL, &interval_s, sizeof(interval_s));
+    setsockopt(fd, IPPROTO_TCP, TCP_KEEPCNT, &count, sizeof(count));
+    setsockopt(fd, IPPROTO_TCP, TCP_USER_TIMEOUT, &unanswered_ms, sizeof(unanswered_ms));
 }
 
 bool write_exact(int fd, const void* buf, size_t len) {
@@ -141,7 +148,35 @@ TpCommunicator::~TpCommunicator() {
     shutdown();
 }
 
+void TpCommunicator::link_closed(int peer) {
+    dprintf(2, "[tp] rank %d: connection to rank %d closed, ending.\n", tp_rank_, peer);
+    _exit(70);
+}
+
+// One thread that watches every control connection, whatever the other threads are stuck in.
+void TpCommunicator::watch_links() {
+    std::vector<pollfd> fds;
+    if (tp_rank_ == 0) {
+        for (int fd : worker_fds_) fds.push_back(pollfd{fd, POLLRDHUP, 0});
+    } else {
+        fds.push_back(pollfd{master_fd_, POLLRDHUP, 0});
+    }
+    watcher_ = std::thread([this, fds]() mutable {
+        while (!closing_) {
+            // POLLHUP and POLLERR are reported without asking
+            if (poll(fds.data(), fds.size(), 100) <= 0) continue;
+            // rank 0 closes right after SHUTDOWN: give the command loop a second to read it
+            for (int i = 0; i < 100 && !closing_; ++i) usleep(10000);
+            size_t i = 0;
+            while (!fds[i].revents) ++i;
+            if (!closing_) link_closed(tp_rank_ == 0 ? static_cast<int>(i) + 1 : 0);
+        }
+    });
+}
+
 void TpCommunicator::shutdown() {
+    closing_ = true;
+    if (watcher_.joinable()) watcher_.join(); // before the descriptors it polls are closed
     if (rdma_mesh_) {
         rdma_mesh_->shutdown();
         rdma_mesh_.reset();
@@ -285,6 +320,8 @@ bool TpCommunicator::init(int tp_world, int tp_rank, const std::string& master_a
             return false;
         }
     }
+
+    watch_links();
 
     std::printf("[tp] Rank %d/%d initializing NCCL communicator...\n", tp_rank_, tp_world_);
     std::fflush(stdout);

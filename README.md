@@ -21,10 +21,13 @@ All modes share a single dynamic **paged FP8 KV + planar FP8 DSA Lightning Index
 | Model | Mode | GPUs / TP | Default Launcher | Max Slots | Max Context / Session | Shared KV Pool (Pages) | Shared KV Pool (Tokens) | KV Pool / Rank | Vision Placement | `HTTP_WORKERS` | Reserve / Rank |
 |---|---|---|---|---:|---:|---:|---:|---:|---|---:|---:|
 | **`NemoChonk-Nano-95B`** | MXFP8 (Track B default) | 1 GPU | `./start.sh` | `8` *(up to `32`)* | `524,288` *(up to `1M`)* | `16,384` | **`4,194,304`** (`4.19M`) | `23.20 GiB` | GPU 0 | `4` | — |
+| **`NemoChonk-Nano-95B`** | MXFP8 (Track A default on TP=2) | 2× Spark (TP=2) | `./start-nano-tp2.sh` | **`16`** *(up to `32`)* | **`1,048,576`** (`1M`) | **`40,960`** | **`10,485,760`** (`10.49M`) | **`58.01 GiB`** | Rank 1 (`spark2`) | `2` | `6 GiB` |
 | **`NemoChonk-Flash-422B`** *(TP=4 default)* | **Lossless** (MXFP8/MXFP4) | 4× Spark (TP=4) | `./start-flash-tp4.sh` | **`16`** | **`1,048,576`** (`1M`) | **`14,080`** | **`3,604,480`** (`3.60M`) | **`28.80 GiB`** | Rank 1 (`spark2`) | **`2`** | `7 GiB` |
 | **`NemoChonk-Flash-422B`** | **FITQ-2 3.5 bpw** | 4× Spark (TP=4) | `./start-flash-fitq-tp4.sh` | **`16`** | **`1,048,576`** (`1M`) | **`23,296`** | **`5,963,776`** (`5.96M`) | **`47.66 GiB`** | Rank 1 (`spark2`) | **`2`** | `7 GiB` |
 | **`NemoChonk-Flash-422B`** | **FITQ-2 3.5 bpw** | 2× Spark (TP=2) | `./start-flash-fitq-tp2.sh` | **`4`** | **`1,048,576`** (`1M`) | **`6,400`** | **`1,638,400`** (`1.64M`) | **`13.09 GiB`** | Rank 1 (`spark2`) | **`2`** | `5 GiB` |
 
+> **Shared KV Pool math (Nano-95B TP=2):** Sparse MQA uses `attn_n_kv_heads=1` across **9 layers** (`8` trunk + `1` MTP): **`528 B/tok/layer`** FP8 KV + **`132 B/tok/layer`** FP8 DSA indexer = **`5,940 B/tok`** = **`1.4502 MiB` per 256-token page**, replicated on both TP ranks. `40,960` pages = **`10,485,760` pooled tokens** (`10 × 1M` worst case) = **`58.01 GiB` per rank**; copy-on-write prefix sharing makes additional shorter sessions fit without extra pages.
+>
 > **Shared KV Pool math (Flash-422B):** Sparse MQA uses `attn_n_kv_heads=1` across **13 layers** (`12` trunk + `1` MTP): **`528 B/tok/layer`** FP8 KV + **`132 B/tok/layer`** FP8 DSA indexer = **`8,580 B/tok`** = **`2.0947 MiB` per 256-token page**, replicated on every TP rank.
 >
 > **Vision rank-1 offload:** On Flash TP=2 and TP=4 (`NC_FITQ2_TP2_VISION_RANK1=1`, default ON), the ~`3.16 GiB` BF16 Pixtral Vision encoder lives on **rank 1 (`spark2`)** to free unified RAM on the API/NFS head node (`spark1`). Rank 0 invokes it over remote `TpOp::VISION_ENCODE` RPC — **`/health` reporting `"vision": false` on rank 0 is expected** and Vision remains fully enabled.
@@ -234,6 +237,36 @@ make test
 DRY_RUN=1 ./start.sh
 ./stop.sh
 ```
+
+## Quick Start — NemoChonk-Nano TP=2 (Dual Spark)
+
+Runs **one** `NemoChonk-Nano-95B-A7B-Preview` instance tensor-parallel across **2× DGX Spark** (`HEAD_HOST` rank 0 + `WORKER1` rank 1, configured in `scripts/local.sh`; weights exported read-only over ConnectX-7 NFSv4.2, same container/RDMA transport as Flash TP).
+
+```bash
+# Uses scripts/local.sh: HEAD_HOST=192.168.1.200, WORKER1=192.168.1.201, TP=2, MASTER_ADDR=192.168.100.1
+./start-nano-tp2.sh                 # build/sync engine, NFS export, auto-download + PCA-256 sidecar if missing, launch rank 0/1 + HTTP
+./start-nano-tp2.sh status          # NFS sidecar, download progress, ranks, /health
+DRY_RUN=1 ./start-nano-tp2.sh       # print resolved plan without changes
+./stop-nano-tp2.sh                  # stop HTTP + rank 0/1 containers (STOP_NFS=1 also removes the NFS sidecar)
+```
+
+Default capacity & performance settings (`NANO_TP2=1` family in `scripts/tp4_config.sh`):
+
+| Env Flag | Default | Purpose |
+|---|---:|---|
+| `TP` | `2` | `HEAD_HOST` + `WORKER1` (rank 0 API + NFS, rank 1 Vision encoder) |
+| `MAX_SEQ_LEN` | `1048576` | 1M context per session |
+| `MAX_SLOTS` | `16` *(up to `32`)* | Concurrent sessions; per-slot GDP state is only ~34.5 MiB on TP=2 |
+| `NC_KV_POOL_PAGES` | `40960` | Shared paged FP8 KV+Idx pool = **10.49M pooled tokens**, `58.01 GiB`/rank (replicated); TP-safe fit is exchanged across ranks and clamped to the 90 % budget |
+| `MAX_BATCH` | `16384` | Prefill macro-chunk (`~4.27 GiB` scratchpads) |
+| `MTP_STEPS` / `PCA` | `3` / `nc_pca256.bin` | MTP speculative decode with TP-sharded PCA-256 sidecar (`131,072` rows/rank) |
+| `HTTP_WORKERS` | `2` | Python/tokenizer workers on rank 0 (~280 MiB each) |
+| `NC_SPARK_MEM_RESERVE_GIB` | `6` | Headroom reserve kept free per rank |
+| `NC_FITQ2_TP2_VISION_RANK1` | `1` | Offloads the ~3.15 GiB Pixtral Vision encoder to rank 1 (rank 0 `/health` reports `"vision": false`; remote encode is active) |
+| `NC_COALESCE_MOE_AR`, `NC_FUSED_AR_WIDE`, `NC_SHARD_MOE_UP`, `NC_SHARD_MOE_PRE`, `NC_SHARD_MTP_LINEAR`, `NC_DIST_STOCH_VERIFY`, `NC_SHARD_LM_HEAD` | `1` | TP fast paths enabled for Nano TP=2 (sharded LM head `131,072` rows/rank + distributed argmax/verify/draft, fused RDMA AR+WideResidual, coalesced MoE AR, sharded MoE/MTP linear) |
+| `NC_DENSE_PREFILL_MX8` / `NC_MOE_PREFILL_QMMA` | `0` / `0` | Strict Track A BF16 prefill (measured faster than Track B on Nano TP=2) |
+
+> **Nano TP=2 specifics:** the generic Flash-only CUDA graph emitters and TC prefill kernels are disabled for Nano (`is_nano_tp` profile); TP transport, sharded LM head, fused/coalesced RDMA collectives, sharded MoE/MTP linear and distributed verify run through the geometry-generic kernels. `launch_gdp_fused_conv_wy` is instantiated for 12 local GDP heads (24/2) and the TP=2 sequence-parallel DSA indexer is enabled for long-context prefill. Strict Track A greedy outputs match single-GPU Nano bit-for-bit on the parity suite, including the 1.4K-token needle prompt; 858K-token needle prefill runs at ~5.0K tok/s and decodes correctly. Measured on the two Spark GB10s (strict Track A): decode ~85–89 tok/s at C=1 (~1.4× single Spark), ~268 agg tok/s at C=8 and ~410 agg tok/s at C=16; prefill ~5.3–5.5K tok/s at 8K–52K prompts (~1.5× single-Spark Track A). Use `python3 tests/nano_tp2_check.py --compare ref.json` to reproduce the parity/benchmark check.
 
 ## Quick Start — NemoChonk-Flash-422B (Multi-Spark TP=4 / TP=2)
 

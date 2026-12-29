@@ -1612,10 +1612,10 @@ bool load_nemochonk_weights(const RuntimeConfig& rt, ModelWeights& w, cudaStream
     w.final_norm         = upload_tensor<__nv_bfloat16>(arc, w, "norm.weight", stream);
 
     // 2. LM Head:
-    //    - Flash-422B TP>1 with sharded LM head enabled: column-shard vocab_size/tp rows per rank
-    //      (65,536 rows/rank on TP=4, 131,072 rows/rank on TP=2).
-    //    - Nano-95B or unsharded mode: rank 0 only (exact legacy behavior).
-    const bool shard_lm_head = cfg.is_flash() && (tp > 1) && rt.enable_sharded_lm_head && (cfg.vocab_size % tp == 0);
+    //    - Flash-422B / Nano-95B TP>1 with sharded LM head enabled: column-shard vocab_size/tp rows per rank
+    //      (65,536 rows/rank on Flash TP=4, 131,072 rows/rank on Flash/Nano TP=2).
+    //    - TP=1 (Nano-95B) or unsharded mode: rank 0 only (exact legacy behavior).
+    const bool shard_lm_head = (cfg.is_flash() || cfg.is_nano()) && (tp > 1) && rt.enable_sharded_lm_head && (cfg.vocab_size % tp == 0);
     if (shard_lm_head || rank == 0) {
         const int vocab_local = shard_lm_head ? (cfg.vocab_size / tp) : cfg.vocab_size;
         const int vocab_row0  = shard_lm_head ? (rank * vocab_local) : 0;

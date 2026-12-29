@@ -136,7 +136,7 @@ ensure_model_downloaded() {
   fi
 
   if [[ "${AUTO_DOWNLOAD:-1}" == "0" ]]; then
-    die "Checkpoint incomplete in ${dest} (shards=$(flash_model_progress "${dest}")). Run: ./start-flash-tp4.sh download"
+    die "Checkpoint incomplete in ${dest} (shards=$(flash_model_progress "${dest}")). Run: ./start-nano-tp2.sh download or ./start-flash-tp4.sh download"
   fi
 
   # If a background download is already running, wait for it instead of launching a duplicate.
@@ -194,20 +194,29 @@ ensure_pca_sidecar() {
   fi
   # Rank 0 bind-mounts MODEL_DIR at /model read-only. A sidecar that lives
   # anywhere else is invisible to --pca-sidecar /model/<basename>.
-  local dest="${MODEL_DIR}/$(basename "${PCA_SIDECAR:-nc_pca256.bin}")"
-  if [[ -n "${PCA_SIDECAR:-}" && -f "${PCA_SIDECAR}" && "${PCA_SIDECAR}" != "${MODEL_DIR}/"* ]]; then
+  local model_dir="${MODEL_DIR%/}"
+  local dest="${model_dir}/$(basename "${PCA_SIDECAR:-nc_pca256.bin}")"
+  if [[ -n "${PCA_SIDECAR:-}" && -f "${PCA_SIDECAR}" && "${PCA_SIDECAR}" != "${model_dir}/"* ]]; then
     log "Copying PCA sidecar into the model mount: ${PCA_SIDECAR} -> ${dest}"
     cp -n "${PCA_SIDECAR}" "${dest}" || true
   fi
+  local -a candidates=(
+    "${dest}"
+    "${model_dir}/nc_pca256.bin"
+    "${model_dir}/nc_pca256_cov.bin"
+  )
+  if [[ "${NANO_TP2:-0}" != "1" ]]; then
+    if [[ "${DERISKED:-0}" == "1" ]]; then
+      candidates+=("${HOME}/models/hf/NemoChonk-Flash-422B-A24B-Derisked-FITQ2-3.5bpw/nc_pca256_cov.bin")
+    else
+      candidates+=(
+        "${HOME}/models/hf/NemoChonk-Flash-422B-A24B-Preview-FITQ2-3.5bpw/nc_pca256_cov.bin"
+        "${HOME}/models/hf/NemoChonk-Flash-422B-A24B-Preview/nc_pca256.bin"
+      )
+    fi
+  fi
   local candidate
-  for candidate in \
-      "${dest}" \
-      "${MODEL_DIR}/nc_pca256.bin" \
-      "${MODEL_DIR}/nc_pca256_cov.bin" \
-      "${HOME}/models/hf/NemoChonk-Flash-422B-A24B-Preview-FITQ2-3.5bpw/nc_pca256_cov.bin" \
-      "${HOME}/models/hf/NemoChonk-Flash-422B-A24B-Derisked-FITQ2-3.5bpw/nc_pca256_cov.bin" \
-      "${HOME}/models/hf/NemoChonk-Flash-422B-A24B-Preview/nc_pca256.bin"
-  do
+  for candidate in "${candidates[@]}"; do
     [[ -f "${candidate}" ]] || continue
     if [[ "${candidate}" != "${dest}" ]]; then
       log "Copying PCA sidecar from ${candidate} -> ${dest}"
@@ -277,12 +286,12 @@ show_status() {
     fi
   done
 
-  # HTTP frontend
-  if command -v systemctl >/dev/null 2>&1 && [[ "$(systemctl --user is-system-running 2>/dev/null || true)" =~ ^(running|degraded)$ ]]; then
-    st="$(systemctl --user is-active nemochonk-flash-tp4-http 2>/dev/null || true)"
-    echo "http      : nemochonk-flash-tp4-http (${st:-inactive})"
-  elif [[ -f "${RUN_DIR}/http.pid" ]] && kill -0 "$(cat "${RUN_DIR}/http.pid")" 2>/dev/null; then
+  # HTTP frontend (setsid+pidfile first; systemd user unit fallback)
+  if [[ -f "${RUN_DIR}/http.pid" ]] && kill -0 "$(cat "${RUN_DIR}/http.pid")" 2>/dev/null; then
     echo "http      : active (PID $(cat "${RUN_DIR}/http.pid"))"
+  elif command -v systemctl >/dev/null 2>&1 && [[ "$(systemctl --user is-system-running 2>/dev/null || true)" =~ ^(running|degraded)$ ]] && systemctl --user is-active --quiet "${HTTP_UNIT_NAME}" 2>/dev/null; then
+    st="$(systemctl --user is-active "${HTTP_UNIT_NAME}" 2>/dev/null || true)"
+    echo "http      : ${HTTP_UNIT_NAME} (${st:-active})"
   else
     echo "http      : inactive"
   fi
@@ -354,7 +363,8 @@ esac
 command -v docker >/dev/null 2>&1 || die "docker is not installed on $(hostname)."
 
 USE_SYSTEMD=0
-if command -v systemd-run >/dev/null 2>&1 && [[ "$(systemctl --user is-system-running 2>/dev/null || true)" =~ ^(running|degraded)$ ]]; then
+if [[ "${NC_USE_SYSTEMD:-auto}" != "0" ]] && command -v systemd-run >/dev/null 2>&1 && \
+   [[ "$(systemctl --user is-system-running 2>/dev/null || true)" =~ ^(running|degraded)$ ]]; then
   USE_SYSTEMD=1
 fi
 
@@ -634,7 +644,7 @@ if [[ "${USE_SYSTEMD}" == "1" ]]; then
   for var in "${HTTP_ENV_VARS[@]}"; do
     [[ -n "${!var:-}" ]] && HTTP_ENV_ARGS+=(--setenv="${var}=${!var}")
   done
-  systemd-run --user --unit=nemochonk-flash-tp4-http --collect \
+  systemd-run --user --unit="${HTTP_UNIT_NAME}" --collect \
     "${HTTP_ENV_ARGS[@]}" \
     --property="StandardOutput=file:${RUN_DIR}/http.log" \
     --property="StandardError=file:${RUN_DIR}/http.log" \
@@ -655,7 +665,7 @@ if command -v curl >/dev/null 2>&1; then
       break
     fi
     if [[ "${USE_SYSTEMD}" == "1" ]]; then
-      if ! systemctl --user is-active --quiet nemochonk-flash-tp4-http; then
+      if ! systemctl --user is-active --quiet "${HTTP_UNIT_NAME}"; then
         tail -n 40 "${RUN_DIR}/http.log" || true
         die "HTTP unit exited early."
       fi
@@ -675,6 +685,6 @@ fi
 
 run_smoke_test "${HEALTH_URL}" || true
 
-log "NemoChonk-Flash-422B TP=${TP} LIVE on http://${HOST}:${PORT} (LAN: http://${LAN_IP}:${PORT})"
+log "${MODEL_NAME} TP=${TP} LIVE on http://${HOST}:${PORT} (LAN: http://${LAN_IP}:${PORT})"
 log "Cluster: $(hostname) (rank 0, NFS :${NFS_PORT}) + $(active_workers ', ') (ranks 1-$((TP - 1)), NFS vol ${NFS_MODEL_VOLUME})"
 log "Logs   : docker logs -f ${CONTAINER_NAME}  |  ${RUN_DIR}/http.log"

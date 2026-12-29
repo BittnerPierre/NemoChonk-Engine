@@ -243,6 +243,8 @@ DRY_RUN=1 ./start.sh
 Runs **one** `NemoChonk-Nano-95B-A7B-Preview` instance tensor-parallel across **2× DGX Spark** (`HEAD_HOST` rank 0 + `WORKER1` rank 1, configured in `scripts/local.sh`; weights exported read-only over ConnectX-7 NFSv4.2, same container/RDMA transport as Flash TP).
 
 ```bash
+# One-time setup on HEAD_HOST: Python frontend, tool calling, vision and PCA deps
+./scripts/setup_wsl.sh
 # Uses scripts/local.sh: HEAD_HOST=192.168.1.200, WORKER1=192.168.1.201, TP=2, MASTER_ADDR=192.168.100.1
 ./start-nano-tp2.sh                 # build/sync engine, NFS export, auto-download + PCA-256 sidecar if missing, launch rank 0/1 + HTTP
 ./start-nano-tp2.sh status          # NFS sidecar, download progress, ranks, /health
@@ -286,6 +288,8 @@ cp scripts/local.sh.example scripts/local.sh
 All start scripts automatically download the matching Hugging Face checkpoint (and PCA-256 sidecar when available) if it isn't already complete on disk (`AUTO_DOWNLOAD=0` to disable).
 
 ```bash
+# One-time setup on HEAD_HOST: Python frontend, tool calling, vision and PCA deps
+./scripts/setup_wsl.sh
 # TP=4 Lossless (DEFAULT) — mistralai/NemoChonk-Flash-422B-A24B-Preview
 #   16 slots · 1M ctx · 14,080 pages (3,604,480 pooled KV tok, 28.80 GiB/rank) · Vision on rank 1 · HTTP_WORKERS=2
 ./start-flash-tp4.sh

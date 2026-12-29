@@ -388,3 +388,12 @@ health_host() {
   fi
   printf '%s\n' "${h}"
 }
+
+tp4_check_frontend_deps() {
+  if ! "${PY_BIN}" -c "from mistral_common.tokens.tokenizers.mistral import MistralTokenizer" >/dev/null 2>&1; then
+    warn "Cannot import mistral_common in ${PY_BIN}; tool calls require the official Tekken tokenizer. Run ./scripts/setup_wsl.sh on the head node."
+  fi
+  if ! "${PY_BIN}" -c "import cv2" >/dev/null 2>&1; then
+    warn "Cannot import opencv (cv2) in ${PY_BIN}; multimodal image requests may fail. Run ./scripts/setup_wsl.sh on the head node."
+  fi
+}

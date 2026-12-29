@@ -456,7 +456,7 @@ void run_unix_socket_server(nc::NemoChonkEngine& engine, const std::string& sock
                     std::ostringstream os;
                     os << "{\"status\":\"ok\",\"device\":\"" << engine.device().name
                        << "\",\"sm\":\"" << engine.device().sm_major << "." << engine.device().sm_minor
-                       << "\",\"vision\":" << ((engine.weights().vision && engine.weights().vision->loaded) ? "true" : "false")
+                       << "\",\"vision\":" << (engine.has_vision() ? "true" : "false")
                        << ",\"max_slots\":" << m.max_slots
                        << ",\"active_sessions\":" << m.active_sessions
                        << ",\"pending_requests\":" << m.pending_requests
@@ -607,6 +607,7 @@ void print_usage(const char* prog) {
         "Usage: %s --model-dir <path> [options]\n\n"
         "Options:\n"
         "  --model-dir <path>      Directory containing consolidated-*.safetensors & params.json\n"
+        "  --weight-overlay <path> Optional .safetensors overlay (or dir with overlay.safetensors)\n"
         "  --tp <N>                Tensor-parallel world size: 1 (default), 2, or 4\n"
         "  --rank <R>              Tensor-parallel rank in 0..tp-1 (default: 0)\n"
         "  --master <IP>           Rank-0 bootstrap master IP (default: 127.0.0.1)\n"
@@ -652,6 +653,7 @@ int main(int argc, char** argv) {
             return argv[++i];
         };
         if (a == "--model-dir")           rt.model_dir = next_arg();
+        else if (a == "--weight-overlay") rt.weight_overlay_path = next_arg();
         else if (a == "--tp")             rt.tp_world = std::stoi(next_arg());
         else if (a == "--rank")           rt.tp_rank = std::stoi(next_arg());
         else if (a == "--master")         rt.tp_master = next_arg();

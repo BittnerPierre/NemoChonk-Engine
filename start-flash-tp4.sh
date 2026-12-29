@@ -192,21 +192,44 @@ ensure_pca_sidecar() {
   if [[ "${MTP_STEPS}" -le 0 || "${SKIP_PCA}" == "1" ]]; then
     return 0
   fi
-  if [[ -f "${PCA_SIDECAR}" ]]; then
-    return 0
+  # Rank 0 bind-mounts MODEL_DIR at /model read-only. A sidecar that lives
+  # anywhere else is invisible to --pca-sidecar /model/<basename>.
+  local dest="${MODEL_DIR}/$(basename "${PCA_SIDECAR:-nc_pca256.bin}")"
+  if [[ -n "${PCA_SIDECAR:-}" && -f "${PCA_SIDECAR}" && "${PCA_SIDECAR}" != "${MODEL_DIR}/"* ]]; then
+    log "Copying PCA sidecar into the model mount: ${PCA_SIDECAR} -> ${dest}"
+    cp -n "${PCA_SIDECAR}" "${dest}" || true
   fi
-  local fallback="${HOME}/models/hf/NemoChonk-Flash-422B-A24B-Preview/nc_pca256.bin"
-  if [[ -f "${fallback}" && "${PCA_SIDECAR}" != "${fallback}" ]]; then
-    log "Copying PCA-256 sidecar from ${fallback} -> ${PCA_SIDECAR}"
-    cp -n "${fallback}" "${PCA_SIDECAR}" || true
-    return 0
-  fi
+  local candidate
+  for candidate in \
+      "${dest}" \
+      "${MODEL_DIR}/nc_pca256.bin" \
+      "${MODEL_DIR}/nc_pca256_cov.bin" \
+      "${HOME}/models/hf/NemoChonk-Flash-422B-A24B-Preview-FITQ2-3.5bpw/nc_pca256_cov.bin" \
+      "${HOME}/models/hf/NemoChonk-Flash-422B-A24B-Derisked-FITQ2-3.5bpw/nc_pca256_cov.bin" \
+      "${HOME}/models/hf/NemoChonk-Flash-422B-A24B-Preview/nc_pca256.bin"
+  do
+    [[ -f "${candidate}" ]] || continue
+    if [[ "${candidate}" != "${dest}" ]]; then
+      log "Copying PCA sidecar from ${candidate} -> ${dest}"
+      cp -n "${candidate}" "${dest}" || true
+    fi
+    if [[ -f "${dest}" ]]; then
+      PCA_SIDECAR="${dest}"
+      export PCA_SIDECAR
+      log "Using PCA sidecar ${PCA_SIDECAR}"
+      return 0
+    fi
+  done
   if [[ "${FITQ}" != "1" && -f "${ROOT}/scripts/build_pca_head.py" ]]; then
-    log "Building PCA-256 MTP draft head sidecar -> ${PCA_SIDECAR}..."
+    log "Building PCA-256 MTP draft head sidecar -> ${dest}..."
     "${PY_BIN}" "${ROOT}/scripts/build_pca_head.py" \
-      --model-dir "${MODEL_DIR}" --out "${PCA_SIDECAR}" --rank 256 || warn "PCA sidecar build failed; continuing without it."
+      --model-dir "${MODEL_DIR}" --out "${dest}" --rank 256 || warn "PCA sidecar build failed; continuing without it."
+    if [[ -f "${dest}" ]]; then
+      PCA_SIDECAR="${dest}"
+      export PCA_SIDECAR
+    fi
   else
-    warn "PCA sidecar missing at ${PCA_SIDECAR}; continuing without it (set SKIP_PCA=1 to silence)."
+    warn "PCA sidecar missing at ${dest} (also checked ${MODEL_DIR}/nc_pca256_cov.bin). Published FITQ Hub packs do not ship this file, and FITQ shards have no dense output.weight to build it from. Continuing without the draft shortlist (set SKIP_PCA=1 to silence)."
   fi
 }
 

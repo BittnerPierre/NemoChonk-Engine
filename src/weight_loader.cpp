@@ -1000,12 +1000,14 @@ bool load_sparse_mqa_fitq2(
             {pfx + ".attention.wk.weight", "", 0, kv_dim, 0, D},
             {pfx + ".attention.wv.weight", "", 0, kv_dim, 0, D},
         };
-        if (!load_fitq2_pieces(arc, w, qkv_full_pieces, ls + ".in.attention.wq.signs", qkv_full, D, smqa.wqkv_full, stream))
+        if (!load_fitq2_pieces(arc, w, qkv_full_pieces, ls + ".in.attention.wq.signs", qkv_full, D, smqa.wqkv_full, stream,
+                               /*expand_optc_and_drop_streams=*/true))
             return false;
         std::vector<LinearPiece> wo_full_pieces = {
             {pfx + ".attention.wo.weight", "", 0, D, 0, q_full},
         };
-        if (!load_fitq2_pieces(arc, w, wo_full_pieces, ls + ".in.attention.wo.signs", D, q_full, smqa.wo_full, stream))
+        if (!load_fitq2_pieces(arc, w, wo_full_pieces, ls + ".in.attention.wo.signs", D, q_full, smqa.wo_full, stream,
+                               /*expand_optc_and_drop_streams=*/true))
             return false;
     }
 
@@ -1874,7 +1876,8 @@ bool load_nemochonk_weights(const RuntimeConfig& rt, ModelWeights& w, cudaStream
                         {mpfx + ".attention.wo.weight", "", 0, D, 0, gdp_o_full},
                     };
                     if (!load_fitq2_pieces(arc, w, wo_full_pieces, ls + ".in.attention.wo.signs",
-                                           D, gdp_o_full, blk.gdp.wo_full, stream)) {
+                                           D, gdp_o_full, blk.gdp.wo_full, stream,
+                                           /*expand_optc_and_drop_streams=*/true)) {
                         cleanup_staging(); return false;
                     }
                 }

@@ -27,7 +27,8 @@ MARKERS = {"[TOOL_CALLS]": START, "[ARGS]": ARGS, "[CALL_ID]": CALL_ID,
 
 
 class ChatOptionsTest(unittest.TestCase):
-    def post(self, pieces=("ok",), *, done=True, confirmed=True, fallback=False, image=False, **options):
+    def post(self, pieces=("ok",), *, done=True, confirmed=True, fallback=False, image=False,
+             engine_stats=None, **options):
         self.engine = Mock()
         self.engine.health.return_value = {"max_seq_len": 4096}
         # Use the real forced-tool logic without loading the model vocabulary.
@@ -52,7 +53,9 @@ class ChatOptionsTest(unittest.TestCase):
         self.tokenizer.decode_ids = decode_ids
         events = [{"token": i if isinstance(piece, str) else piece} for i, piece in enumerate(pieces)]
         if done:
-            events.append({"done": True, "tool_header": confirmed, "generated_tokens": len(pieces), "cached_tokens": 7})
+            done_event = {"done": True, "tool_header": confirmed, "generated_tokens": len(pieces), "cached_tokens": 7}
+            done_event.update(engine_stats or {})
+            events.append(done_event)
         # EngineClient.stream_tokens is a generator; the server closes it to end an engine request.
         self.engine.stream_tokens.side_effect = lambda *args, **kwargs: (ev for ev in events)
         messages = [{"role": "user", "content": "Hello"}]
@@ -355,6 +358,44 @@ class ChatOptionsTest(unittest.TestCase):
         calls = [tc["function"] for c in choices for tc in c["delta"].get("tool_calls", [])]
         self.assertEqual(calls[0]["name"], "lookup")
         self.assertEqual(json.loads("".join(c["arguments"] for c in calls)), {"id": 42})
+
+    def test_stream_final_chunk_matches_non_streaming_nemochonk_metrics(self):
+        engine_stats = {
+            "prefill_tok_s": 1234.5,
+            "decode_tok_s": 67.8,
+            "mtp_accept_pct": 75.0,
+            "mtp_cycles": 4,
+            "mtp_drafted": 12,
+            "mtp_accepted": 9,
+            "copy_draft_accepted": 2,
+            "copy_draft_proposed": 3,
+            "copy_len_prop": [3, 4, 5, 6],
+            "copy_len_acc": [1, 2, 3, 4],
+            "prefill_ms": 12.5,
+            "decode_ms": 34.5,
+        }
+        tool_pieces = (START, *b"lookup", ARGS, '{"id":', "42}", EOS)
+        cases = (
+            ("text", ("ok", EOS), {}),
+            ("auto tool", tool_pieces, {"tools": TOOLS, "tool_choice": "auto"}),
+            ("forced tool", tool_pieces, {"tools": TOOLS, "tool_choice": NAMED}),
+        )
+        for name, pieces, options in cases:
+            with self.subTest(name=name):
+                status, _, stream_payload = self.post(
+                    pieces, stream=True, engine_stats=engine_stats, **options)
+                self.assertEqual(status, 200)
+                events = [line[6:] for line in stream_payload.splitlines() if line.startswith(b"data: ")]
+                self.assertEqual(events.pop(), b"[DONE]")
+                streamed_last = json.loads(events[-1])
+
+                status, _, json_payload = self.post(
+                    pieces, stream=False, engine_stats=engine_stats, **options)
+                self.assertEqual(status, 200)
+                expected = json.loads(json_payload)["nemochonk_metrics"]
+                self.assertEqual(expected["mtp_drafted"], 12)
+                self.assertEqual(expected["mtp_accepted"], 9)
+                self.assertEqual(streamed_last.get("nemochonk_metrics"), expected)
 
     def test_custom_served_model_name_cli_and_env(self):
         base = ["--socket", "/tmp/test.sock", "--model-dir", "/tmp/model"]

@@ -657,6 +657,25 @@ def _format_prometheus_metrics(h: dict[str, Any], model_name: str) -> str:
     return "\n".join(lines) + "\n"
 
 
+def _nemochonk_metrics(stats: dict[str, Any], cached_tokens: int) -> dict[str, Any]:
+    """Per-request engine metrics shared by JSON and streaming chat responses."""
+    return {
+        "prefill_tok_s": stats.get("prefill_tok_s", 0.0),
+        "decode_tok_s": stats.get("decode_tok_s", 0.0),
+        "mtp_accept_pct": stats.get("mtp_accept_pct", 0.0),
+        "mtp_cycles": stats.get("mtp_cycles", 0),
+        "mtp_drafted": stats.get("mtp_drafted", 0),
+        "mtp_accepted": stats.get("mtp_accepted", 0),
+        "cached_tokens": cached_tokens,
+        "copy_draft_accepted": stats.get("copy_draft_accepted", 0),
+        "copy_draft_proposed": stats.get("copy_draft_proposed", 0),
+        "copy_len_prop": stats.get("copy_len_prop", [0, 0, 0, 0]),
+        "copy_len_acc": stats.get("copy_len_acc", [0, 0, 0, 0]),
+        "prefill_ms": stats.get("prefill_ms", 0.0),
+        "decode_ms": stats.get("decode_ms", 0.0),
+    }
+
+
 _BAD_IMAGE = f"unreadable image: supported formats are {', '.join(IMAGE_FORMATS)}"
 
 
@@ -1153,7 +1172,10 @@ def make_handler(
                         if deltas:
                             _append_delta({"tool_calls": deltas})
 
-                    def _write_end_chunk(reason: str, p_toks: int, c_toks: int, g_toks: int, r_toks: int) -> bool:
+                    def _write_end_chunk(
+                        reason: str, p_toks: int, c_toks: int, g_toks: int, r_toks: int,
+                        stats: dict[str, Any] | None = None,
+                    ) -> bool:
                         end_chunk = {
                             "id": req_id,
                             "object": "chat.completion.chunk",
@@ -1167,6 +1189,7 @@ def make_handler(
                                 "prompt_tokens_details": {"cached_tokens": c_toks},
                                 "completion_tokens_details": {"reasoning_tokens": r_toks},
                             },
+                            "nemochonk_metrics": _nemochonk_metrics(stats or {}, c_toks),
                         }
                         return _write_sse(f"data: {json.dumps(end_chunk)}\n\ndata: [DONE]\n\n".encode("utf-8"))
 
@@ -1335,6 +1358,7 @@ def make_handler(
                                 ev.get("cached_tokens", 0),
                                 ev.get("generated_tokens", 0),
                                 ev.get("reasoning_tokens", 0),
+                                ev,
                             ):
                                 stream_closed = True
                     if stopped_by_seq and not stream_closed:
@@ -1418,7 +1442,9 @@ def make_handler(
                         finish = "stop" if saw_eos else "length"
                     first = {**base, "choices": [{"index": 0, "delta": delta, "finish_reason": None}]}
                     last = {
-                        **base, "usage": usage,
+                        **base,
+                        "usage": usage,
+                        "nemochonk_metrics": _nemochonk_metrics(stats, c_toks),
                         "choices": [{"index": 0, "delta": {}, "finish_reason": finish}],
                     }
                     events = f"data: {json.dumps(first)}\n\ndata: {json.dumps(last)}\n\ndata: [DONE]\n\n"
@@ -1439,21 +1465,7 @@ def make_handler(
                             }
                         ],
                         "usage": usage,
-                        "nemochonk_metrics": {
-                            "prefill_tok_s": stats.get("prefill_tok_s", 0.0),
-                            "decode_tok_s": stats.get("decode_tok_s", 0.0),
-                            "mtp_accept_pct": stats.get("mtp_accept_pct", 0.0),
-                            "mtp_cycles": stats.get("mtp_cycles", 0),
-                            "mtp_drafted": stats.get("mtp_drafted", 0),
-                            "mtp_accepted": stats.get("mtp_accepted", 0),
-                            "cached_tokens": c_toks,
-                            "copy_draft_accepted": stats.get("copy_draft_accepted", 0),
-                            "copy_draft_proposed": stats.get("copy_draft_proposed", 0),
-                            "copy_len_prop": stats.get("copy_len_prop", [0, 0, 0, 0]),
-                            "copy_len_acc": stats.get("copy_len_acc", [0, 0, 0, 0]),
-                            "prefill_ms": stats.get("prefill_ms", 0.0),
-                            "decode_ms": stats.get("decode_ms", 0.0),
-                        },
+                        "nemochonk_metrics": _nemochonk_metrics(stats, c_toks),
                     },
                 )
             except UnidentifiedImageError:  # raised while the prompt is built, before any reply

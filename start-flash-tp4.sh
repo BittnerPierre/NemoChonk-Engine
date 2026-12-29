@@ -236,6 +236,10 @@ ensure_pca_sidecar() {
     fi
   done
   if [[ -f "${ROOT}/scripts/build_pca_head.py" ]]; then
+    if ! "${PY_BIN}" -c "import numpy" >/dev/null 2>&1; then
+      warn "Cannot import numpy in ${PY_BIN}; automatic PCA sidecar construction is skipped. Run ./scripts/setup_wsl.sh on the head node."
+      return 0
+    fi
     log "Building PCA-256 MTP draft head sidecar -> ${dest}..."
     "${PY_BIN}" "${ROOT}/scripts/build_pca_head.py" \
       --model-dir "${MODEL_DIR}" --out "${dest}" --rank 256 || warn "PCA sidecar build failed; continuing without it."
@@ -533,6 +537,8 @@ if ! flock -n 9; then
 fi
 
 print_banner
+
+tp4_check_frontend_deps
 
 # 1. Auto-download checkpoint (and PCA sidecar) if missing
 ensure_model_downloaded

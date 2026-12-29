@@ -1,6 +1,7 @@
 #include "nc_engine.h"
 #include "nc_kernels.cuh"
 #include "nc_prefill_chunk.h"
+#include "nc_fitq2_knobs.h"
 #include "nc_weights.h"
 
 #include <algorithm>
@@ -759,6 +760,9 @@ bool NemoChonkEngine::init(const RuntimeConfig& rt) {
                 device_.is_spark ? "DGX Spark (SM121 Bandwidth-Optimized)" :
                 (device_.is_pro6000 ? "RTX PRO 6000 Blackwell (SM120 Latency-Optimized)" : "Generic SM12x"));
 
+    // NC_STREAM_PRIO only controls stream creation priority. Graph node priority
+    // is a separate mechanism (NC_FITQ2_GRAPH_NODE_PRIO); NC_STREAM_PRIO=0 does
+    // NOT disable graph node priority and must not be used to gate it.
     int stream_prio = 1;
     if (const char* e = std::getenv("NC_STREAM_PRIO")) {
         stream_prio = (std::atoi(e) != 0) ? 1 : 0;
@@ -1054,9 +1058,11 @@ bool NemoChonkEngine::init(const RuntimeConfig& rt) {
         pf_plan_kib_  = 4096;
         if (const char* e = std::getenv("NC_PF_CTAS")) pf_plan_ctas_ = std::max(0, std::atoi(e));
         if (const char* e = std::getenv("NC_PF_KB"))   pf_plan_kib_  = static_cast<uint32_t>(std::max(0, std::atoi(e)));
-        if (rt.tp_world == 4) {
+        if (rt.tp_world == 2 || rt.tp_world == 4) {
+            // TP2: env opt-in default 0; world4: unchanged default 1.
+            // Independent of NC_STREAM_PRIO; read_exact() keeps its 200 ms fallback.
             const char* e = std::getenv("NC_TP_SPIN");
-            g_tp_recv_spin = e ? std::atoi(e) : 1;
+            g_tp_recv_spin = nc::parse_tp_recv_spin_env(e, rt.tp_world);
         }
         std::printf("[engine] Model Profile: %s (TP=%d, rank=%d) | Flash patches: rdma_mesh=%d, l2pf=%uKiB, coalesce_moe_ar=%d, "
                     "fused_ar_wide=%d, shard_moe_up=%d, shard_moe_pre=%d, shard_mtp=%d, dist_stoch=%d, flash_tc_prefill=%d, mx8=0x%x, qmma=%d, "
@@ -6213,9 +6219,10 @@ void NemoChonkEngine::emit_trunk_dev_kernels_flash_tp(
     };
     auto pf_new = [&]() { RdmaPfPlan pl{}; pl.ctas = pf_ctas; pl.max_lines = pf_plan_kib_ << 3; return pl; };
 
-    // Round 24 Bet 1 (FITQ2 TP=4): Split coalesced AR#1 at T in [5, 8] (C=2 & small C=4 steps where
-    // legacy wait_unpack leaves +219 us W2-after-mixer slack: -0.82 ms/step at C=2, 0 B RAM, bit-exact).
-    // At T >= 9, R23 wait_unpack_flat already overlaps W1+W2 with the mixer; at T <= 4, C=1 stays untouched.
+    // Round 24 Bet 1: split coalesced AR#1 for T in [min_t, max_t] (bit-exact, 0 B RAM).
+    // TP2 default is 8; `NC_FITQ2_SPLIT_AR1_MAX_T=16` opts TP2 into
+    // T=9..16 with the existing bit-exact event ordering and flat-unpack path. TP4/world4 default 16.
+    // Rollback: NC_FITQ2_SPLIT_AR1_MAX_T=8. NC_FITQ2_SPLIT_AR1=0 disables split-AR1 entirely.
     static const bool env_fitq2_split_ar1 = []() {
         const char* e = std::getenv("NC_FITQ2_SPLIT_AR1");
         return e ? (std::atoi(e) != 0) : true;
@@ -6224,10 +6231,8 @@ void NemoChonkEngine::emit_trunk_dev_kernels_flash_tp(
         const char* e = std::getenv("NC_FITQ2_SPLIT_AR1_MIN_T");
         return e ? std::atoi(e) : 5;
     }();
-    static const int env_fitq2_split_ar1_max_t = [&]() {
-        const char* e = std::getenv("NC_FITQ2_SPLIT_AR1_MAX_T");
-        return e ? std::atoi(e) : ((tp == 2) ? 8 : 16);
-    }();
+    static const int env_fitq2_split_ar1_max_t =
+        nc::parse_split_ar1_max_t_env(std::getenv("NC_FITQ2_SPLIT_AR1_MAX_T"), tp);
 
     for (int bi = 0; bi < n_blocks; ++bi) {
         const auto& blk = weights_.blocks[bi];
@@ -6438,8 +6443,9 @@ void NemoChonkEngine::emit_trunk_dev_kernels_flash_tp(
                 total_rows, cfg.dim, cfg.num_residual_streams, cfg.norm_eps, main_stream_,
                 pf_next_ptr, pf_next_bytes, false, use_ar_v2 ? &pl_next : nullptr);
         } else if (split_ar1) {
-            // Round 24 Bet 1 (FITQ2 TP=4, T in [5, 8]): Split Coalesced AR#1 into Mixer AR#1a (hidden behind W1+W2)
-            // + Standalone Latent AR#1b (hidden behind shared_w1+w2 alongside routed_up_sharded)!
+            // Split Coalesced AR#1 into Mixer AR#1a (hidden behind W1+W2) + Standalone Latent AR#1b
+            // (hidden behind shared_w1+w2 alongside routed_up_sharded). Event/dependency order is
+            // unchanged; TP2 T=9..16 is env opt-in via NC_FITQ2_SPLIT_AR1_MAX_T=16 (default 8).
             const bool shared_fitq_pair =
                 blk.moe.shared_w1.mode == WeightQuantMode::FITQ2 && blk.moe.shared_w2.mode == WeightQuantMode::FITQ2 &&
                 blk.moe.shared_w1.fitq_rot_out > 1 && blk.moe.shared_w2.fitq_rot_out > 1 &&
@@ -9116,10 +9122,6 @@ bool NemoChonkEngine::run_fused_multi_spec_flash_graph(
 void NemoChonkEngine::instantiate_fitq2_tp4_trunk_graph(
     cudaGraph_t graph, int total_rows, cudaGraphExec_t* out_exec)
 {
-    static const bool env_node_prio = []() {
-        const char* e = std::getenv("NC_FITQ2_GRAPH_NODE_PRIO");
-        return e ? (std::atoi(e) != 0) : true;
-    }();
     static const int env_prio_min_t = []() {
         const char* e = std::getenv("NC_FITQ2_GRAPH_PRIO_MIN_T");
         return e ? std::atoi(e) : 9;
@@ -9128,10 +9130,13 @@ void NemoChonkEngine::instantiate_fitq2_tp4_trunk_graph(
         const char* e = std::getenv("NC_FITQ2_GRAPH_PRIO_MAX_T");
         return e ? std::atoi(e) : 16;
     }();
-
-    const bool use_node_prio = env_node_prio &&
-        (weights_.lm_head.mode == WeightQuantMode::FITQ2) && (tp_.world() == 4) &&
-        (total_rows >= env_prio_min_t) && (total_rows <= env_prio_max_t);
+    // TP2: env-only opt-in, default OFF. TP4: default ON unless NC_FITQ2_GRAPH_NODE_PRIO=0.
+    // NC_STREAM_PRIO only affects stream creation priority and is intentionally independent.
+    const char* env_node_prio_str = std::getenv("NC_FITQ2_GRAPH_NODE_PRIO");
+    const bool env_node_prio = nc::parse_graph_node_prio_env(env_node_prio_str, tp_.world());
+    const bool use_node_prio = nc::graph_node_prio_gate(
+        tp_.world(), weights_.lm_head.mode == WeightQuantMode::FITQ2,
+        total_rows, env_node_prio, env_prio_min_t, env_prio_max_t);
     if (!use_node_prio) {
         NC_CUDA_CHECK(cudaGraphInstantiate(out_exec, graph, nullptr, nullptr, 0));
         return;
@@ -9139,16 +9144,29 @@ void NemoChonkEngine::instantiate_fitq2_tp4_trunk_graph(
 
     int least_prio = 0, greatest_prio = 0;
     NC_CUDA_CHECK(cudaDeviceGetStreamPriorityRange(&least_prio, &greatest_prio));
+    if (!nc::node_prio_range_supported(least_prio, greatest_prio)) {
+        std::fprintf(stderr, "[graph] FATAL: cudaDeviceGetStreamPriorityRange returned unsupported priority range (%d..%d) for FITQ2 TP=%d T=%d\n",
+                     least_prio, greatest_prio, tp_.world(), total_rows);
+        std::abort();
+    }
 
     size_t num_nodes = 0;
     NC_CUDA_CHECK(cudaGraphGetNodes(graph, nullptr, &num_nodes));
     std::vector<cudaGraphNode_t> nodes(num_nodes);
     NC_CUDA_CHECK(cudaGraphGetNodes(graph, nodes.data(), &num_nodes));
 
-    int expected_low = 0;
-    for (const auto& blk : weights_.blocks) {
-        if (blk.spec.ffn == FfnType::MOE) expected_low += 2;
+    // Derive expected MoE W1/W2 node count from parsed MoE blocks (not raw pattern chars);
+    // do not hardcode 72/TP=4. A dense-only model has no W1/W2 nodes to prioritize.
+    int n_moe_blocks = 0;
+    for (const auto& bs : weights_.block_specs) {
+        if (bs.ffn == FfnType::MOE) ++n_moe_blocks;
     }
+    if (n_moe_blocks <= 0) {
+        std::fprintf(stderr, "[graph] FATAL: FITQ2 TP=%d T=%d node priority requires MoE blocks, but model has none (expected_low=0)\n",
+                     tp_.world(), total_rows);
+        std::abort();
+    }
+    const int expected_low = nc::expected_low_moe_nodes_for_graph(n_moe_blocks);
 
     int n_low = 0, n_high = 0;
     for (cudaGraphNode_t nd : nodes) {
@@ -9159,9 +9177,7 @@ void NemoChonkEngine::instantiate_fitq2_tp4_trunk_graph(
         NC_CUDA_CHECK(cudaGraphKernelNodeGetParams(nd, &p));
         const char* nm = nullptr;
         NC_CUDA_CHECK(cudaFuncGetName(&nm, p.func));
-        const bool is_moe_w12 = (nm != nullptr) &&
-            (std::strstr(nm, "fitq_moe_w1_a8_imma_kernel") != nullptr ||
-             std::strstr(nm, "fitq_moe_w2_a8_imma_kernel") != nullptr);
+        const bool is_moe_w12 = nc::is_base_decode_moe_kernel_name(nm);
         cudaKernelNodeAttrValue a{};
         a.priority = is_moe_w12 ? least_prio : greatest_prio;
         NC_CUDA_CHECK(cudaGraphKernelNodeSetAttribute(nd, cudaKernelNodeAttributePriority, &a));
@@ -9174,16 +9190,16 @@ void NemoChonkEngine::instantiate_fitq2_tp4_trunk_graph(
         }
         if (is_moe_w12) ++n_low; else ++n_high;
     }
-    if (n_low != expected_low || expected_low != 72) {
-        std::fprintf(stderr, "[graph] FATAL: expected n_low==%d (72) MoE W1/W2 nodes for T=%d, got %d (n_high=%d)\n",
-                     expected_low, total_rows, n_low, n_high);
+    if (!nc::node_prio_count_ok(n_low, expected_low)) {
+        std::fprintf(stderr, "[graph] FATAL: expected n_low==%d base decode MoE W1/W2 nodes (2*cfg.n_moe_layers) for FITQ2 TP=%d T=%d, got n_low=%d (n_high=%d)\n",
+                     expected_low, tp_.world(), total_rows, n_low, n_high);
         std::abort();
     }
     // CRITICAL: Must call 3-arg CUDA 12/13 cudaGraphInstantiate overload (5-arg wrapper discards flags!)
     NC_CUDA_CHECK(cudaGraphInstantiate(out_exec, graph, cudaGraphInstantiateFlagUseNodePriority));
     if (tp_.is_master()) {
-        std::printf("[graph] Instantiated FITQ2 TP=4 trunk graph with UseNodePriority (T=%d, low=%d[%d], high=%d[%d])\n",
-                    total_rows, n_low, least_prio, n_high, greatest_prio);
+        std::printf("[graph] Instantiated FITQ2 TP=%d trunk graph with UseNodePriority (T=%d, low=%d[%d], high=%d[%d])\n",
+                    tp_.world(), total_rows, n_low, least_prio, n_high, greatest_prio);
         std::fflush(stdout);
     }
 }

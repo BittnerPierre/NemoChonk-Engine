@@ -6,11 +6,12 @@
 #   make -j8 TARGET=spark       # Build for DGX Spark (sm_121a) only
 #   make -j8 TARGET=pro6000     # Build for RTX PRO 6000 (sm_120a) only
 #   make test                   # Run host tests, then GPU numerical parity + microbench suite
-#   make test-host              # Build and run the C++ host tests only (no CUDA or GPU needed)
+#   make test-host              # Build/run C++ host tests + Python PCA-builder synth test (no CUDA/GPU; Python+numpy)
 
 NVCC      ?= nvcc
 CXX       ?= g++
 CC        ?= gcc
+PYTHON    ?= python3
 BUILD_DIR ?= build
 TARGET    ?= both
 
@@ -62,7 +63,8 @@ ENGINE_OBJ  := $(BUILD_DIR)/engine.o
 MAIN_OBJ    := $(BUILD_DIR)/main.o
 TEST_OBJ    := $(BUILD_DIR)/test_kernels.o
 
-HOST_TESTS  := $(BUILD_DIR)/test_tool_choice $(BUILD_DIR)/test_prefill_chunk $(BUILD_DIR)/test_copy_draft $(BUILD_DIR)/test_think_budget
+HOST_TESTS  := $(BUILD_DIR)/test_tool_choice $(BUILD_DIR)/test_prefill_chunk $(BUILD_DIR)/test_copy_draft $(BUILD_DIR)/test_think_budget $(BUILD_DIR)/test_fitq2_knobs
+PY_TESTS    := tests/test_build_pca_head_fq6.py
 
 ALL_BINS := $(BUILD_DIR)/nemochonk_engine $(BUILD_DIR)/test_kernels $(SHM_SO)
 
@@ -109,6 +111,8 @@ $(HOST_TESTS): $(BUILD_DIR)/%: tests/%.cpp | $(BUILD_DIR)
 
 test-host: $(HOST_TESTS)
 	@set -e; for t in $^; do echo "$$t"; ./$$t; done
+	@echo "$(PY_TESTS)"
+	$(PYTHON) -m unittest -q $(PY_TESTS)
 
 test: test-host $(BUILD_DIR)/test_kernels
 	./$(BUILD_DIR)/test_kernels

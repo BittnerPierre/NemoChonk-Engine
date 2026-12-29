@@ -12238,16 +12238,42 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                 sess->slot_id  = chosen_slot;
                 sess->req      = std::move(req);
                 sess->image_spans = std::move(incoming_spans);
-                if (paged_kv_enabled_ && (best_lcp - best_len) >= 2048) {
-                    int aligned_lcp = (best_lcp / KV_PAGE_TOKENS) * KV_PAGE_TOKENS;
-                    for (const auto& sp : sess->image_spans) {
-                        if (sp.start_pos < aligned_lcp && sp.end_pos > aligned_lcp) {
-                            aligned_lcp = (sp.start_pos / KV_PAGE_TOKENS) * KV_PAGE_TOKENS;
+                if (paged_kv_enabled_) {
+                    const int plen_chk = static_cast<int>(sess->req.prompt_ids.size());
+                    if (sess->req.cache_before_suffix > 0 &&
+                        sess->req.cache_before_suffix < plen_chk &&
+                        sess->image_spans.empty()) {
+                        const int stable_end = plen_chk - sess->req.cache_before_suffix;
+                        if (stable_end > best_len) {
+                            sess->stable_prompt_end = stable_end;
                         }
                     }
-                    const int plen_chk = static_cast<int>(sess->req.prompt_ids.size());
-                    if (aligned_lcp > best_len && aligned_lcp < plen_chk) {
-                        sess->forced_ckpt_pos = aligned_lcp;
+                    const int stop_lim = (sess->stable_prompt_end > 0) ? sess->stable_prompt_end : plen_chk;
+                    if ((best_lcp - best_len) >= 2048) {
+                        int aligned_lcp = (best_lcp / KV_PAGE_TOKENS) * KV_PAGE_TOKENS;
+                        for (const auto& sp : sess->image_spans) {
+                            if (sp.start_pos < aligned_lcp && sp.end_pos > aligned_lcp) {
+                                aligned_lcp = (sp.start_pos / KV_PAGE_TOKENS) * KV_PAGE_TOKENS;
+                            }
+                        }
+                        if (aligned_lcp > best_len && aligned_lcp < stop_lim) {
+                            sess->forced_ckpt_pos = aligned_lcp;
+                        }
+                    }
+                    if (sess->forced_ckpt_pos == 0) {
+                        const int turn_pos = turn_checkpoint_pos(sess->req.prompt_ids, best_len);
+                        if (turn_pos > best_len && turn_pos < stop_lim) {
+                            bool straddles_img = false;
+                            for (const auto& sp : sess->image_spans) {
+                                if (sp.start_pos < turn_pos && sp.end_pos > turn_pos) {
+                                    straddles_img = true;
+                                    break;
+                                }
+                            }
+                            if (!straddles_img) {
+                                sess->forced_ckpt_pos = turn_pos;
+                            }
+                        }
                     }
                 }
                 sess->rng_step = sess->req.params.seed;
@@ -12719,9 +12745,11 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                     sess.req.prompt_ids.begin() + pos + cur_len);
                 sess.prefill_pos += cur_len;
 
+                const bool at_stable_end = (sess.stable_prompt_end > 0 && sess.prefill_pos == sess.stable_prompt_end);
+                const bool at_forced_ckpt = (sess.forced_ckpt_pos > 0 && sess.prefill_pos == sess.forced_ckpt_pos);
+                const bool at_page_ckpt = next_chunk_is_last && (sess.prefill_pos % KV_PAGE_TOKENS == 0);
                 if (paged_kv_enabled_ && sess.prefill_pos < prompt_len &&
-                    (next_chunk_is_last || (sess.forced_ckpt_pos > 0 && sess.prefill_pos == sess.forced_ckpt_pos)) &&
-                    (sess.prefill_pos % KV_PAGE_TOKENS == 0))
+                    (at_stable_end || at_forced_ckpt || at_page_ckpt))
                 {
                     bool straddles_img = false;
                     std::vector<ImageSpanKey> pfx_spans;
@@ -12903,6 +12931,7 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                 int pos = sess.prefill_pos;
                 int rem = prompt_len - pos;
                 if (rem <= 0 || rem > env_packed_max_lane) continue;
+                if ((sess.stable_prompt_end > pos) || (sess.forced_ckpt_pos > pos)) continue;
                 if (pos + rem > weights_.cfg.dsa_topk) continue;
                 if (sess.d_img_embed_idx_full != nullptr || sess.d_all_img_embeds != nullptr) continue;
                 if (packed_rows + rem > eff_packed_max_rows) continue;
@@ -13153,9 +13182,9 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
             } else if (use_cursor_now && use_pf_cur_v2 && env_pf_cur_lookahead &&
                        remaining > env_prefill_cursor_min_len) {
                 // Round 28 Bet 1: 3-Point Cliff-Robust Whole-Remainder Lookahead 256-Aligned Chunk Selector
-                const int end_target = (sess.forced_ckpt_pos > pos)
-                    ? std::min(prompt_len, sess.forced_ckpt_pos)
-                    : prompt_len;
+                int end_target = prompt_len;
+                if (sess.forced_ckpt_pos > pos) end_target = std::min(end_target, sess.forced_ckpt_pos);
+                if (sess.stable_prompt_end > pos) end_target = std::min(end_target, sess.stable_prompt_end);
                 const int rem_plan = end_target - pos;
                 int bucket_max = (cnt_decoding <= 2) ? env_pf_max_c2
                                : ((cnt_decoding == 3) ? std::min(env_pf_max_c4, 3584)
@@ -13300,11 +13329,29 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                 cur_len = std::max(1, std::min(chunk_sz, aligned_end - pos));
             }
             if (!used_lookahead_plan) {
-                if (sess.forced_ckpt_pos > pos && pos + cur_len > sess.forced_ckpt_pos) {
-                    cur_len = sess.forced_ckpt_pos - pos;
+                const int effective_end = (sess.stable_prompt_end > pos) ? sess.stable_prompt_end : prompt_len;
+                const int turn_pos_arg = (sess.forced_ckpt_pos > pos && sess.forced_ckpt_pos < effective_end)
+                    ? sess.forced_ckpt_pos : -1;
+                if (paged_kv_enabled_ && pos < effective_end) {
+                    if (!use_balanced_pf) {
+                        cur_len = next_prefill_chunk_len(pos, effective_end, chunk_sz, turn_pos_arg);
+                    } else if (turn_pos_arg > pos && pos + cur_len > turn_pos_arg) {
+                        cur_len = turn_pos_arg - pos;
+                    } else if (pos + cur_len > effective_end) {
+                        cur_len = effective_end - pos;
+                    }
+                    next_chunk_is_last = is_intermediate_checkpoint(
+                        pos + cur_len, effective_end, chunk_sz, turn_pos_arg);
+                } else {
+                    if (sess.forced_ckpt_pos > pos && pos + cur_len > sess.forced_ckpt_pos) {
+                        cur_len = sess.forced_ckpt_pos - pos;
+                    }
+                    if (sess.stable_prompt_end > pos && pos + cur_len > sess.stable_prompt_end) {
+                        cur_len = sess.stable_prompt_end - pos;
+                    }
+                    next_chunk_is_last = (pos + cur_len < effective_end) &&
+                                         ((effective_end - (pos + cur_len)) <= chunk_sz);
                 }
-                next_chunk_is_last = (pos + cur_len < prompt_len) &&
-                                     ((prompt_len - (pos + cur_len)) <= chunk_sz);
             }
 
             if (cur_len > 0) {

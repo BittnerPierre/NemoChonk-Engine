@@ -282,6 +282,7 @@ void SequenceState::free_all() {
 
 NemoChonkEngine::~NemoChonkEngine() {
     if (tp_.active() && tp_.is_master()) {
+        tp_.closing(); // the server has ended: the workers will close their links
         TpCmdHeader hdr{};
         hdr.op = static_cast<uint32_t>(TpOp::SHUTDOWN);
         tp_.send_cmd(hdr);
@@ -15339,12 +15340,12 @@ void NemoChonkEngine::run_tp_worker_loop() {
     while (true) {
         TpCmdHeader hdr{};
         if (!tp_.recv_cmd(hdr, payload)) {
-            std::printf("[tp] Worker rank %d lost master connection; exiting.\n", tp_.rank());
-            break;
+            tp_.link_closed(0); // the sync after this loop could hang
         }
         TpOp op = static_cast<TpOp>(hdr.op);
         if (op == TpOp::SHUTDOWN) {
             std::printf("[tp] Worker rank %d received SHUTDOWN.\n", tp_.rank());
+            tp_.closing();
             break;
         }
 

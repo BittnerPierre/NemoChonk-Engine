@@ -1,10 +1,12 @@
 #pragma once
 
 #include <cuda_runtime.h>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "nc_rdma.h"
@@ -72,6 +74,11 @@ public:
     bool init(int tp_world, int tp_rank, const std::string& master_addr, int master_port);
     void shutdown();
 
+    // This process has begun to end: from here on a closing link is expected.
+    void closing() { closing_ = true; }
+    // Ends the process at once (exit status 70): GPU kernels may be waiting for the lost node for ever.
+    [[noreturn]] void link_closed(int peer);
+
     bool active() const { return tp_world_ > 1 && nccl_comm_ != nullptr; }
     bool rdma_active() const { return active() && rdma_mesh_ && rdma_mesh_->active(); }
     const RdmaDevChannel& rdma_dev() const { return rdma_mesh_->dev(); }
@@ -106,6 +113,9 @@ public:
     }
 
 private:
+    void watch_links();
+    std::atomic<bool> closing_{false};
+    std::thread watcher_;
     bool ar_prof_on_        = false;
     double ar_prof_nccl_ms_ = 0.0;
     double ar_prof_rdma_ms_ = 0.0;

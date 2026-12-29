@@ -884,9 +884,9 @@ bool NemoChonkEngine::init(const RuntimeConfig& rt) {
     size_t total_state_all = 0;
 
     if (paged_kv_enabled_) {
-        int global_lru_entries = 16;
+        int global_lru_entries = (cfg.is_flash() && tp > 1) ? 64 : 16;
         if (const char* e = std::getenv("NC_PREFIX_GLOBAL_LRU")) {
-            global_lru_entries = std::max(1, std::min(64, std::atoi(e)));
+            global_lru_entries = std::max(1, std::min(128, std::atoi(e)));
         }
         size_t per_slot_gdp = static_cast<size_t>(SequenceState::GDP_RING_SLOTS) * conv_bytes + ssm_bytes + replay_bytes;
         size_t per_prefix_bytes = conv_bytes + ssm_bytes + hid_bytes;
@@ -10952,6 +10952,7 @@ struct LaneDepthInput {
     bool mtp_synced   = true;
     int probe_counter = 0;     // periodic probe when depth dropped to 0 so p_ema stays fresh
     bool is_greedy    = false;
+    int cur_pos       = 0;     // current sequence position for long-context DSA cost modeling
 };
 
 // Round 3 Bet 3.3: Wave-Balanced Empirical-Survival Allocator (Option A, Zero Extra Syncs!)
@@ -11043,11 +11044,20 @@ void allocate_multi_stream_depths_v3(
         return e ? (std::atoi(e) != 0) : true;
     }();
     const bool use_fitq2_b58_cal = is_fitq2_tp4 && env_b8_cal && (B >= 5);
-    const double c_dense   = use_fitq2_b58_cal
+    // Long-context DSA IndexPage scan cost (amortized across R=1..4 when K-reuse is active)
+    double dsa_ctx_ms = 0.0;
+    if (is_flash_tp) {
+        double long_ctx_k = 0.0;
+        for (int b = 0; b < B; ++b) {
+            if (in[b].cur_pos > 2048) long_ctx_k += static_cast<double>(in[b].cur_pos - 2048) * 1e-3;
+        }
+        dsa_ctx_ms = long_ctx_k * 0.008; // ~1584 B/tok across 12 SMQA layers / ~210 GB/s GB10 LPDDR5X
+    }
+    const double c_dense   = dsa_ctx_ms + (use_fitq2_b58_cal
         ? (21.5 + 0.25 * static_cast<double>(B))
         : (is_flash_tp
             ? ((B >= 5) ? (29.5 + 0.25 * static_cast<double>(B)) : 24.0)
-            : (is_spark ? ((B >= 5) ? (26.0 + 0.25 * static_cast<double>(B)) : 21.0) : 4.8));
+            : (is_spark ? ((B >= 5) ? (26.0 + 0.25 * static_cast<double>(B)) : 21.0) : 4.8)));
     const double c_exp     = use_fitq2_b58_cal ? 0.265 : (is_flash_tp ? 0.28 : (is_spark ? ((B >= 5) ? 0.44 : 0.39) : 0.085));
     const double c_verify  = is_spark ? 0.015 : 0.008;
     const double c_catchup = is_flash_tp
@@ -13606,6 +13616,7 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
             ldi.mtp_synced     = sess.mtp_synced && (max_mtp_k > 0);
             ldi.probe_counter  = sess.plain_probe_count;
             ldi.is_greedy      = params.greedy || (params.temperature <= 1e-6f);
+            ldi.cur_pos        = st.cur_pos;
             depth_in[b]        = ldi;
         }
 

@@ -431,6 +431,7 @@ private:
     bool cow_slot_last_page_checked(int slot_idx, int cur_pos, cudaStream_t stream,
                                     int protected_idx = -1, int* out_cow_lp = nullptr);
     int global_prefix_reclaimable_pages(const PrefixCheckpoint& e) const;
+    int count_reclaimable_unprotected_pages(int protected_idx = -1) const;
     std::vector<nc::PrefixEvictCandidate> build_prefix_evict_candidates(int protected_idx = -1) const;
     void pin_prefix_for_slot(int slot_idx, int prefix_idx);
     void unpin_prefix_for_slot(int slot_idx, int prefix_idx = -1);

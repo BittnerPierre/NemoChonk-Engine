@@ -65,6 +65,37 @@ inline int total_reclaimable_unprotected_pages(const std::vector<PrefixEvictCand
     return pages;
 }
 
+// Exact count of physical pages freed if all unprotected prefix entries are evicted together.
+// Unlike summing per-entry (refcount == 1) counts, this accounts for shared prefix pages held
+// exclusively by multiple idle unprotected checkpoints (e.g. multi-turn checkpoints with refcount >= 2).
+template <typename PagesFn>
+inline int count_collective_reclaimable_pages(
+    const std::vector<uint32_t>& refcount,
+    size_t num_entries,
+    const std::vector<bool>& is_protected,
+    PagesFn&& get_pages) {
+    const size_t cap = refcount.size();
+    if (cap == 0 || num_entries == 0) return 0;
+    std::vector<uint32_t> unprot_refs(cap, 0u);
+    std::vector<uint32_t> touched;
+    for (size_t i = 0; i < num_entries; ++i) {
+        if (i < is_protected.size() && is_protected[i]) continue;
+        const auto& pages = get_pages(i);
+        for (uint32_t p : pages) {
+            if (p >= cap) continue;
+            if (unprot_refs[p] == 0u) touched.push_back(p);
+            ++unprot_refs[p];
+        }
+    }
+    int reclaimable = 0;
+    for (uint32_t p : touched) {
+        if (refcount[p] > 0u && unprot_refs[p] >= refcount[p]) {
+            ++reclaimable;
+        }
+    }
+    return reclaimable;
+}
+
 // Head-of-line pending admission decision for paged-KV mode.
 // - Reject oversized prompts that can never fit in the pool instead of spinning.
 // - When idle, admit a prompt that fits physically even if extra headroom exceeds the pool.

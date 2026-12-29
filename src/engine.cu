@@ -106,14 +106,15 @@ void KvPagePool::sync_slot_table(int slot, int from_page, cudaStream_t stream) {
     if (from_page < 0) from_page = 0;
     uint32_t* tbl = d_page_tables + static_cast<size_t>(slot) * table_stride;
     if (from_page == 0) {
-        if (total > 0) {
+        const int copy_n = std::min(total, table_stride);
+        if (copy_n > 0) {
             NC_CUDA_CHECK(cudaMemcpyAsync(
-                tbl, sp.data(), static_cast<size_t>(total) * sizeof(uint32_t),
+                tbl, sp.data(), static_cast<size_t>(copy_n) * sizeof(uint32_t),
                 cudaMemcpyHostToDevice, stream));
         }
-        if (total < table_stride) {
+        if (copy_n < table_stride) {
             NC_CUDA_CHECK(cudaMemsetAsync(
-                tbl + total, 0, static_cast<size_t>(table_stride - total) * sizeof(uint32_t),
+                tbl + copy_n, 0, static_cast<size_t>(table_stride - copy_n) * sizeof(uint32_t),
                 stream));
         }
         return;
@@ -999,7 +1000,7 @@ bool NemoChonkEngine::init(const RuntimeConfig& rt) {
         }
         total_state_all += kv_pool_.total_bytes;
         if (kv_pool_.page_capacity > max_fit_pages) {
-            std::printf("[state] Note: NC_KV_POOL_PAGES override %d exceeds fit estimate %d (paged path bypasses fit clamp for TP>1).\n",
+            std::printf("[state] Note: allocated %d KV pages vs local fit estimate %d.\n",
                         kv_pool_.page_capacity, max_fit_pages);
         }
         if (reserved + total_state_all > mem_budget) {
@@ -8835,9 +8836,7 @@ bool NemoChonkEngine::run_fused_multi_spec_flash_graph(
     const int32_t* h_win_all, bool long_ctx, bool use_draft, int max_local_k,
     const FusedMultiSpecCfg& multi_cfg)
 {
-    const bool is_fitq2_tp4 = (weights_.lm_head.mode == WeightQuantMode::FITQ2) && (tp_.world() == 4);
-    const int max_b_allowed = is_fitq2_tp4 ? 8 : 4;
-    if (B < 2 || B > max_b_allowed || !tp_.active() || !tp_.rdma_active() ||
+    if (B < 2 || B > FUSED_MULTI_MAX_B || !tp_.active() || !tp_.rdma_active() ||
         !tp4_mtp_graph_enabled_ || !tp4_trunk_graph_enabled_ ||
         !enable_dist_stoch_verify_ || !weights_.rt.enable_sharded_lm_head ||
         !weights_.pca_draft_head.enabled || weights_.pca_draft_head.rank != 256 ||
@@ -8884,7 +8883,7 @@ bool NemoChonkEngine::run_fused_multi_spec_flash_graph(
     }
     const int r_min = nc::fused_r_min(B, multi_cfg.copy_total_k, m_gpu);
     const int r_cap = std::max(0, std::min(32, multi_cfg.r_cap));
-    const int r_max_branch = nc::fused_r_max_branch(r_min, m_gpu, r_cap);
+    const int r_max_branch = nc::fused_r_max_branch(r_min, m_gpu, r_cap, allow_multi_k4);
     const int branch_count = nc::fused_branch_count(r_min, r_max_branch);
     if (multi_cfg.r_min != r_min || multi_cfg.r_max_branch != r_max_branch ||
         branch_count <= 0 || r_cap < r_min || r_max_branch > 32 ||
@@ -10628,6 +10627,21 @@ std::vector<nc::PrefixEvictCandidate> NemoChonkEngine::build_prefix_evict_candid
     return cands;
 }
 
+int NemoChonkEngine::count_reclaimable_unprotected_pages(int protected_idx) const {
+    if (!paged_kv_enabled_ || global_prefixes_.empty()) return 0;
+    std::vector<bool> is_prot(global_prefixes_.size(), false);
+    for (int i = 0; i < static_cast<int>(global_prefixes_.size()); ++i) {
+        const bool pinned = (i < static_cast<int>(prefix_pin_counts_.size()) &&
+                             prefix_pin_counts_[static_cast<size_t>(i)] > 0);
+        is_prot[static_cast<size_t>(i)] = pinned || (i == protected_idx);
+    }
+    return nc::count_collective_reclaimable_pages(
+        kv_pool_.refcount,
+        global_prefixes_.size(),
+        is_prot,
+        [&](size_t i) -> const std::vector<uint32_t>& { return global_prefixes_[i].pages; });
+}
+
 void NemoChonkEngine::pin_prefix_for_slot(int slot_idx, int prefix_idx) {
     if (slot_idx < 0 || slot_idx >= static_cast<int>(slot_pinned_prefix_.size())) return;
     if (prefix_idx < 0 || prefix_idx >= static_cast<int>(prefix_pin_counts_.size())) return;
@@ -10667,13 +10681,13 @@ void NemoChonkEngine::tp_sync_slot_table(int slot_idx, int from_page, cudaStream
     if (tp_.active() && tp_.is_master()) {
         const auto& sp = kv_pool_.slot_pages[slot_idx];
         int cnt = static_cast<int>(sp.size()) - from_page;
-        if (cnt > 0) {
+        if (cnt > 0 || from_page == 0) {
             TpCmdHeader hdr{};
             hdr.op = static_cast<uint32_t>(TpOp::KV_SYNC_TABLE);
             hdr.a  = slot_idx;
             hdr.c  = from_page;
-            hdr.payload_bytes = static_cast<uint32_t>(cnt * sizeof(uint32_t));
-            tp_.send_cmd(hdr, sp.data() + from_page);
+            hdr.payload_bytes = (cnt > 0) ? static_cast<uint32_t>(cnt * sizeof(uint32_t)) : 0u;
+            tp_.send_cmd(hdr, (cnt > 0) ? (sp.data() + from_page) : nullptr);
         }
     }
 }
@@ -12418,6 +12432,10 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
         {
             flush_gdp_pending(s);
             if (paged_kv_enabled_) {
+                // Release this slot's pin before publishing its final checkpoint so it cannot
+                // self-block replacement when global_lru_entries <= active_slots (slot_pages[s]
+                // still holds physical page refcounts until release_slot(s) below).
+                unpin_prefix_for_slot(s);
                 publish_global_prefix(s, sess.committed_tokens, sess.image_spans,
                                       sess.d_mtp_hidden, sess.mtp_synced, false,
                                       lru_clock++, main_stream_);
@@ -12571,8 +12589,7 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                     const int total_pages_needed = (req_plen + KV_PAGE_TOKENS - 1) / KV_PAGE_TOKENS;
                     const int uncached_len = std::max(0, req_plen - best_len);
                     const int min_pages = std::min(16, (uncached_len + KV_PAGE_TOKENS - 1) / KV_PAGE_TOKENS + 2);
-                    const auto cands = build_prefix_evict_candidates(best_global_idx);
-                    const int reclaimable = nc::total_reclaimable_unprotected_pages(cands);
+                    const int reclaimable = count_reclaimable_unprotected_pages(best_global_idx);
                     const auto adm = nc::decide_pending_admission(
                         true, n_act_now, total_pages_needed, min_pages,
                         kv_pool_.page_capacity, kv_pool_.free_page_count(), reclaimable);
@@ -12718,6 +12735,27 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                         tp_sync_slot_table(chosen_slot, 0, main_stream_);
                         best_global_idx = -1;
                         best_len = 0;
+                        // Recompute checkpoint targets for fresh prefill from position 0.
+                        sess->stable_prompt_end = 0;
+                        sess->forced_ckpt_pos = 0;
+                        {
+                            const int plen = static_cast<int>(sess->req.prompt_ids.size());
+                            if (sess->req.cache_before_suffix > 0 && plen > sess->req.cache_before_suffix) {
+                                sess->stable_prompt_end = plen - sess->req.cache_before_suffix;
+                            }
+                            const int stop_lim = (sess->stable_prompt_end > 0) ? sess->stable_prompt_end : plen;
+                            const int turn_pos = turn_checkpoint_pos(sess->req.prompt_ids, 0);
+                            if (turn_pos > 0 && turn_pos < stop_lim) {
+                                bool straddles_img = false;
+                                for (const auto& isp : sess->image_spans) {
+                                    if (isp.start_pos < turn_pos && isp.end_pos > turn_pos) {
+                                        straddles_img = true;
+                                        break;
+                                    }
+                                }
+                                if (!straddles_img) sess->forced_ckpt_pos = turn_pos;
+                            }
+                        }
                     } else {
                         tp_sync_slot_table(chosen_slot, 0, main_stream_);
                         restored_global_ok = true;
@@ -14334,7 +14372,7 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                     bool minimal_ok = false;
                     if (k_need > used_k[b]) {
                         int min_tokens = pos_before[b] + used_k[b] + 2;
-                        min_tokens = std::max(min_tokens, mtp_base_pos[b] + std::max(1, mtp_km_all) + 2);
+                        min_tokens = std::max(min_tokens, mtp_base_pos[b] + std::max(1, used_k[b]) + 2);
                         minimal_ok = ensure_slot_kv_pages(s, min_tokens, main_stream_);
                     }
                     if (minimal_ok) {
@@ -14597,7 +14635,7 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                 for (int b = 0; b < B; ++b) tmp[b] = used_copy_draft[b] ? used_k[b] : 0;
                 return tmp;
             }(), m_gpu_host);
-            const int r_max_host = nc::fused_r_max_branch(r_min_host, m_gpu_host, planned_multi_rcap);
+            const int r_max_host = nc::fused_r_max_branch(r_min_host, m_gpu_host, planned_multi_rcap, fitq2_v7_k4_on);
             if (m_gpu_host < 1 || r_min_host > r_max_host || r_max_host > 32) ok_multi = false;
             fused_r_min_host = r_min_host;
             fused_r_max_host = r_max_host;
@@ -15571,7 +15609,7 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                 if (copy_contract[b] == 0) ++m_gpu_chk;
             }
             const int exp_rmin = nc::fused_r_min(B, copy_contract, m_gpu_chk);
-            const int exp_rmax = nc::fused_r_max_branch(exp_rmin, m_gpu_chk, planned_multi_rcap);
+            const int exp_rmax = nc::fused_r_max_branch(exp_rmin, m_gpu_chk, planned_multi_rcap, fitq2_v7_k4_on);
             if (exp_rmin != fused_r_min_host || exp_rmax != fused_r_max_host ||
                 !nc::fused_chosen_contract_ok(B, copy_contract, scratch_.h_pin_chosen_k,
                                               gpu_k_cap_host, fused_r_min_host, fused_r_max_host)) {
@@ -16015,14 +16053,17 @@ void NemoChonkEngine::run_tp_worker_loop() {
                 int s = hdr.a;
                 int from_page = hdr.c;
                 int cnt = static_cast<int>(payload.size() / sizeof(uint32_t));
-                if (s >= 0 && s < static_cast<int>(kv_pool_.slot_pages.size()) && cnt > 0) {
+                if (s >= 0 && s < static_cast<int>(kv_pool_.slot_pages.size()) &&
+                    (cnt > 0 || from_page == 0)) {
                     auto& sp = kv_pool_.slot_pages[s];
                     if (from_page == 0) {
-                        sp.resize(cnt);
+                        sp.resize(static_cast<size_t>(cnt));
                     } else if (static_cast<int>(sp.size()) < from_page + cnt) {
-                        sp.resize(from_page + cnt, 0u);
+                        sp.resize(static_cast<size_t>(from_page + cnt), 0u);
                     }
-                    std::memcpy(sp.data() + from_page, payload.data(), static_cast<size_t>(cnt) * sizeof(uint32_t));
+                    if (cnt > 0) {
+                        std::memcpy(sp.data() + from_page, payload.data(), static_cast<size_t>(cnt) * sizeof(uint32_t));
+                    }
                     kv_pool_.sync_slot_table(s, from_page, main_stream_);
                 }
                 break;

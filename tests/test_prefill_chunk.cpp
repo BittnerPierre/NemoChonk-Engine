@@ -235,6 +235,24 @@ static void test_prefix_eviction_and_admission_helpers() {
     assert(nc::decide_pending_admission(true, 0, 80, 16, 100, 4, 8) ==
            nc::PendingAdmissionDecision::kAdmit);
 
+    // Collective reclaimable page count accounts for shared pages across idle unprotected checkpoints.
+    {
+        // Pages 0..3 shared by 2 idle unprotected checkpoints (refcount=2); page 4 unique to entry 0;
+        // page 5 unique to entry 1; page 6 shared with an active/protected slot (refcount=2, only 1 unprotected).
+        std::vector<uint32_t> rc = {2, 2, 2, 2, 1, 1, 2};
+        std::vector<std::vector<uint32_t>> ep = {
+            {0, 1, 2, 3, 4},
+            {0, 1, 2, 3, 5, 6},
+            {6}, // protected
+        };
+        std::vector<bool> prot = {false, false, true};
+        int col = nc::count_collective_reclaimable_pages(
+            rc, ep.size(), prot,
+            [&](size_t i) -> const std::vector<uint32_t>& { return ep[i]; });
+        // Pages 0..5 are collectively reclaimable (6 pages); page 6 stays held by protected entry 2.
+        assert(col == 6);
+    }
+
     // Partial page-allocation rollback only releases appended tail.
     std::vector<uint32_t> pages = {10, 11, 12, 13};
     std::vector<uint32_t> freed;

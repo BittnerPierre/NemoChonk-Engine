@@ -783,7 +783,7 @@ struct RdmaMesh::Impl {
                         pend = static_cast<uint8_t>((1u << RING_CW) | (1u << RING_CCW));
                     } else {
                         send_direct_neighbor(RING_CW, sbuf, false, 0);
-                        pend = static_cast<uint8_t>(1u << RING_CW);
+                        if (nbytes > 0u) pend = static_cast<uint8_t>(1u << RING_CW);
                     }
                 }
             }
@@ -808,12 +808,6 @@ struct RdmaMesh::Impl {
 
         credit_mask[slot] = pend;
         credit_seq[slot] = seq;
-    }
-
-    void ring_check_credits_or_stall(int slot) {
-        if (!ring_credit_ready(slot)) {
-            usleep(50);
-        }
     }
 
     void proxy_loop_ring() {
@@ -867,7 +861,13 @@ struct RdmaMesh::Impl {
                         }
                     }
                 }
+#if defined(__aarch64__)
                 asm volatile("yield" ::: "memory");
+#elif defined(__x86_64__)
+                asm volatile("pause" ::: "memory");
+#else
+                std::this_thread::yield();
+#endif
             }
         }
     }

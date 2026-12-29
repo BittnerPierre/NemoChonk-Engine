@@ -17,7 +17,9 @@ static bool g_rdma_wide_vec4_opt = false;
 
 static bool rdma_ring_topo_env() {
     const char* t = std::getenv("NC_RDMA_TOPO");
-    return t && std::strcmp(t, "ring") == 0;
+    if (t && std::strcmp(t, "ring") == 0) return true;
+    const char* rr = std::getenv("NC_RDMA_RING");
+    return rr && std::atoi(rr) != 0;
 }
 
 static inline bool use_rdma_wide_vec4(int D) {

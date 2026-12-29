@@ -117,7 +117,7 @@ tp4_check_memory() {
 
 # --- ConnectX-7 RoCE v2 fabric discovery ------------------------------------------------------------------------------
 node_inventory() {
-  local n dev hca cidr want idx f u def_if mgmt_ip pci_parent
+  local n dev hca cidr want idx f u def_if mgmt_ip pci_dev pci_parent
   def_if="$(ip -o -4 route show default 2>/dev/null | sed -n 's/.* dev \([^ ]*\).*/\1/p' | head -n 1)"
   echo "default ${def_if:-none}"
   if [[ -n "${def_if}" && "${def_if}" != "none" ]]; then
@@ -159,8 +159,11 @@ node_inventory() {
       done
       echo "${dev} ${hca} ${cidr} ${idx}"
     done
-    pci_parent="$(basename "$(dirname "$(readlink -f "/sys/class/net/${dev}/device" 2>/dev/null || true)")")"
-    [[ -n "${pci_parent}" ]] && echo "pci ${dev} ${pci_parent}"
+    pci_dev="$(readlink -f "/sys/class/net/${dev}/device" 2>/dev/null || true)"
+    if [[ -n "${pci_dev}" && "${pci_dev}" != "/" ]]; then
+      pci_parent="$(basename "$(dirname "${pci_dev}")")"
+      [[ -n "${pci_parent}" && "${pci_parent}" != "." ]] && echo "pci ${hca} ${pci_parent}"
+    fi
   done
 }
 

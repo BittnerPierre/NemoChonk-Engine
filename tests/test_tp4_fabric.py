@@ -70,6 +70,40 @@ class FabricPlannerTest(unittest.TestCase):
         self.assertEqual(rows[2], ["2", "3", "1", "mlx5_0,mlx5_2", "mlx5_1,mlx5_3"])
         self.assertEqual(rows[3], ["3", "0", "2", "mlx5_0,mlx5_2", "mlx5_1,mlx5_3"])
 
+    def test_pci_parent_rail_flip(self):
+        # On rank 0 the baseline heavy rails (CW edge 0 rail 0 = mlx5_0 and
+        # CCW edge 3 rail 1 = mlx5_3) share a PCIe parent. Flipping edge 0
+        # moves both heavy rails of rank 0 onto different parents.
+        lines = ring_lines()
+        parents = {
+            (0, "mlx5_0"): "pci-a",
+            (0, "mlx5_3"): "pci-a",
+            (0, "mlx5_1"): "pci-b",
+            (0, "mlx5_2"): "pci-c",
+            (1, "mlx5_0"): "pci-d",
+            (1, "mlx5_1"): "pci-e",
+            (1, "mlx5_2"): "pci-f",
+            (1, "mlx5_3"): "pci-g",
+            (2, "mlx5_0"): "pci-h",
+            (2, "mlx5_1"): "pci-i",
+            (2, "mlx5_2"): "pci-j",
+            (2, "mlx5_3"): "pci-k",
+            (3, "mlx5_0"): "pci-l",
+            (3, "mlx5_1"): "pci-m",
+            (3, "mlx5_2"): "pci-n",
+            (3, "mlx5_3"): "pci-o",
+        }
+        for (rank, hca), parent in sorted(parents.items()):
+            lines.append(f"{rank} pci {hca} {parent}")
+        plan = run_plan(lines)
+        self.assertEqual(plan["topo"], [["ring"]])
+        rows = {int(f[0]): f for f in plan["ring"]}
+        # Edge 0 is flipped, so rank 0 and rank 1 reverse their edge 0 device order.
+        self.assertEqual(rows[0], ["0", "1", "3", "mlx5_2,mlx5_0", "mlx5_1,mlx5_3"])
+        self.assertEqual(rows[1], ["1", "2", "0", "mlx5_0,mlx5_2", "mlx5_3,mlx5_1"])
+        self.assertEqual(rows[2], ["2", "3", "1", "mlx5_0,mlx5_2", "mlx5_1,mlx5_3"])
+        self.assertEqual(rows[3], ["3", "0", "2", "mlx5_0,mlx5_2", "mlx5_1,mlx5_3"])
+
     def test_permuted_ring_neighbors(self):
         # Ring order 0-2-1-3-0: rank labels do not follow the physical cable order.
         lines = []

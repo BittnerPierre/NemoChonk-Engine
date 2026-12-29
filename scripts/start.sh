@@ -38,6 +38,9 @@ ENGINE_ARGS=(
 if [[ "${MTP_STEPS}" -gt 0 && "${SKIP_PCA}" != "1" && -f "${PCA_SIDECAR}" ]]; then
   ENGINE_ARGS+=(--pca-sidecar "${PCA_SIDECAR}")
 fi
+if [[ -n "${WEIGHT_OVERLAY:-}" ]]; then
+  ENGINE_ARGS+=(--weight-overlay "${WEIGHT_OVERLAY}")
+fi
 
 HTTP_ARGS=(
   --socket "${SOCK_PATH}"

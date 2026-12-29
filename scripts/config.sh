@@ -134,6 +134,7 @@ resolve_model_dir() {
     fi
   fi
   PCA_SIDECAR="${PCA_SIDECAR:-${MODEL_DIR}/nc_pca256.bin}"
+  WEIGHT_OVERLAY="${WEIGHT_OVERLAY:-}"
 }
 
 is_private_ipv4() {

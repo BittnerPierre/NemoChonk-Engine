@@ -907,12 +907,43 @@ bool NemoChonkEngine::init(const RuntimeConfig& rt) {
                                     std::min(req_pages, max_fit_pages));
         // Ensure all TP ranks allocate the EXACT same page_capacity!
         if (tp > 1) {
-            actual_pages = std::min(req_pages, std::max(256, max_fit_pages));
-            if (const char* e = std::getenv("NC_KV_POOL_PAGES")) {
-                int v = std::atoi(e);
-                if (v > 0) actual_pages = v;
+            // Ranks may have slightly different weight footprints (e.g. Vision placed on rank 1), so the
+            // safe page capacity is the MINIMUM of each rank's budget-derived fit. Exchange it so every
+            // rank allocates the exact same pool size and an over-sized NC_KV_POOL_PAGES can never OOM one rank.
+            int local_fit   = std::max(256, max_fit_pages);
+            int cluster_fit = local_fit;
+            if (tp == 2) {
+                float* d_send = nullptr;
+                float* d_recv = nullptr;
+                NC_CUDA_CHECK(cudaMalloc(&d_send, sizeof(float) * static_cast<size_t>(tp)));
+                NC_CUDA_CHECK(cudaMalloc(&d_recv, sizeof(float) * static_cast<size_t>(tp)));
+                float local_f = static_cast<float>(local_fit);
+                NC_CUDA_CHECK(cudaMemcpy(d_send, &local_f, sizeof(float), cudaMemcpyHostToDevice));
+                tp_.allgather_f32(d_send, d_recv, 1, main_stream_);
+                NC_CUDA_CHECK(cudaStreamSynchronize(main_stream_));
+                float h_fit[2] = {0.0f, 0.0f};
+                NC_CUDA_CHECK(cudaMemcpy(h_fit, d_recv, sizeof(float) * static_cast<size_t>(tp), cudaMemcpyDeviceToHost));
+                cluster_fit = local_fit;
+                for (int i = 0; i < tp; ++i) cluster_fit = std::min(cluster_fit, static_cast<int>(h_fit[i]));
+                cudaFree(d_send);
+                cudaFree(d_recv);
+            }
+            const char* ep = std::getenv("NC_KV_POOL_PAGES");
+            int v = (ep != nullptr) ? std::atoi(ep) : 0;
+            if (v > 0) {
+                if (v > cluster_fit) {
+                    std::printf("[state] NC_KV_POOL_PAGES=%d exceeds TP safe fit %d; clamping to %d.\n",
+                                v, cluster_fit, std::max(256, cluster_fit));
+                    std::fflush(stdout);
+                }
+                actual_pages = std::min(v, std::max(256, cluster_fit));
             } else {
-                actual_pages = 8192; // Identical 2M-token paged KV pool (16.8 GiB) across all 4 Sparks!
+                actual_pages = std::min(8192, std::max(256, cluster_fit));
+            }
+            if (static_cast<int>(actual_pages) != req_pages && v > 0) {
+                std::printf("[state] Requested %d KV pages, allocating %d pages on TP=%d.\n",
+                            req_pages, actual_pages, tp);
+                std::fflush(stdout);
             }
         }
 
@@ -968,15 +999,18 @@ bool NemoChonkEngine::init(const RuntimeConfig& rt) {
 
     // Model-profile-aware optimization dispatch:
     //   - Nano-95B (TP=1): keeps its exact untouched Track A SM120/SM121 fast paths + CUDA graphs.
-    //   - Flash-422B (TP>1): activates Flash TP=4 bare-metal patches (direct CX7 RDMA, L2 prefetch,
+    //   - Flash-422B (TP>1): activates Flash TP=4/TP=2 bare-metal patches (direct CX7 RDMA, L2 prefetch,
     //     Shortcut-MoE coalesced AR, fused AR+WideResidual, Flash-geometry TC prefill, TP-sharded LM head,
     //     4-rank CUDA graphs, and native Blackwell Track B MXFP8 + QMMA.SF.16832 prefill!).
+    //   - Nano-95B (TP=2): same TP transport/RDMA collectives, sharded LM head, sharded MoE/MTP linear and
+    //     distributed verify, but WITHOUT the Flash-only CUDA graph emitters / TC prefill kernels.
     auto env_bool = [](const char* name, bool def) -> bool {
         if (const char* e = std::getenv(name)) return std::atoi(e) != 0;
         return def;
     };
     const bool is_nano_tp1  = (rt.tp_world == 1 && weights_.cfg.is_nano());
     const bool is_flash_tp  = (rt.tp_world > 1  && weights_.cfg.is_flash());
+    const bool is_nano_tp   = (rt.tp_world > 1  && weights_.cfg.is_nano());
 
     // Prefill Track B controls: OFF by default for BOTH Nano & Flash (100% strictly lossless Track A BF16!).
     // Opt-in via NC_DENSE_PREFILL_MX8=15 / NC_MOE_PREFILL_QMMA=1 when MXFP8-activation prefill is desired.
@@ -1025,16 +1059,11 @@ bool NemoChonkEngine::init(const RuntimeConfig& rt) {
         ((static_cast<uint32_t>(weights_.rt.trunk_quant) & 0x7u) << 15) |
         ((static_cast<uint32_t>(weights_.rt.lm_head_quant) & 0x7u) << 18));
 
-    if (is_flash_tp) {
+    if (is_flash_tp || is_nano_tp) {
         weights_.rt.enable_rdma_mesh        = tp_.rdma_active();
         weights_.rt.enable_coalesced_moe_ar = env_bool("NC_COALESCE_MOE_AR", true) && tp_.rdma_active();
         weights_.rt.enable_fused_ar_wide    = env_bool("NC_FUSED_AR_WIDE", true)   && tp_.rdma_active();
-        weights_.rt.enable_flash_tc_prefill = env_bool("NC_FLASH_TC_PREFILL", true);
         weights_.rt.enable_sharded_lm_head  = (weights_.lm_head.N > 0 && weights_.lm_head.N < weights_.cfg.vocab_size) && tp_.rdma_active();
-        tp4_trunk_graph_enabled_ = env_bool("NC_TP4_CUDA_GRAPHS", true) &&
-            tp_.rdma_active() && weights_.rt.enable_fused_ar_wide && weights_.rt.enable_coalesced_moe_ar;
-        tp4_mtp_graph_enabled_ = env_bool("NC_TP4_MTP_GRAPHS", true) &&
-            tp4_trunk_graph_enabled_ && weights_.rt.enable_sharded_lm_head;
         enable_sharded_moe_up_ = env_bool("NC_SHARD_MOE_UP", true) &&
             tp_.rdma_active() && weights_.rt.enable_fused_ar_wide &&
             ((weights_.cfg.dim % (rt.tp_world * 8)) == 0);
@@ -1046,7 +1075,7 @@ bool NemoChonkEngine::init(const RuntimeConfig& rt) {
             tp_.rdma_active() && ((weights_.cfg.dim % (rt.tp_world * 8)) == 0);
         enable_dist_stoch_verify_ = env_bool("NC_DIST_STOCH_VERIFY", true) &&
             tp_.rdma_active() && weights_.rt.enable_sharded_lm_head;
-        int pf_kb = 1536;
+        int pf_kb = is_flash_tp ? 1536 : 0;
         if (const char* e = std::getenv("NC_RDMA_L2PF_KB")) pf_kb = std::max(0, std::atoi(e));
         rdma_l2pf_bytes_ = tp_.rdma_active() ? static_cast<uint32_t>(pf_kb * 1024) : 0u;
         const bool is_fitq2_tp24_pf = (weights_.lm_head.mode == WeightQuantMode::FITQ2) && (rt.tp_world == 2 || rt.tp_world == 4) && tp_.rdma_active();
@@ -1054,11 +1083,23 @@ bool NemoChonkEngine::init(const RuntimeConfig& rt) {
         pf_plan_kib_  = 4096;
         if (const char* e = std::getenv("NC_PF_CTAS")) pf_plan_ctas_ = std::max(0, std::atoi(e));
         if (const char* e = std::getenv("NC_PF_KB"))   pf_plan_kib_  = static_cast<uint32_t>(std::max(0, std::atoi(e)));
-        if (rt.tp_world == 4) {
-            const char* e = std::getenv("NC_TP_SPIN");
-            g_tp_recv_spin = e ? std::atoi(e) : 1;
+        if (is_flash_tp) {
+            weights_.rt.enable_flash_tc_prefill = env_bool("NC_FLASH_TC_PREFILL", true);
+            tp4_trunk_graph_enabled_ = env_bool("NC_TP4_CUDA_GRAPHS", true) &&
+                tp_.rdma_active() && weights_.rt.enable_fused_ar_wide && weights_.rt.enable_coalesced_moe_ar;
+            tp4_mtp_graph_enabled_ = env_bool("NC_TP4_MTP_GRAPHS", true) &&
+                tp4_trunk_graph_enabled_ && weights_.rt.enable_sharded_lm_head;
+            if (rt.tp_world == 4) {
+                const char* e = std::getenv("NC_TP_SPIN");
+                g_tp_recv_spin = e ? std::atoi(e) : 1;
+            }
+        } else {
+            // Nano TP=2: transport + generic TP fast paths ON; Flash-specific TC prefill & TP4 graph emitters OFF.
+            weights_.rt.enable_flash_tc_prefill = false;
+            tp4_trunk_graph_enabled_ = false;
+            tp4_mtp_graph_enabled_ = false;
         }
-        std::printf("[engine] Model Profile: %s (TP=%d, rank=%d) | Flash patches: rdma_mesh=%d, l2pf=%uKiB, coalesce_moe_ar=%d, "
+        std::printf("[engine] Model Profile: %s (TP=%d, rank=%d) | TP patches: rdma_mesh=%d, l2pf=%uKiB, coalesce_moe_ar=%d, "
                     "fused_ar_wide=%d, shard_moe_up=%d, shard_moe_pre=%d, shard_mtp=%d, dist_stoch=%d, flash_tc_prefill=%d, mx8=0x%x, qmma=%d, "
                     "sharded_lm_head=%d (%d rows/rank), tp4_graphs=%d, tp4_mtp_graphs=%d\n",
                     weights_.cfg.profile_name(), rt.tp_world, rt.tp_rank,
@@ -1087,10 +1128,12 @@ bool NemoChonkEngine::init(const RuntimeConfig& rt) {
         tp4_mtp_graph_enabled_              = false;
         enable_sharded_moe_up_              = false;
         enable_sharded_moe_pre_             = false;
+        enable_sharded_mtp_linear_          = false;
         enable_dist_stoch_verify_           = false;
         rdma_l2pf_bytes_                    = 0u;
-        std::printf("[engine] Model Profile: %s (TP=%d) | Nano TP=1 fast paths active.\n",
-                    weights_.cfg.profile_name(), rt.tp_world);
+        std::printf("[engine] Model Profile: %s (TP=%d) | %s fast paths active.\n",
+                    weights_.cfg.profile_name(), rt.tp_world,
+                    is_nano_tp1 ? "Nano TP=1" : "TP=1");
         std::fflush(stdout);
     }
 
@@ -1648,7 +1691,7 @@ void NemoChonkEngine::run_gdp_layer(
             return e ? (std::atoi(e) != 0) : true;
         }();
         const bool can_wy_fused =
-            (n_heads_loc == 24) ||
+            (n_heads_loc == 24) || (n_heads_loc == 12) ||
             (weights_.rt.enable_flash_tc_prefill && (n_heads_loc == 10 || n_heads_loc == 20));
         if (can_wy_fused && env_fuse_conv_wy && T >= 32) {
             launch_gdp_fused_conv_wy(
@@ -1809,8 +1852,9 @@ void NemoChonkEngine::run_sparse_mqa_layer(
     }();
 
     const bool is_fitq2_tp2_dsa = (tp_.world() == 2) && (smqa.idx_wq_b.mode == WeightQuantMode::FITQ2);
+    const bool is_nano_tp2_dsa  = (tp_.world() == 2) && weights_.cfg.is_nano();
     const bool use_dsa_sp =
-        env_v7_dsa_sp && tp_.active() && tp_.rdma_active() && (tp_.world() == 4 || is_fitq2_tp2_dsa) &&
+        env_v7_dsa_sp && tp_.active() && tp_.rdma_active() && (tp_.world() == 4 || is_fitq2_tp2_dsa || is_nano_tp2_dsa) &&
         (rdma_stream_ != nullptr) && (dsa_local_ready_ev_ != nullptr) && (dsa_ag_done_ev_ != nullptr) &&
         (T_long >= env_v7_dsa_sp_min_long) && (dsa_h == 4 || dsa_h == 8) && (s_dsa_persist != 0) &&
         (dsa_topk == 2048);

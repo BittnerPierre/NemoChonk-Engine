@@ -2737,15 +2737,18 @@ struct GdpWyWorkspaceV4 {
             cudaFuncSetAttribute(gdp_wy_prep_chunk16_fused_conv_kernel<24>,    cudaFuncAttributePreferredSharedMemoryCarveout, 100);
             cudaFuncSetAttribute(gdp_wy_prep_chunk16_fused_conv_kernel<10>,    cudaFuncAttributePreferredSharedMemoryCarveout, 100);
             cudaFuncSetAttribute(gdp_wy_prep_chunk16_fused_conv_kernel<20>,    cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+            cudaFuncSetAttribute(gdp_wy_prep_chunk16_fused_conv_kernel<12>,    cudaFuncAttributePreferredSharedMemoryCarveout, 100);
             cudaFuncSetAttribute(gdp_wy_prep_chunk16_fused_conv_v2_kernel<20>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
             cudaFuncSetAttribute(gdp_wy_prep_chunk16_fused_conv_v2_opt_kernel<20>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
             cudaFuncSetAttribute(gdp_wy_prep_chunk16_fused_conv_v2_kernel<10>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
             cudaFuncSetAttribute(gdp_wy_prep_chunk16_fused_conv_v2_opt_kernel<10>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+            cudaFuncSetAttribute(gdp_wy_prep_chunk16_fused_conv_v2_opt_kernel<12>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
             cudaFuncSetAttribute(gdp_wy_scan_chunk16_kernel,                  cudaFuncAttributePreferredSharedMemoryCarveout, 100);
             cudaFuncSetAttribute(gdp_wy_scan_chunk16_8w_kernel<0, 24>,        cudaFuncAttributePreferredSharedMemoryCarveout, 100);
             cudaFuncSetAttribute(gdp_wy_scan_chunk16_8w_kernel<1, 24>,        cudaFuncAttributePreferredSharedMemoryCarveout, 100);
             cudaFuncSetAttribute(gdp_wy_scan_chunk16_8w_kernel<1, 10>,        cudaFuncAttributePreferredSharedMemoryCarveout, 100);
             cudaFuncSetAttribute(gdp_wy_scan_chunk16_8w_kernel<1, 20>,        cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+            cudaFuncSetAttribute(gdp_wy_scan_chunk16_8w_kernel<1, 12>,        cudaFuncAttributePreferredSharedMemoryCarveout, 100);
         }
     }
 };
@@ -2917,6 +2920,20 @@ void launch_gdp_fused_conv_wy(
                     db_sub, A_log, dt_bias, p_W, p_K, p_U, p_Q, p_M, p_g, t_macro, n_chunks, decay_lower_bound);
             }
             gdp_wy_scan_chunk16_8w_kernel<1, 20><<<dim3(20, 4), 256, 0, stream>>>(
+                p_W, p_K, p_U, p_Q, p_M, p_g, ssm_state, out_sub, t_macro, n_chunks);
+        } else if (n_heads == 12) {
+            // Nano-95B TP=2: 12 local GDP heads (24/2). Same fused conv + WY + 8-warp scan as TP=1 (24 heads),
+            // with the generic template instantiated for 12 heads (bit-exact vs the unfused conv+Householder fallback).
+            if (use_prep_v2_opt) {
+                gdp_wy_prep_chunk16_fused_conv_v2_opt_kernel<12><<<dim3(n_chunks, 12), 256, 0, stream>>>(
+                    qkv_in, in_row_stride, conv_w, conv_state, t_off,
+                    db_sub, A_log, dt_bias, p_W, p_K, p_U, p_Q, p_M, p_g, t_macro, n_chunks, decay_lower_bound);
+            } else {
+                gdp_wy_prep_chunk16_fused_conv_kernel<12><<<dim3(n_chunks, 12), 128, 0, stream>>>(
+                    qkv_in, in_row_stride, conv_w, conv_state, t_off,
+                    db_sub, A_log, dt_bias, p_W, p_K, p_U, p_Q, p_M, p_g, t_macro, n_chunks, decay_lower_bound);
+            }
+            gdp_wy_scan_chunk16_8w_kernel<1, 12><<<dim3(12, 4), 256, 0, stream>>>(
                 p_W, p_K, p_U, p_Q, p_M, p_g, ssm_state, out_sub, t_macro, n_chunks);
         } else if (n_heads == 24) {
             gdp_wy_prep_chunk16_fused_conv_kernel<24><<<dim3(n_chunks, 24), 128, 0, stream>>>(

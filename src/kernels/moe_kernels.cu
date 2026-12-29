@@ -616,6 +616,10 @@ __global__ void moe_dedup_small_batch_kernel(
 // Zero-Sync Deduplicated W1 + Clamped Squared-ReLU for T = 2..32:
 //   - Reads & decodes w1_data ONCE per unique expert regardless of cnt (1..32)!
 //   - Preserves 24 KiB SMEM (4 CTAs/SM!) via m_base += 16 tiling for rare cnt > 16 experts!
+// SINGLE_PASS_K is a template parameter rather than a runtime branch so the Nano
+// (latent_dim <= 1024) instantiation does not pay the 2-pass register budget and
+// stays at 48 regs/thread (4 CTAs/SM).
+template <bool SINGLE_PASS_K>
 __global__ void moe_grouped_mxfp4_w1_dedup_kernel(
     const __nv_bfloat16* __restrict__ x_latent,   // [T, 768]
     const int32_t* __restrict__ d_num_uniq,       // [1]
@@ -645,21 +649,23 @@ __global__ void moe_grouped_mxfp4_w1_dedup_kernel(
     // Support both Nano (latent_dim=768, 24 blks <= 32: register-cached fast path)
     // and Flash (latent_dim=1536, 48 blks: 2-pass K loop with M_CHUNK=8 so SMEM stays <= 24 KiB)!
     int num_blocks_k = latent_dim >> 5;
-    const bool single_pass_k = (num_blocks_k <= 32);
-    const int m_chunk = single_pass_k ? 16 : 8;
+    constexpr bool single_pass_k = SINGLE_PASS_K;
+    constexpr int m_chunk = single_pass_k ? 16 : 8;
 
     __half2 wf_h2[16];
     float sc = 0.0f;
     const int64_t row_idx = static_cast<int64_t>(expert_id) * hidden_dim + n;
     const uint4* w_ptr = reinterpret_cast<const uint4*>(w1_data + row_idx * (latent_dim >> 1));
     const uint8_t* s_ptr = w1_scale + row_idx * num_blocks_k;
-    if (single_pass_k && n < hidden_dim && lane < num_blocks_k) {
-        uint4 wv = ld_cs_u4(w_ptr + lane);
-        sc = ue8m0_to_float(ld_cs_u8(s_ptr + lane));
-        const uint8_t* wb = reinterpret_cast<const uint8_t*>(&wv);
-        #pragma unroll
-        for (int j = 0; j < 16; ++j) {
-            wf_h2[j] = decode_fp4x2_h2_hw(wb[j]);
+    if constexpr (single_pass_k) {
+        if (n < hidden_dim && lane < num_blocks_k) {
+            uint4 wv = ld_cs_u4(w_ptr + lane);
+            sc = ue8m0_to_float(ld_cs_u8(s_ptr + lane));
+            const uint8_t* wb = reinterpret_cast<const uint8_t*>(&wv);
+            #pragma unroll
+            for (int j = 0; j < 16; ++j) {
+                wf_h2[j] = decode_fp4x2_h2_hw(wb[j]);
+            }
         }
     }
 
@@ -684,7 +690,7 @@ __global__ void moe_grouped_mxfp4_w1_dedup_kernel(
         __syncthreads();
 
         if (n < hidden_dim) {
-            if (single_pass_k) {
+            if constexpr (single_pass_k) {
                 for (int m = 0; m < m_tile; ++m) {
                     float acc = 0.0f;
                     if (lane < num_blocks_k) {
@@ -5056,9 +5062,12 @@ void launch_moe_mxfp4_latent(
         } else {
             constexpr int WARPS_W1 = 8;
             dim3 grid_w1((experts.hidden_dim + WARPS_W1 - 1) / WARPS_W1, total_slots);
-            const int m_chunk_w1 = (experts.latent_dim <= 1024) ? 16 : 8;
+            const bool single_pass_k = (experts.latent_dim <= 1024);
+            const int m_chunk_w1 = single_pass_k ? 16 : 8;
             size_t smem_w1 = static_cast<size_t>(std::min(T, m_chunk_w1)) * experts.latent_dim * sizeof(__nv_bfloat16);
-            moe_grouped_mxfp4_w1_dedup_kernel<<<grid_w1, WARPS_W1 * 32, smem_w1, stream>>>(
+            auto* w1_kernel = single_pass_k ? moe_grouped_mxfp4_w1_dedup_kernel<true>
+                                            : moe_grouped_mxfp4_w1_dedup_kernel<false>;
+            w1_kernel<<<grid_w1, WARPS_W1 * 32, smem_w1, stream>>>(
                 x_latent, g_dedup.d_num_uniq, g_dedup.d_ids, g_dedup.d_offs, g_dedup.d_cnts,
                 gtok, experts.w1_data, experts.w1_scale, inter_scratch,
                 experts.hidden_dim, experts.latent_dim, clamp_scale, 1.0f / clamp_scale,

@@ -131,15 +131,17 @@ def find_ring(ranks, edge_map):
 def emit_mesh(nodes, default, ranks, edge_map):
     print("topo mesh")
     for r in ranks:
-        used = set()
-        for (a, b), links in edge_map.items():
-            if r != a and r != b:
+        # Preserve ALL HCAs whose IPv4 subnet matches any other rank (including
+        # dual-rail switched clusters where two CX7 ports share one /24 subnet).
+        peer_nets = set()
+        for other in ranks:
+            if other == r:
                 continue
-            for _, left, right in links:
-                used.add(id(left if r == a else right))
+            for entry in nodes.get(other, []):
+                peer_nets.add(entry[2].network)
         hcas, gids = [], set()
         for entry in nodes.get(r, []):
-            if id(entry) in used:
+            if entry[2].network in peer_nets:
                 if entry[1] not in hcas:
                     hcas.append(entry[1])
                 if entry[3]:
@@ -147,12 +149,12 @@ def emit_mesh(nodes, default, ranks, edge_map):
         gid = next(iter(gids)) if len(gids) == 1 else "-"
         print("rank", r, default.get(r, "-"), ",".join(hcas) or "-", gid)
 
+    r0_nets = {entry[2].network for entry in nodes.get(0, [])}
     for other in ranks:
         if other == 0:
             continue
-        links = edge_map.get((0, other), [])
-        if links:
-            ips = [right[2].ip for _, _, right in links]
+        ips = [entry[2].ip for entry in nodes.get(other, []) if entry[2].network in r0_nets]
+        if ips:
             print("peer", other, min(ips))
 
 

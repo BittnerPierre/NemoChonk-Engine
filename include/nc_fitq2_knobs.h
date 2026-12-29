@@ -12,9 +12,6 @@ namespace nc {
 // Split-K decode dispatch selector.
 // Mirrors the host-side behavior of choose_decode_n128_split_k in
 // src/kernels/fitq_kernels.cu (n_blk = N/128, n_kb = K/128).
-//
-// For M > 8, n_blk in [17, 32] uses sk=2 instead of sk=3 to cut partial-buffer
-// and atomic arrival traffic. M <= 8 and all guards/max_sk caps remain unchanged.
 // ---------------------------------------------------------------------------
 inline int choose_decode_n128_split_k(int N, int K, int M) {
     const int n_blk = N >> 7;
@@ -29,7 +26,7 @@ inline int choose_decode_n128_split_k(int N, int K, int M) {
     } else {
         if (n_blk <= 8)        target_sk = 6;
         else if (n_blk <= 16)  target_sk = 4;
-        else if (n_blk <= 32)  target_sk = 2; // was sk=3
+        else if (n_blk <= 32)  target_sk = 3;
         else if (n_blk <= 48)  target_sk = 2;
         else                   target_sk = 1;
     }

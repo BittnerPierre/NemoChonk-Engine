@@ -218,10 +218,16 @@ ensure_pca_sidecar() {
   local candidate
   for candidate in "${candidates[@]}"; do
     [[ -f "${candidate}" ]] || continue
-    if [[ "${candidate}" != "${dest}" ]]; then
-      log "Copying PCA sidecar from ${candidate} -> ${dest}"
-      cp -n "${candidate}" "${dest}" || true
+    # If the sidecar already lives inside MODEL_DIR, use it directly without copying
+    # (works on read-only model mounts and avoids duplicating ~68 MiB).
+    if [[ "${candidate}" == "${model_dir}/"* ]]; then
+      PCA_SIDECAR="${candidate}"
+      export PCA_SIDECAR
+      log "Using PCA sidecar ${PCA_SIDECAR}"
+      return 0
     fi
+    log "Copying PCA sidecar from ${candidate} -> ${dest}"
+    cp -n "${candidate}" "${dest}" || true
     if [[ -f "${dest}" ]]; then
       PCA_SIDECAR="${dest}"
       export PCA_SIDECAR
@@ -229,7 +235,7 @@ ensure_pca_sidecar() {
       return 0
     fi
   done
-  if [[ "${FITQ}" != "1" && -f "${ROOT}/scripts/build_pca_head.py" ]]; then
+  if [[ -f "${ROOT}/scripts/build_pca_head.py" ]]; then
     log "Building PCA-256 MTP draft head sidecar -> ${dest}..."
     "${PY_BIN}" "${ROOT}/scripts/build_pca_head.py" \
       --model-dir "${MODEL_DIR}" --out "${dest}" --rank 256 || warn "PCA sidecar build failed; continuing without it."
@@ -238,7 +244,7 @@ ensure_pca_sidecar() {
       export PCA_SIDECAR
     fi
   else
-    warn "PCA sidecar missing at ${dest} (also checked ${MODEL_DIR}/nc_pca256_cov.bin). Published FITQ Hub packs do not ship this file, and FITQ shards have no dense output.weight to build it from. Continuing without the draft shortlist (set SKIP_PCA=1 to silence)."
+    warn "PCA sidecar missing at ${dest} (also checked ${model_dir}/nc_pca256_cov.bin). Continuing without the draft shortlist (set SKIP_PCA=1 to silence)."
   fi
 }
 
@@ -384,7 +390,9 @@ COMMON_ENGINE_ARGS=(
   --mtp "${MTP_STEPS}"
   --max-batch "${MAX_BATCH:-8192}"
 )
-if [[ "${MTP_STEPS}" -gt 0 && "${SKIP_PCA}" != "1" && -f "${PCA_SIDECAR}" ]]; then
+# Only pre-attach --pca-sidecar if the file already lives inside MODEL_DIR (mounted at /model);
+# otherwise ensure_pca_sidecar() will locate/copy/build it into MODEL_DIR and attach the flag.
+if [[ "${MTP_STEPS}" -gt 0 && "${SKIP_PCA}" != "1" && -f "${PCA_SIDECAR}" && "${PCA_SIDECAR}" == "${MODEL_DIR%/}/"* ]]; then
   COMMON_ENGINE_ARGS+=(--pca-sidecar "${MODEL_MOUNT}/$(basename "${PCA_SIDECAR}")")
 fi
 
@@ -529,7 +537,7 @@ print_banner
 # 1. Auto-download checkpoint (and PCA sidecar) if missing
 ensure_model_downloaded
 ensure_pca_sidecar
-if [[ "${MTP_STEPS}" -gt 0 && "${SKIP_PCA}" != "1" && -f "${PCA_SIDECAR}" ]]; then
+if [[ "${MTP_STEPS}" -gt 0 && "${SKIP_PCA}" != "1" && -f "${PCA_SIDECAR}" && "${PCA_SIDECAR}" == "${MODEL_DIR%/}/"* ]]; then
   _has_pca=0
   for _arg in "${COMMON_ENGINE_ARGS[@]}"; do
     [[ "${_arg}" == "--pca-sidecar" ]] && _has_pca=1

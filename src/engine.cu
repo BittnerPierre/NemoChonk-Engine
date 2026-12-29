@@ -913,25 +913,32 @@ bool NemoChonkEngine::init(const RuntimeConfig& rt) {
         // Ensure all TP ranks allocate the EXACT same page_capacity!
         if (tp > 1) {
             // Ranks may have slightly different weight footprints (e.g. Vision placed on rank 1), so the
-            // safe page capacity is the MINIMUM of each rank's budget-derived fit. Exchange it so every
-            // rank allocates the exact same pool size and an over-sized NC_KV_POOL_PAGES can never OOM one rank.
-            int local_fit   = std::max(256, max_fit_pages);
-            int cluster_fit = local_fit;
-            if (tp == 2) {
-                float* d_send = nullptr;
-                float* d_recv = nullptr;
-                NC_CUDA_CHECK(cudaMalloc(&d_send, sizeof(float) * static_cast<size_t>(tp)));
-                NC_CUDA_CHECK(cudaMalloc(&d_recv, sizeof(float) * static_cast<size_t>(tp)));
-                float local_f = static_cast<float>(local_fit);
-                NC_CUDA_CHECK(cudaMemcpy(d_send, &local_f, sizeof(float), cudaMemcpyHostToDevice));
-                tp_.allgather_f32(d_send, d_recv, 1, main_stream_);
-                NC_CUDA_CHECK(cudaStreamSynchronize(main_stream_));
-                float h_fit[2] = {0.0f, 0.0f};
-                NC_CUDA_CHECK(cudaMemcpy(h_fit, d_recv, sizeof(float) * static_cast<size_t>(tp), cudaMemcpyDeviceToHost));
-                cluster_fit = local_fit;
-                for (int i = 0; i < tp; ++i) cluster_fit = std::min(cluster_fit, static_cast<int>(h_fit[i]));
-                cudaFree(d_send);
-                cudaFree(d_recv);
+            // safe page capacity is the MINIMUM of each rank's budget-derived fit. Exchange over TCP so
+            // it works identically for TP=2, TP=4, and switchless RDMA-only ring mode (no NCCL required).
+            int32_t local_fit   = std::max(256, max_fit_pages);
+            int32_t cluster_fit = local_fit;
+            if (tp_.is_master()) {
+                for (int r = 1; r < tp; ++r) {
+                    int32_t peer_fit = local_fit;
+                    if (!tp_.recv_from_worker(r, &peer_fit, sizeof(peer_fit))) {
+                        std::fprintf(stderr, "[state] Failed to receive KV page fit from rank %d\n", r);
+                        return false;
+                    }
+                    cluster_fit = std::min(cluster_fit, peer_fit);
+                }
+                for (int r = 1; r < tp; ++r) {
+                    if (!tp_.send_to_worker(r, &cluster_fit, sizeof(cluster_fit))) {
+                        std::fprintf(stderr, "[state] Failed to send cluster KV page fit to rank %d\n", r);
+                        return false;
+                    }
+                }
+            } else {
+                if (!tp_.send_to_master(&local_fit, sizeof(local_fit)) ||
+                    !tp_.recv_from_master(&cluster_fit, sizeof(cluster_fit))) {
+                    std::fprintf(stderr, "[state] Failed to exchange KV page fit with master on rank %d\n",
+                                 rt.tp_rank);
+                    return false;
+                }
             }
             const char* ep = std::getenv("NC_KV_POOL_PAGES");
             int v = (ep != nullptr) ? std::atoi(ep) : 0;
@@ -1473,11 +1480,17 @@ void NemoChonkEngine::prepare_prefill_dense_weights() {
                 if (blk.spec.ffn == FfnType::MOE && blk.moe.shared_w1_full.fitq_optc_shadow != nullptr) {
                     shared_w1_pre_bytes += static_cast<size_t>(blk.moe.shared_w1.N) * static_cast<size_t>(blk.moe.shared_w1.K);
                 }
-                if (blk.spec.mixer == MixerType::GDP && blk.gdp.wo_full.data != nullptr) {
-                    const size_t w_words = (blk.gdp.wo_full.fitq_code == FitqCode::FQ6) ? 48ULL :
-                                           ((blk.gdp.wo_full.fitq_code == FitqCode::FQ5) ? 40ULL : 28ULL);
-                    gdp_wo_full_pre_bytes += static_cast<size_t>(blk.gdp.wo_full.N / 16) *
-                                             static_cast<size_t>(blk.gdp.wo_full.K / 16) * w_words * 4ULL;
+                if (blk.spec.mixer == MixerType::GDP &&
+                    (blk.gdp.wo_full.data != nullptr || blk.gdp.wo_full.fitq_optc_shadow != nullptr)) {
+                    if (blk.gdp.wo_full.fitq_optc_shadow != nullptr) {
+                        gdp_wo_full_pre_bytes += static_cast<size_t>(blk.gdp.wo_full.N) *
+                                                 static_cast<size_t>(blk.gdp.wo_full.K);
+                    } else {
+                        const size_t w_words = (blk.gdp.wo_full.fitq_code == FitqCode::FQ6) ? 48ULL :
+                                               ((blk.gdp.wo_full.fitq_code == FitqCode::FQ5) ? 40ULL : 28ULL);
+                        gdp_wo_full_pre_bytes += static_cast<size_t>(blk.gdp.wo_full.N / 16) *
+                                                 static_cast<size_t>(blk.gdp.wo_full.K / 16) * w_words * 4ULL;
+                    }
                 }
             }
             size_t sym_cap_base = 1200ULL * 1024 * 1024; // 1.17 GiB default cap
@@ -1505,9 +1518,12 @@ void NemoChonkEngine::prepare_prefill_dense_weights() {
             for (auto& blk : weights_.blocks)
                 if (blk.spec.ffn == FfnType::DENSE) { optc_cands.push_back(&blk.dense_ffn.w1); optc_cands.push_back(&blk.dense_ffn.w2); }
             for (auto& blk : weights_.blocks)
-                if (blk.spec.mixer == MixerType::GDP && blk.gdp.wo_full.data == nullptr) optc_cands.push_back(&blk.gdp.wo);
+                if (blk.spec.mixer == MixerType::GDP &&
+                    blk.gdp.wo_full.data == nullptr && blk.gdp.wo_full.fitq_optc_shadow == nullptr)
+                    optc_cands.push_back(&blk.gdp.wo);
             for (auto& blk : weights_.blocks)
-                if (blk.spec.mixer == MixerType::SPARSE_MQA && blk.smqa.wqkv_full.data == nullptr) {
+                if (blk.spec.mixer == MixerType::SPARSE_MQA &&
+                    blk.smqa.wqkv_full.data == nullptr && blk.smqa.wqkv_full.fitq_optc_shadow == nullptr) {
                     optc_cands.push_back(&blk.smqa.wqkv);
                     optc_cands.push_back(&blk.smqa.wo);
                 }
@@ -6502,7 +6518,8 @@ void NemoChonkEngine::emit_trunk_dev_kernels_flash_tp(
             launch_rdma_fused_allreduce_wide_residual(
                 rdma, scratch_.wide_streams, scratch_.mixer_out, nullptr, nullptr, 0,
                 blk.attn_res.write_logit, blk.attn_res.retention_logit, cfg.wide_max_forget,
-                blk.ffn_res.read_logit, blk.ffn_norm, scratch_.normed_ffn,
+                blk.ffn_res.read_logit, blk.ffn_norm,
+                fuse_dense_a8 ? nullptr : scratch_.normed_ffn,
                 nullptr, nullptr, nullptr,
                 total_rows, cfg.dim, cfg.num_residual_streams, cfg.norm_eps, main_stream_,
                 pf_ffn_ptr, pf_ffn_bytes, false, use_ar_v2 ? &pl_mid : nullptr,
@@ -6551,7 +6568,8 @@ void NemoChonkEngine::emit_trunk_dev_kernels_flash_tp(
                 rdma, scratch_.wide_streams, scratch_.mixer_out, nullptr,
                 nullptr, 0,
                 blk.attn_res.write_logit, blk.attn_res.retention_logit, cfg.wide_max_forget,
-                blk.ffn_res.read_logit, blk.ffn_norm, scratch_.normed_ffn,
+                blk.ffn_res.read_logit, blk.ffn_norm,
+                fuse_shared_a8 ? nullptr : scratch_.normed_ffn,
                 nullptr, nullptr, nullptr,
                 total_rows, cfg.dim, cfg.num_residual_streams, cfg.norm_eps, main_stream_,
                 nullptr, 0u, false, &pl_zero,
@@ -6615,7 +6633,8 @@ void NemoChonkEngine::emit_trunk_dev_kernels_flash_tp(
                 rdma, scratch_.wide_streams, scratch_.mixer_out, nullptr,
                 scratch_.moe_latent_o, cfg.moe_latent_dim,
                 blk.attn_res.write_logit, blk.attn_res.retention_logit, cfg.wide_max_forget,
-                blk.ffn_res.read_logit, blk.ffn_norm, scratch_.normed_ffn,
+                blk.ffn_res.read_logit, blk.ffn_norm,
+                fuse_shared_a8 ? nullptr : scratch_.normed_ffn,
                 nullptr, nullptr, nullptr,
                 total_rows, cfg.dim, cfg.num_residual_streams, cfg.norm_eps, main_stream_,
                 pf_sh_ptr, pf_sh_bytes, false, use_ar_v2 ? &pl_mid : nullptr,
@@ -11164,14 +11183,18 @@ void allocate_multi_stream_depths_v3(
         return e ? (std::atoi(e) != 0) : true;
     }();
     const bool use_fitq2_b58_cal = is_fitq2_tp4 && env_b8_cal && (B >= 5);
-    // Long-context DSA IndexPage scan cost (amortized across R=1..4 when K-reuse is active)
+    // Long-context DSA IndexPage scan cost (amortized across R=1..8 when K-reuse wide DSA is active)
+    static const bool env_decode_dsa_wide = []() {
+        const char* e = std::getenv("NC_DECODE_DSA_WIDE");
+        return e ? (std::atoi(e) != 0) : true;
+    }();
     double dsa_ctx_ms = 0.0;
-    if (is_flash_tp) {
+    if (is_flash_tp && env_decode_dsa_wide) {
         double long_ctx_k = 0.0;
         for (int b = 0; b < B; ++b) {
             if (in[b].cur_pos > 2048) long_ctx_k += static_cast<double>(in[b].cur_pos - 2048) * 1e-3;
         }
-        dsa_ctx_ms = long_ctx_k * 0.008; // ~1584 B/tok across 12 SMQA layers / ~210 GB/s GB10 LPDDR5X
+        dsa_ctx_ms = long_ctx_k * (is_spark ? 0.008 : 0.001); // ~1584 B/tok across 12 SMQA layers / GB10 vs PRO6000 BW
     }
     const double c_dense   = dsa_ctx_ms + (use_fitq2_b58_cal
         ? (21.5 + 0.25 * static_cast<double>(B))
@@ -13450,7 +13473,7 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                     ? sess.forced_ckpt_pos : -1;
                 if (paged_kv_enabled_ && pos < effective_end) {
                     if (!use_balanced_pf) {
-                        cur_len = next_prefill_chunk_len(pos, effective_end, chunk_sz, turn_pos_arg);
+                        cur_len = std::min(cur_len, next_prefill_chunk_len(pos, effective_end, chunk_sz, turn_pos_arg));
                     } else if (turn_pos_arg > pos && pos + cur_len > turn_pos_arg) {
                         cur_len = turn_pos_arg - pos;
                     } else if (pos + cur_len > effective_end) {
@@ -13987,7 +14010,7 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
 
         // Zero active 32 KiB support bitsets + counts ONCE before any draft step (static & graph-safe!)
         if (any_sparse_draft) {
-            int active_props = (B == 1 && is_fitq2_tp2_dec)
+            int active_props = (B == 1 && fitq2_v6_k5_on)
                 ? std::min(scratch_.draft_arena.max_proposals, 5)
                 : (B * Scratchpad::PROP_STRIDE);
             NC_CUDA_CHECK(cudaMemsetAsync(
@@ -14151,7 +14174,7 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
             }();
 
             const int dsa_topk = weights_.cfg.dsa_topk;
-            const int multi_k_cap = is_fitq2_tp2_dec ? 4 : 3;
+            const int multi_k_cap = fitq2_v7_k4_on ? 4 : 3;
             bool any_long = false, any_short = false, ok_multi = true;
             int k_max_m[8] = {1, 1, 1, 1, 1, 1, 1, 1};
             for (int b = 0; b < B; ++b) {

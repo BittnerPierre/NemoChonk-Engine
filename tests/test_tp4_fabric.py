@@ -143,6 +143,26 @@ class FabricPlannerTest(unittest.TestCase):
         self.assertEqual(rows[0], ["0", "mgmt0", "hca0a,hca1a,hca2a", "3"])
         self.assertEqual(rows[3], ["3", "mgmt0", "hca2b,hca4b,hca5b", "3"])
 
+    def test_mesh_dual_rail_single_subnet_keeps_both_hcas(self):
+        # Switched dual-rail cluster where both CX7 ports on every node share one /24 subnet.
+        lines = []
+        for r in range(4):
+            lines += inv(
+                r,
+                [
+                    ("enp1s0f0np0", f"rocep1s0f0", f"10.80.0.{10 + r}/24", "3"),
+                    ("enp1s0f1np1", f"rocep1s0f1", f"10.80.0.{20 + r}/24", "3"),
+                ],
+                mgmt=f"192.168.1.{10 + r}",
+            )
+        plan = run_plan(lines)
+        self.assertEqual(plan["topo"], [["mesh"]])
+        rows = {int(f[0]): f for f in plan["rank"]}
+        for r in range(4):
+            self.assertEqual(rows[r], [str(r), "mgmt0", "rocep1s0f0,rocep1s0f1", "3"])
+        peers = {int(f[0]): f[1] for f in plan["peer"]}
+        self.assertEqual(peers, {1: "10.80.0.11", 2: "10.80.0.12", 3: "10.80.0.13"})
+
     def test_unsupported_disconnected(self):
         lines = []
         for r in range(4):

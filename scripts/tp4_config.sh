@@ -57,7 +57,7 @@ if [[ "${NANO_TP2:-0}" == "1" ]]; then
   _nc_default_repo="mistralai/NemoChonk-Nano-95B-A7B-Preview"
   _nc_default_dir="${HOME}/models/hf/NemoChonk-Nano-95B-A7B-Preview"
   _nc_default_name="NemoChonk-Nano"
-  TP="${TP:-2}"
+  TP=2
   MEM_NEED_GIB="${MEM_NEED_GIB:-96}"
   MODEL_DISK_GIB="${MODEL_DISK_GIB:-75}"
   MODEL_SIZE_LABEL="${MODEL_SIZE_LABEL:-~59 GiB}"

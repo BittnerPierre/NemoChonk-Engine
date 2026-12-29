@@ -18,18 +18,18 @@ int main() {
     };
 
     // Split-K table: TP2 K=5632 shapes (max_sk=22, no cap).
-    expect("sk N2816 M>8 ->2", nc::choose_decode_n128_split_k(2816, 5632, 9), 2);
-    expect("sk N2816 M16 ->2", nc::choose_decode_n128_split_k(2816, 5632, 16), 2);
+    expect("sk N2816 M>8 ->3", nc::choose_decode_n128_split_k(2816, 5632, 9), 3);
+    expect("sk N2816 M16 ->3", nc::choose_decode_n128_split_k(2816, 5632, 16), 3);
     expect("sk N2816 M<=8 ->1", nc::choose_decode_n128_split_k(2816, 5632, 8), 1);
-    expect("sk N3584 M>8 ->2", nc::choose_decode_n128_split_k(3584, 5632, 9), 2);
+    expect("sk N3584 M>8 ->3", nc::choose_decode_n128_split_k(3584, 5632, 9), 3);
     expect("sk N3584 M<=8 ->1", nc::choose_decode_n128_split_k(3584, 5632, 4), 1);
 
     // Boundary n_blk = 16, 17, 32, 33 for both M buckets.
     expect("sk blk16 M>8 ->4", nc::choose_decode_n128_split_k(16 * 128, 5632, 9), 4);
     expect("sk blk16 M<=8 ->2", nc::choose_decode_n128_split_k(16 * 128, 5632, 8), 2);
-    expect("sk blk17 M>8 ->2", nc::choose_decode_n128_split_k(17 * 128, 5632, 9), 2);
+    expect("sk blk17 M>8 ->3", nc::choose_decode_n128_split_k(17 * 128, 5632, 9), 3);
     expect("sk blk17 M<=8 ->1", nc::choose_decode_n128_split_k(17 * 128, 5632, 8), 1);
-    expect("sk blk32 M>8 ->2", nc::choose_decode_n128_split_k(32 * 128, 5632, 9), 2);
+    expect("sk blk32 M>8 ->3", nc::choose_decode_n128_split_k(32 * 128, 5632, 9), 3);
     expect("sk blk32 M<=8 ->1", nc::choose_decode_n128_split_k(32 * 128, 5632, 8), 1);
     expect("sk blk33 M>8 ->2", nc::choose_decode_n128_split_k(33 * 128, 5632, 9), 2);
     expect("sk blk33 M<=8 ->1", nc::choose_decode_n128_split_k(33 * 128, 5632, 8), 1);

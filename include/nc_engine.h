@@ -16,6 +16,7 @@
 #include "nc_tool_choice.h"
 #include "nc_tp.h"
 #include "nc_types.h"
+#include "nc_prefill_chunk.h"
 #include "nc_vision.h"
 
 namespace nc {
@@ -426,8 +427,13 @@ private:
 
     // Round 7 Frontier 1: Dynamic Paged KV + Cross-Slot Global Prefix Pool helpers
     bool ensure_slot_kv_pages(int slot_idx, int needed_tokens, cudaStream_t stream);
-    void cow_slot_last_page_if_shared(int slot_idx, int cur_pos, cudaStream_t stream);
-    bool evict_one_global_prefix();
+    bool cow_slot_last_page_checked(int slot_idx, int cur_pos, cudaStream_t stream,
+                                    int protected_idx = -1, int* out_cow_lp = nullptr);
+    int global_prefix_reclaimable_pages(const PrefixCheckpoint& e) const;
+    std::vector<nc::PrefixEvictCandidate> build_prefix_evict_candidates(int protected_idx = -1) const;
+    void pin_prefix_for_slot(int slot_idx, int prefix_idx);
+    void unpin_prefix_for_slot(int slot_idx, int prefix_idx = -1);
+    bool evict_one_global_prefix(int protected_idx = -1);
     void clear_global_prefix_entry(PrefixCheckpoint& e);
     void publish_global_prefix(int slot_idx, const std::vector<int>& toks,
                                const std::vector<ImageSpanKey>& img_spans,
@@ -445,6 +451,8 @@ private:
     bool paged_kv_enabled_ = false;
     KvPagePool kv_pool_;
     std::vector<PrefixCheckpoint> global_prefixes_;
+    std::vector<int> prefix_pin_counts_;
+    std::vector<int> slot_pinned_prefix_;
     bool mtp_cache_only_graph_enabled_ = true;
     bool tp4_trunk_graph_enabled_      = false;
     bool tp4_mtp_graph_enabled_        = false;

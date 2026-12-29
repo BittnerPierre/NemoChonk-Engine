@@ -203,6 +203,46 @@ static void test_random_prompts() {
     }
 }
 
+static void test_prefix_eviction_and_admission_helpers() {
+    // Cost-weighted eviction ignores protected and zero-reclaim entries under page pressure.
+    std::vector<nc::PrefixEvictCandidate> cands = {
+        {1000, 1, 10, false},  // lowest value/page, unprotected -> victim
+        {1000, 1, 10, true},   // protected -> never evicted
+        {500,  1,  0, false},  // zero reclaimable pages -> skipped under page pressure
+        {4000, 10, 4, false},  // newer and longer -> kept
+    };
+    assert(nc::total_reclaimable_unprotected_pages(cands) == 14);
+    assert(nc::choose_prefix_eviction_victim(cands, true) == 0);
+    // Metadata-slot replacement considers zero-reclaim unprotected entries too.
+    cands[0].is_protected = true;
+    assert(nc::choose_prefix_eviction_victim(cands, false) == 2);
+    // All protected -> -1.
+    for (auto& c : cands) c.is_protected = true;
+    assert(nc::choose_prefix_eviction_victim(cands, true) == -1);
+    assert(nc::choose_prefix_eviction_victim(cands, false) == -1);
+
+    // Head-of-line admission thrash guard.
+    assert(nc::decide_pending_admission(false, 2, 999, 999, 100, 0, 0) ==
+           nc::PendingAdmissionDecision::kAdmit);
+    assert(nc::decide_pending_admission(true, 1, 101, 16, 100, 50, 50) ==
+           nc::PendingAdmissionDecision::kRejectOversized);
+    assert(nc::decide_pending_admission(true, 1, 20, 16, 100, 16, 0) ==
+           nc::PendingAdmissionDecision::kAdmit);
+    assert(nc::decide_pending_admission(true, 1, 20, 16, 100, 4, 8) ==
+           nc::PendingAdmissionDecision::kWaitForCapacity);
+    assert(nc::decide_pending_admission(true, 1, 20, 16, 100, 4, 16) ==
+           nc::PendingAdmissionDecision::kEvictThenAdmit);
+    assert(nc::decide_pending_admission(true, 0, 80, 16, 100, 4, 8) ==
+           nc::PendingAdmissionDecision::kAdmit);
+
+    // Partial page-allocation rollback only releases appended tail.
+    std::vector<uint32_t> pages = {10, 11, 12, 13};
+    std::vector<uint32_t> freed;
+    nc::rollback_page_tail(pages, 2, [&](uint32_t p) { freed.push_back(p); });
+    assert(pages.size() == 2 && pages[0] == 10 && pages[1] == 11);
+    assert(freed.size() == 2 && freed[0] == 13 && freed[1] == 12);
+}
+
 int main() {
     test_turn_position();
     test_shared_system_prompt();
@@ -214,4 +254,5 @@ int main() {
     test_exact_hit();
     test_kv_tokens_stay_within_the_window();
     test_random_prompts();
+    test_prefix_eviction_and_admission_helpers();
 }

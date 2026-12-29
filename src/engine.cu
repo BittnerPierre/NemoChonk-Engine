@@ -100,10 +100,24 @@ void KvPagePool::sync_slot_table(int slot, int from_page, cudaStream_t stream) {
     const auto& sp = slot_pages[slot];
     int total = static_cast<int>(sp.size());
     if (from_page < 0) from_page = 0;
+    uint32_t* tbl = d_page_tables + static_cast<size_t>(slot) * table_stride;
+    if (from_page == 0) {
+        if (total > 0) {
+            NC_CUDA_CHECK(cudaMemcpyAsync(
+                tbl, sp.data(), static_cast<size_t>(total) * sizeof(uint32_t),
+                cudaMemcpyHostToDevice, stream));
+        }
+        if (total < table_stride) {
+            NC_CUDA_CHECK(cudaMemsetAsync(
+                tbl + total, 0, static_cast<size_t>(table_stride - total) * sizeof(uint32_t),
+                stream));
+        }
+        return;
+    }
     if (from_page >= total) return;
     size_t count = static_cast<size_t>(total - from_page);
     NC_CUDA_CHECK(cudaMemcpyAsync(
-        d_page_tables + static_cast<size_t>(slot) * table_stride + from_page,
+        tbl + from_page,
         sp.data() + from_page,
         count * sizeof(uint32_t),
         cudaMemcpyHostToDevice, stream));
@@ -238,6 +252,9 @@ void SequenceState::restore_checkpoint(
     gdp_committed_buf = 0;
     gdp_pending_tau = 0;
     gdp_replay_read_bank = 0;
+    // Hidden bytes are only guaranteed on the rank that saved them; force the next decode path to
+    // broadcast the master's restored hidden rather than assuming rank-1 slot hidden matches.
+    mtp_hidden_synced = false;
     NC_CUDA_CHECK(cudaMemcpyAsync(gdp_conv_state_ptr(), src.gdp_conv_state, conv_bytes, cudaMemcpyDeviceToDevice, stream));
     NC_CUDA_CHECK(cudaMemcpyAsync(gdp_ssm_state_ptr(), src.gdp_ssm_state, ssm_bytes, cudaMemcpyDeviceToDevice, stream));
     if (d_last_hidden_out && src.last_hidden) {
@@ -971,6 +988,8 @@ bool NemoChonkEngine::init(const RuntimeConfig& rt) {
             total_state_all += slots_[s].total_state_bytes;
         }
         global_prefixes_.resize(static_cast<size_t>(global_lru_entries));
+        prefix_pin_counts_.assign(static_cast<size_t>(global_lru_entries), 0);
+        slot_pinned_prefix_.assign(static_cast<size_t>(actual_slots), -1);
         for (auto& gp : global_prefixes_) {
             NC_CUDA_CHECK(cudaMalloc(&gp.gdp_conv_state, conv_bytes));
             NC_CUDA_CHECK(cudaMalloc(&gp.gdp_ssm_state, ssm_bytes));
@@ -5949,7 +5968,9 @@ void NemoChonkEngine::forward_trunk_range(
 
     // Round 23 Bet 5 (Rule 4): On yield boundary, drain rdma_stream_ & moe_stream_ into main_stream_
     // so scheduler's cudaStreamSynchronize(main_stream_) guarantees ALL streams are idle before decode!
-    if (use_seq_prefill && end_block < n_blocks) {
+    // TP=2 uses partial side-stream overlap without use_seq_prefill (TP=4-only); always join
+    // side streams on every TP=2 range exit so decode/scratch reuse cannot overlap stale work.
+    if ((use_seq_prefill && end_block < n_blocks) || (tp_.world() == 2)) {
         if (rdma_stream_ != nullptr) {
             NC_CUDA_CHECK(cudaEventRecord(rdma_done_ev_, rdma_stream_));
             NC_CUDA_CHECK(cudaStreamWaitEvent(main_stream_, rdma_done_ev_, 0));
@@ -10419,37 +10440,60 @@ void NemoChonkEngine::clear_global_prefix_entry(PrefixCheckpoint& e) {
     e.image_spans.clear();
 }
 
-bool NemoChonkEngine::evict_one_global_prefix() {
-    if (!paged_kv_enabled_ || global_prefixes_.empty()) return false;
-    // Prefer evicting the oldest LRU entry that actually frees >= 1 physical page (refcount == 1).
-    // Fallback: evict oldest non-empty entry.
-    int best_reclaim_idx = -1;
-    uint64_t best_reclaim_lru = UINT64_MAX;
-    int oldest_any_idx = -1;
-    uint64_t oldest_any_lru = UINT64_MAX;
-
-    for (int i = 0; i < static_cast<int>(global_prefixes_.size()); ++i) {
-        const auto& e = global_prefixes_[i];
-        if (e.len <= 0) continue;
-        if (e.lru_seq < oldest_any_lru) {
-            oldest_any_lru = e.lru_seq;
-            oldest_any_idx = i;
-        }
-        bool reclaims_any = false;
-        for (uint32_t p : e.pages) {
-            if (p < static_cast<uint32_t>(kv_pool_.page_capacity) && kv_pool_.refcount[p] == 1u) {
-                reclaims_any = true;
-                break;
-            }
-        }
-        if (reclaims_any && e.lru_seq < best_reclaim_lru) {
-            best_reclaim_lru = e.lru_seq;
-            best_reclaim_idx = i;
-        }
+int NemoChonkEngine::global_prefix_reclaimable_pages(const PrefixCheckpoint& e) const {
+    int n = 0;
+    for (uint32_t p : e.pages) {
+        if (p < static_cast<uint32_t>(kv_pool_.page_capacity) && kv_pool_.refcount[p] == 1u) ++n;
     }
-    int victim = (best_reclaim_idx >= 0) ? best_reclaim_idx : oldest_any_idx;
+    return n;
+}
+
+std::vector<nc::PrefixEvictCandidate> NemoChonkEngine::build_prefix_evict_candidates(
+    int protected_idx) const
+{
+    std::vector<nc::PrefixEvictCandidate> cands(global_prefixes_.size());
+    for (int i = 0; i < static_cast<int>(global_prefixes_.size()); ++i) {
+        const auto& e = global_prefixes_[static_cast<size_t>(i)];
+        const bool pinned = (i < static_cast<int>(prefix_pin_counts_.size()) &&
+                             prefix_pin_counts_[static_cast<size_t>(i)] > 0);
+        cands[static_cast<size_t>(i)] = nc::PrefixEvictCandidate{
+            e.len, e.lru_seq, global_prefix_reclaimable_pages(e),
+            pinned || (i == protected_idx)};
+    }
+    return cands;
+}
+
+void NemoChonkEngine::pin_prefix_for_slot(int slot_idx, int prefix_idx) {
+    if (slot_idx < 0 || slot_idx >= static_cast<int>(slot_pinned_prefix_.size())) return;
+    if (prefix_idx < 0 || prefix_idx >= static_cast<int>(prefix_pin_counts_.size())) return;
+    const int prev = slot_pinned_prefix_[static_cast<size_t>(slot_idx)];
+    if (prev == prefix_idx) return;
+    if (prev >= 0 && prev < static_cast<int>(prefix_pin_counts_.size()) &&
+        prefix_pin_counts_[static_cast<size_t>(prev)] > 0) {
+        --prefix_pin_counts_[static_cast<size_t>(prev)];
+    }
+    slot_pinned_prefix_[static_cast<size_t>(slot_idx)] = prefix_idx;
+    ++prefix_pin_counts_[static_cast<size_t>(prefix_idx)];
+}
+
+void NemoChonkEngine::unpin_prefix_for_slot(int slot_idx, int prefix_idx) {
+    if (slot_idx < 0 || slot_idx >= static_cast<int>(slot_pinned_prefix_.size())) return;
+    const int cur = slot_pinned_prefix_[static_cast<size_t>(slot_idx)];
+    if (cur < 0) return;
+    if (prefix_idx >= 0 && cur != prefix_idx) return;
+    if (cur < static_cast<int>(prefix_pin_counts_.size()) &&
+        prefix_pin_counts_[static_cast<size_t>(cur)] > 0) {
+        --prefix_pin_counts_[static_cast<size_t>(cur)];
+    }
+    slot_pinned_prefix_[static_cast<size_t>(slot_idx)] = -1;
+}
+
+bool NemoChonkEngine::evict_one_global_prefix(int protected_idx) {
+    if (!paged_kv_enabled_ || global_prefixes_.empty()) return false;
+    const auto cands = build_prefix_evict_candidates(protected_idx);
+    const int victim = nc::choose_prefix_eviction_victim(cands, /*require_reclaimable_pages=*/true);
     if (victim < 0) return false;
-    clear_global_prefix_entry(global_prefixes_[victim]);
+    clear_global_prefix_entry(global_prefixes_[static_cast<size_t>(victim)]);
     return true;
 }
 
@@ -10496,10 +10540,8 @@ bool NemoChonkEngine::ensure_slot_kv_pages(int slot_idx, int needed_tokens, cuda
         uint32_t phys = kv_pool_.alloc_page();
         if (phys == UINT32_MAX) {
             // give back what this call took: the device table never learns of these pages
-            while (static_cast<int>(sp.size()) > old_pages) {
-                kv_pool_.dec_ref(sp.back());
-                sp.pop_back();
-            }
+            nc::rollback_page_tail(sp, static_cast<size_t>(old_pages),
+                                   [&](uint32_t p) { kv_pool_.dec_ref(p); });
             return false;
         }
         sp.push_back(phys);
@@ -10508,19 +10550,24 @@ bool NemoChonkEngine::ensure_slot_kv_pages(int slot_idx, int needed_tokens, cuda
     return true;
 }
 
-void NemoChonkEngine::cow_slot_last_page_if_shared(int slot_idx, int cur_pos, cudaStream_t stream) {
-    if (!paged_kv_enabled_ || cur_pos <= 0) return;
+bool NemoChonkEngine::cow_slot_last_page_checked(
+    int slot_idx, int cur_pos, cudaStream_t stream, int protected_idx, int* out_cow_lp)
+{
+    if (out_cow_lp) *out_cow_lp = -1;
+    if (!paged_kv_enabled_ || cur_pos <= 0) return true;
+    if (slot_idx < 0 || slot_idx >= static_cast<int>(kv_pool_.slot_pages.size())) return false;
     int last_lp = (cur_pos - 1) / KV_PAGE_TOKENS;
     auto& sp = kv_pool_.slot_pages[slot_idx];
-    if (last_lp < 0 || last_lp >= static_cast<int>(sp.size())) return;
+    if (last_lp < 0 || last_lp >= static_cast<int>(sp.size())) return true;
     uint32_t old_phys = sp[last_lp];
-    if (kv_pool_.refcount[old_phys] <= 1u) return;
+    if (old_phys >= static_cast<uint32_t>(kv_pool_.refcount.size())) return false;
+    if (kv_pool_.refcount[old_phys] <= 1u) return true;
 
     while (kv_pool_.free_list.empty()) {
-        if (!evict_one_global_prefix()) break;
+        if (!evict_one_global_prefix(protected_idx)) return false;
     }
     uint32_t new_phys = kv_pool_.alloc_page();
-    if (new_phys == UINT32_MAX) return;
+    if (new_phys == UINT32_MAX) return false;
     launch_kv_idx_copy_page(kv_pool_.kv_base, kv_pool_.idx_base, kv_pool_.page_capacity,
                             old_phys, new_phys, stream, kv_pool_.num_layers);
     if (tp_.active() && tp_.is_master()) {
@@ -10532,7 +10579,8 @@ void NemoChonkEngine::cow_slot_last_page_if_shared(int slot_idx, int cur_pos, cu
     }
     kv_pool_.dec_ref(old_phys);
     sp[last_lp] = new_phys;
-    tp_sync_slot_table(slot_idx, last_lp, stream);
+    if (out_cow_lp) *out_cow_lp = last_lp;
+    return true;
 }
 
 void NemoChonkEngine::publish_global_prefix(
@@ -10551,32 +10599,63 @@ void NemoChonkEngine::publish_global_prefix(
     const auto& sp = kv_pool_.slot_pages[slot_idx];
     if (static_cast<int>(sp.size()) < need_pages) return;
 
-    // Avoid storing duplicate identical prefix (just refresh LRU timestamp if already present!)
-    for (auto& e : global_prefixes_) {
+    // Avoid storing duplicate identical prefix (just refresh LRU timestamp and pin it!).
+    for (int i = 0; i < static_cast<int>(global_prefixes_.size()); ++i) {
+        auto& e = global_prefixes_[static_cast<size_t>(i)];
         if (e.len == len && e.numeric_mode_tag == prefill_numeric_mode_tag_ &&
             e.mtp_valid == mtp_valid && e.image_spans == img_spans && e.tokens == toks) {
             e.lru_seq = lru_seq;
+            pin_prefix_for_slot(slot_idx, i);
             return;
         }
     }
 
-    // Pick empty entry or oldest LRU entry
+    // Pick an empty unprotected slot; if full, replace the lowest-value unprotected victim only if
+    // the candidate is at least as valuable.
     int target = -1;
-    uint64_t oldest_lru = UINT64_MAX;
     for (int i = 0; i < static_cast<int>(global_prefixes_.size()); ++i) {
-        if (global_prefixes_[i].len <= 0) {
+        const bool pinned = (i < static_cast<int>(prefix_pin_counts_.size()) &&
+                             prefix_pin_counts_[static_cast<size_t>(i)] > 0);
+        if (global_prefixes_[static_cast<size_t>(i)].len <= 0 && !pinned) {
             target = i;
             break;
         }
-        if (global_prefixes_[i].lru_seq < oldest_lru) {
-            oldest_lru = global_prefixes_[i].lru_seq;
-            target = i;
+    }
+    if (target < 0) {
+        const auto cands = build_prefix_evict_candidates();
+        const int victim = nc::choose_prefix_eviction_victim(cands, /*require_reclaimable_pages=*/false);
+        if (victim < 0) return;
+        const auto& v = global_prefixes_[static_cast<size_t>(victim)];
+        const uint64_t now_seq = std::max(lru_seq, v.lru_seq);
+        if (nc::prefix_value_score(len, lru_seq, now_seq) <
+            nc::prefix_value_score(v.len, v.lru_seq, now_seq)) {
+            return;
         }
+        target = victim;
     }
     if (target < 0) return;
 
-    auto& dst = global_prefixes_[target];
+    auto& dst = global_prefixes_[static_cast<size_t>(target)];
     clear_global_prefix_entry(dst);
+
+    // Assign pages and take refs before GPU checkpoint copy/COW so failure rolls back cleanly.
+    dst.pages.assign(sp.begin(), sp.begin() + need_pages);
+    for (uint32_t phys : dst.pages) {
+        kv_pool_.inc_ref(phys);
+    }
+
+    // CRITICAL INVARIANT: If the publishing slot is still going to append tokens (e.g. end of prefill
+    // before decoding, or intermediate chunk boundary), COW-clone its last page NOW so future writes
+    // (including MTP layer at cur_pos - 1!) NEVER mutate the immutable shared prefix entry.
+    if (will_continue_writing) {
+        int cow_lp = -1;
+        if (!cow_slot_last_page_checked(slot_idx, len, stream, target, &cow_lp)) {
+            clear_global_prefix_entry(dst);
+            std::fprintf(stderr, "[prefix] COW failed while publishing len=%d; checkpoint skipped.\n", len);
+            return;
+        }
+        if (cow_lp >= 0) tp_sync_slot_table(slot_idx, cow_lp, stream);
+    }
 
     auto& st = slots_[slot_idx];
     st.save_checkpoint(dst, toks, img_spans, d_last_hidden, mtp_valid,
@@ -10589,17 +10668,7 @@ void NemoChonkEngine::publish_global_prefix(
         tp_.send_cmd(hdr);
     }
     dst.lru_seq = lru_seq;
-    dst.pages.assign(sp.begin(), sp.begin() + need_pages);
-    for (uint32_t phys : dst.pages) {
-        kv_pool_.inc_ref(phys);
-    }
-
-    // CRITICAL INVARIANT: If the publishing slot is still going to append tokens (e.g. end of prefill
-    // before decoding, or intermediate 4K chunk boundary), COW-clone its last page NOW so future writes
-    // (including MTP layer at cur_pos - 1!) NEVER mutate the immutable shared prefix entry!
-    if (will_continue_writing) {
-        cow_slot_last_page_if_shared(slot_idx, len, stream);
-    }
+    pin_prefix_for_slot(slot_idx, target);
 }
 
 void NemoChonkEngine::commit_gdp_spec_snapshot(int accepted_idx, int slot_idx, bool broadcast) {
@@ -12196,6 +12265,7 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
             NC_CUDA_CHECK(cudaStreamSynchronize(main_stream_));
         }
         if (paged_kv_enabled_) {
+            unpin_prefix_for_slot(s);
             kv_pool_.release_slot(s);
         }
         st.last_used_seq = lru_clock++;
@@ -12280,18 +12350,84 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                 }
                 if (any_free < 0) break;
 
-                // In Paged KV mode, verify physical page headroom before admitting a new request
-                // when other sessions are already active (evicting LRU global prefixes as needed!).
+                // Handle empty prompt before paged-KV matching.
+                if (pending_queue_.front().prompt_ids.empty()) {
+                    ConcurrentRequest req = std::move(pending_queue_.front());
+                    pending_queue_.pop_front();
+                    pending_requests_.store(static_cast<int>(pending_queue_.size()), std::memory_order_relaxed);
+                    GenerationStats empty_stats;
+                    if (req.on_done) req.on_done(empty_stats);
+                    continue;
+                }
+
+                // Match the front request against global prefixes BEFORE evicting any pages so a
+                // cached request under memory pressure cannot evict its own matching entry, and skip
+                // eviction entirely when even full unprotected eviction cannot satisfy headroom.
+                std::vector<ImageSpanKey> incoming_spans;
+                int chosen_slot = any_free;
+                int best_slot = -1;
+                int best_len  = 0;
+                int best_lcp  = 0;
+                bool best_use_gen = false;
+                int best_global_idx = -1;
+
                 if (paged_kv_enabled_) {
-                    int n_act_now = 0;
-                    for (int s = 0; s < num_slots; ++s) if (active[s]) n_act_now++;
-                    int front_len = static_cast<int>(pending_queue_.front().prompt_ids.size());
-                    int min_pages = std::min(16, (front_len + KV_PAGE_TOKENS - 1) / KV_PAGE_TOKENS + 2);
-                    if (n_act_now > 0) {
-                        while (kv_pool_.free_page_count() < min_pages) {
-                            if (!evict_one_global_prefix()) break;
+                    const auto& front = pending_queue_.front();
+                    if (!front.images.empty() && has_vision_) {
+                        incoming_spans = compute_image_spans(front.prompt_ids, front.images, vision_cfg_);
+                    }
+                    uint64_t oldest_lru = UINT64_MAX;
+                    for (int s = 0; s < num_slots; ++s) {
+                        if (!active[s] && slots_[s].last_used_seq < oldest_lru) {
+                            oldest_lru = slots_[s].last_used_seq;
+                            chosen_slot = s;
                         }
-                        if (kv_pool_.free_page_count() < min_pages) {
+                    }
+                    const int req_plen = static_cast<int>(front.prompt_ids.size());
+                    for (int gi = 0; gi < static_cast<int>(global_prefixes_.size()); ++gi) {
+                        const auto& gp = global_prefixes_[static_cast<size_t>(gi)];
+                        if (gp.numeric_mode_tag != prefill_numeric_mode_tag_ || gp.pages.empty()) continue;
+                        if (gp.len > best_len &&
+                            checkpoint_matches(gp, front.prompt_ids, incoming_spans, prefill_numeric_mode_tag_)) {
+                            best_len = gp.len;
+                            best_global_idx = gi;
+                        }
+                        const int lim = std::min(gp.len, req_plen);
+                        if (lim > best_lcp && static_cast<int>(gp.tokens.size()) == gp.len) {
+                            int lcp = 0;
+                            while (lcp < lim && gp.tokens[lcp] == front.prompt_ids[lcp]) ++lcp;
+                            if (lcp > best_lcp) best_lcp = lcp;
+                        }
+                    }
+
+                    int n_act_now = 0;
+                    for (int s = 0; s < num_slots; ++s) if (active[s]) ++n_act_now;
+                    const int total_pages_needed = (req_plen + KV_PAGE_TOKENS - 1) / KV_PAGE_TOKENS;
+                    const int uncached_len = std::max(0, req_plen - best_len);
+                    const int min_pages = std::min(16, (uncached_len + KV_PAGE_TOKENS - 1) / KV_PAGE_TOKENS + 2);
+                    const auto cands = build_prefix_evict_candidates(best_global_idx);
+                    const int reclaimable = nc::total_reclaimable_unprotected_pages(cands);
+                    const auto adm = nc::decide_pending_admission(
+                        true, n_act_now, total_pages_needed, min_pages,
+                        kv_pool_.page_capacity, kv_pool_.free_page_count(), reclaimable);
+                    if (adm == nc::PendingAdmissionDecision::kRejectOversized) {
+                        ConcurrentRequest drop_req = std::move(pending_queue_.front());
+                        pending_queue_.pop_front();
+                        pending_requests_.store(static_cast<int>(pending_queue_.size()), std::memory_order_relaxed);
+                        GenerationStats err_stats;
+                        err_stats.prompt_tokens = static_cast<int>(drop_req.prompt_ids.size());
+                        err_stats.error = "prompt exceeds KV page pool capacity";
+                        if (drop_req.on_done) drop_req.on_done(err_stats);
+                        continue;
+                    }
+                    if (adm == nc::PendingAdmissionDecision::kWaitForCapacity) {
+                        break;
+                    }
+                    if (adm == nc::PendingAdmissionDecision::kEvictThenAdmit) {
+                        while (kv_pool_.free_page_count() < min_pages) {
+                            if (!evict_one_global_prefix(best_global_idx)) break;
+                        }
+                        if (n_act_now > 0 && kv_pool_.free_page_count() < min_pages) {
                             break;
                         }
                     }
@@ -12301,51 +12437,14 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                 pending_queue_.pop_front();
                 pending_requests_.store(static_cast<int>(pending_queue_.size()), std::memory_order_relaxed);
 
-                if (req.prompt_ids.empty()) {
-                    GenerationStats empty_stats;
-                    if (req.on_done) req.on_done(empty_stats);
-                    continue;
-                }
-
-                std::vector<ImageSpanKey> incoming_spans;
-                if (!req.images.empty() && has_vision_) {
+                if (!paged_kv_enabled_ && !req.images.empty() && has_vision_) {
                     incoming_spans = compute_image_spans(req.prompt_ids, req.images, vision_cfg_);
                 }
 
-                int chosen_slot = any_free;
-                int best_slot = -1;
-                int best_len  = 0;
-                int best_lcp  = 0;
-                bool best_use_gen = false;
-                int best_global_idx = -1;
-
                 prefix_cache_queries_.fetch_add(1, std::memory_order_relaxed);
                 if (paged_kv_enabled_) {
-                    // Round 7 Frontier 1: Cross-Slot Global GDP-Aware Prefix Sharing!
-                    uint64_t oldest_lru = UINT64_MAX;
-                    for (int s = 0; s < num_slots; ++s) {
-                        if (!active[s] && slots_[s].last_used_seq < oldest_lru) {
-                            oldest_lru = slots_[s].last_used_seq;
-                            chosen_slot = s;
-                        }
-                    }
-                    const int req_plen = static_cast<int>(req.prompt_ids.size());
-                    for (int gi = 0; gi < static_cast<int>(global_prefixes_.size()); ++gi) {
-                        const auto& gp = global_prefixes_[gi];
-                        if (gp.numeric_mode_tag != prefill_numeric_mode_tag_ || gp.pages.empty()) continue;
-                        if (gp.len > best_len &&
-                            checkpoint_matches(gp, req.prompt_ids, incoming_spans, prefill_numeric_mode_tag_)) {
-                            best_len = gp.len;
-                            best_global_idx = gi;
-                        }
-                        // Round 18 P2: Track longest common token prefix across stored checkpoints
-                        // so balanced large-chunk prefill dynamically publishes a reusable shared-prefix boundary.
-                        const int lim = std::min(gp.len, req_plen);
-                        if (lim > best_lcp && static_cast<int>(gp.tokens.size()) == gp.len) {
-                            int lcp = 0;
-                            while (lcp < lim && gp.tokens[lcp] == req.prompt_ids[lcp]) ++lcp;
-                            if (lcp > best_lcp) best_lcp = lcp;
-                        }
+                    if (best_global_idx >= 0) {
+                        pin_prefix_for_slot(chosen_slot, best_global_idx);
                     }
                 } else {
                     uint64_t oldest_lru = UINT64_MAX;
@@ -12431,8 +12530,9 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                 auto& st = slots_[chosen_slot];
                 st.last_used_seq = lru_clock++;
 
+                bool restored_global_ok = false;
                 if (paged_kv_enabled_ && best_global_idx >= 0 && best_len > 0) {
-                    auto& gp = global_prefixes_[best_global_idx];
+                    auto& gp = global_prefixes_[static_cast<size_t>(best_global_idx)];
                     gp.lru_seq = lru_clock++;
                     kv_pool_.release_slot(chosen_slot);
                     int need_pages = static_cast<int>(gp.pages.size());
@@ -12443,8 +12543,22 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                         kv_pool_.inc_ref(phys);
                         sp.push_back(phys);
                     }
-                    cow_slot_last_page_if_shared(chosen_slot, best_len, main_stream_);
-                    tp_sync_slot_table(chosen_slot, 0, main_stream_);
+                    int cow_lp = -1;
+                    if (!cow_slot_last_page_checked(chosen_slot, best_len, main_stream_,
+                                                    best_global_idx, &cow_lp)) {
+                        nc::rollback_page_tail(sp, 0, [&](uint32_t p) { kv_pool_.dec_ref(p); });
+                        kv_pool_.release_slot(chosen_slot);
+                        unpin_prefix_for_slot(chosen_slot, best_global_idx);
+                        tp_sync_slot_table(chosen_slot, 0, main_stream_);
+                        best_global_idx = -1;
+                        best_len = 0;
+                    } else {
+                        tp_sync_slot_table(chosen_slot, 0, main_stream_);
+                        restored_global_ok = true;
+                    }
+                }
+                if (restored_global_ok) {
+                    auto& gp = global_prefixes_[static_cast<size_t>(best_global_idx)];
 
                     st.restore_checkpoint(gp, sess->d_prev_chunk_h, weights_.cfg.dim, main_stream_);
                     if (tp_.active() && tp_.is_master()) {

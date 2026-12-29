@@ -1,4 +1,5 @@
 #include "nc_kernels.cuh"
+#include "nc_fitq2_knobs.h"
 
 #include <cmath>
 #include <cstdlib>
@@ -2813,18 +2814,38 @@ void launch_gdp_fused_conv_wy(
 
     const bool use_persist_l2 = (persist_l2_override >= 0) ? (persist_l2_override != 0)
                                 : ((env_persist_l2 >= 0) ? (env_persist_l2 != 0) : g_gdp_wy_persist_default);
-    const int max_macro_for_heads = GdpWyWorkspaceV4::MAX_TOTAL_CHUNKS / n_heads;
+    const bool explicit_macro = (macro_chunks_override > 0) || (env_macro_chunks > 0);
+    const char* persist_env = std::getenv("NC_GDP_WY_PERSIST");
+    const bool explicit_persist_on =
+        (persist_l2_override > 0) ||
+        (persist_l2_override < 0 && persist_env != nullptr && std::atoi(persist_env) != 0);
     int macro_chunks = (macro_chunks_override > 0) ? macro_chunks_override : env_macro_chunks;
     if (macro_chunks <= 0) {
-        if (use_persist_l2 && g_wy_v4.has_persist) {
-            macro_chunks = GdpWyWorkspaceV4::MAX_CHUNKS_MACRO;
-        } else {
-            // For 10-head Flash TP=4, macro=8 = 80 prep CTAs & 5.8 MiB slab (100% L2 resident on GB10 24 MiB L2;
-            // 1.56x faster than macro=4 and 11% faster than macro=16 while keeping 1-wave 40-CTA 8w scan!)
-            macro_chunks = (n_heads <= 12) ? std::min(8, max_macro_for_heads) : 4;
+        // For H=20 (TP2) with persistent L2 off, macro=4. For H=10 (TP4), macro=8.
+        // MX8/QMMA can flip persistent L2 on and with it the default macro to 8; every macro override
+        // must pass explicit NC_GDP_WY_PERSIST=0 and NC_GDP_WY_MACRO=<4|6|8>.
+        macro_chunks = nc::gdp_wy_default_macro_chunks(n_heads, use_persist_l2, g_wy_v4.has_persist);
+    }
+    macro_chunks = nc::clamp_gdp_wy_macro_chunks(macro_chunks, n_heads);
+    // Guard: explicit macro override must not silently run with persistent L2 enabled by default.
+    if (explicit_macro && use_persist_l2 && g_wy_v4.has_persist &&
+        persist_env == nullptr) {
+        static bool gdp_macro_persist_warned = false;
+        if (!gdp_macro_persist_warned) {
+            std::fprintf(stderr, "[gdp] WARNING: explicit NC_GDP_WY_MACRO with persistent L2 active but "
+                                 "NC_GDP_WY_PERSIST unset; pass NC_GDP_WY_PERSIST=0 for macro override "
+                                 "(do not use NC_GDP_WY_PERSIST=1)\n");
+            gdp_macro_persist_warned = true;
         }
     }
-    if (macro_chunks > max_macro_for_heads) macro_chunks = max_macro_for_heads;
+    if (explicit_persist_on) {
+        static bool gdp_explicit_persist_warned = false;
+        if (!gdp_explicit_persist_warned) {
+            std::fprintf(stderr, "[gdp] WARNING: explicit persistent-L2 request (NC_GDP_WY_PERSIST=1 or non-zero "
+                                 "persist override); macro override/rollback should use NC_GDP_WY_PERSIST=0\n");
+            gdp_explicit_persist_warned = true;
+        }
+    }
 
     constexpr int V_DIM   = GdpWyWorkspaceV4::V_DIM;
     constexpr int B       = GdpWyWorkspaceV4::B;
@@ -2841,6 +2862,12 @@ void launch_gdp_fused_conv_wy(
     size_t sz_M = align256(static_cast<size_t>(act_chunks) * 16 * 48 * sizeof(float));
     size_t sz_g = align256(static_cast<size_t>(act_chunks) * sizeof(float));
     size_t act_bytes = sz_W + sz_K + sz_U + sz_Q + sz_M + sz_g;
+    const size_t guard_bytes = nc::gdp_wy_active_bytes(n_heads, macro_chunks);
+    if (macro_chunks <= 0 || act_bytes != guard_bytes || act_bytes > g_wy_v4.slab_bytes) {
+        std::fprintf(stderr, "[gdp] FATAL: WY workspace guard failed (macro_chunks>0 required): active bytes %zu (guard=%zu) slab %zu for n_heads=%d macro=%d\n",
+                     act_bytes, guard_bytes, g_wy_v4.slab_bytes, n_heads, macro_chunks);
+        std::abort();
+    }
     size_t off = 0;
     float* p_W = reinterpret_cast<float*>(g_wy_v4.slab + off); off += sz_W;
     float* p_K = reinterpret_cast<float*>(g_wy_v4.slab + off); off += sz_K;

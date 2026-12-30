@@ -251,6 +251,13 @@ private:
         __nv_bfloat16* out,
         bool defer_allreduce = false);
 
+    void run_smqa_qkv_proj(
+        const SparseMqaLayerWeights& smqa,
+        const __nv_bfloat16* normed_in,
+        int rows,
+        bool is_prefill,
+        cudaStream_t stream);
+
     void run_sparse_mqa_layer(
         const SparseMqaLayerWeights& smqa,
         int cache_layer_idx,

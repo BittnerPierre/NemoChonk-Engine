@@ -7946,7 +7946,7 @@ void test_flash_r5_seq_prefill_parity(cublasLtHandle_t lt, cudaStream_t stream) 
         check_pass("Flash R5 39A: P7A/P7B owned_to_global_row bijection across T in {512..8192}", bij_ok, 0.0, "err");
     }
 
-    // 39B. Bit-exact parity & standalone latency microbench of rdma_pipe_reduce_wide_post_ag_kernel vs wide_write_dual_read_rmsnorm!
+    // 39B. Bit-exact parity & standalone latency microbench of rdma_pipe_reduce_wide_post_ag_kernel_cutlass vs wide_write_dual_read_rmsnorm!
     {
         constexpr int Q_ROWS = 128;
         constexpr int T = 512; // 1 full macro
@@ -8026,7 +8026,7 @@ void test_flash_r5_seq_prefill_parity(cublasLtHandle_t lt, cudaStream_t stream) 
             d_r1, d_n1, d_o1_ref, d_r2, d_n2, d_o2_ref,
             T, D, S, 1e-5f, stream);
 
-        // Test: rdma_pipe_reduce_wide_post_ag_kernel for RANK's owned quarter [RANK*128 .. (RANK+1)*128)
+        // Test: rdma_pipe_reduce_wide_post_ag_kernel_cutlass for RANK's owned quarter [RANK*128 .. (RANK+1)*128)
         RdmaDevChannel ch{};
         ch.rank = RANK; ch.world = WORLD; ch.num_rails = 2; ch.cap = RDMA_SLOT_CAP;
         ch.seq = d_seq; ch.arrive = d_arr;
@@ -8549,11 +8549,11 @@ void test_flash_r5_decode_roofline(cublasLtHandle_t lt, cudaStream_t stream) {
 // Suite 42: Flash R6 — CUDA 13 Conditional Super-Graph (IF/SWITCH K=1..4) &
 //           2-Stripe Shared-Expert Prefill Bijection Parity
 // ============================================================================
-__global__ void test_r6_cond_step_kernel(int* d_steps_mask, int bit) {
+__global__ void test_r6_cond_step_kernel_cutlass(int* d_steps_mask, int bit) {
     atomicOr(d_steps_mask, (1 << bit));
 }
 
-__global__ void test_r6_cond_decide_kernel(
+__global__ void test_r6_cond_decide_kernel_cutlass(
     cudaGraphConditionalHandle h_if_next,
     cudaGraphConditionalHandle h_sw,
     const int* d_target_k,
@@ -8577,7 +8577,7 @@ __global__ void test_r6_cond_decide_kernel(
     }
 }
 
-__global__ void test_r6_cond_fin4_kernel(
+__global__ void test_r6_cond_fin4_kernel_cutlass(
     cudaGraphConditionalHandle h_sw,
     int* d_chosen_k,
     ParallelVerifyRowDesc* d_pv_rows,
@@ -8624,7 +8624,7 @@ void test_flash_r6_cond_graph_and_pipe_shared(cudaStream_t stream) {
         NC_CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
         NC_CUDA_CHECK(cudaEventRecord(ev_a, stream));
         NC_CUDA_CHECK(cudaStreamWaitEvent(aux_stream, ev_a, 0));
-        test_r6_cond_step_kernel<<<1, 1, 0, aux_stream>>>(d_mask, bit);
+        test_r6_cond_step_kernel_cutlass<<<1, 1, 0, aux_stream>>>(d_mask, bit);
         NC_CUDA_CHECK(cudaEventRecord(ev_b, aux_stream));
         NC_CUDA_CHECK(cudaStreamWaitEvent(stream, ev_b, 0));
         NC_CUDA_CHECK(cudaStreamEndCapture(stream, &c));
@@ -8640,7 +8640,7 @@ void test_flash_r6_cond_graph_and_pipe_shared(cudaStream_t stream) {
     void* a1[] = {&h_if1, &h_sw, &d_tk, &k1, &d_ck, &d_rows, &d_lanes};
     cudaGraphNodeParams np1{};
     np1.type = cudaGraphNodeTypeKernel;
-    np1.kernel.func = reinterpret_cast<void*>(test_r6_cond_decide_kernel);
+    np1.kernel.func = reinterpret_cast<void*>(test_r6_cond_decide_kernel_cutlass);
     np1.kernel.gridDim = dim3(1); np1.kernel.blockDim = dim3(1);
     np1.kernel.kernelParams = a1;
     cudaGraphNode_t n_dec1 = nullptr;
@@ -8659,7 +8659,7 @@ void test_flash_r6_cond_graph_and_pipe_shared(cudaStream_t stream) {
         void* a2[] = {&h_if2, &h_sw, &d_tk, &k2, &d_ck, &d_rows, &d_lanes};
         cudaGraphNodeParams np2{};
         np2.type = cudaGraphNodeTypeKernel;
-        np2.kernel.func = reinterpret_cast<void*>(test_r6_cond_decide_kernel);
+        np2.kernel.func = reinterpret_cast<void*>(test_r6_cond_decide_kernel_cutlass);
         np2.kernel.gridDim = dim3(1); np2.kernel.blockDim = dim3(1);
         np2.kernel.kernelParams = a2;
         cudaGraphNode_t nd2 = nullptr;
@@ -8679,7 +8679,7 @@ void test_flash_r6_cond_graph_and_pipe_shared(cudaStream_t stream) {
         void* a3[] = {&h_if3, &h_sw, &d_tk, &k3, &d_ck, &d_rows, &d_lanes};
         cudaGraphNodeParams np3{};
         np3.type = cudaGraphNodeTypeKernel;
-        np3.kernel.func = reinterpret_cast<void*>(test_r6_cond_decide_kernel);
+        np3.kernel.func = reinterpret_cast<void*>(test_r6_cond_decide_kernel_cutlass);
         np3.kernel.gridDim = dim3(1); np3.kernel.blockDim = dim3(1);
         np3.kernel.kernelParams = a3;
         cudaGraphNode_t nd3 = nullptr;
@@ -8699,7 +8699,7 @@ void test_flash_r6_cond_graph_and_pipe_shared(cudaStream_t stream) {
         void* a4[] = {&h_sw, &d_ck, &d_rows, &d_lanes};
         cudaGraphNodeParams np4{};
         np4.type = cudaGraphNodeTypeKernel;
-        np4.kernel.func = reinterpret_cast<void*>(test_r6_cond_fin4_kernel);
+        np4.kernel.func = reinterpret_cast<void*>(test_r6_cond_fin4_kernel_cutlass);
         np4.kernel.gridDim = dim3(1); np4.kernel.blockDim = dim3(1);
         np4.kernel.kernelParams = a4;
         cudaGraphNode_t nf4 = nullptr;
@@ -12145,7 +12145,7 @@ void test_fitq2_round22_kernels(cudaStream_t stream) {
     }
     RdmaFlag* satisfied_flag = static_cast<RdmaFlag*>(ch_alloc(sizeof(RdmaFlag)));
     RdmaFlag h_sat{};
-    h_sat.seq = 1ULL; // rdma_pipe_wait_all_1warp_kernel checks == s (which is 1 after resetting ch[r].seq = 0)
+    h_sat.seq = 1ULL; // rdma_pipe_wait_all_1warp_kernel_cutlass checks == s (which is 1 after resetting ch[r].seq = 0)
     NC_CUDA_CHECK(cudaMemcpy(satisfied_flag, &h_sat, sizeof(RdmaFlag), cudaMemcpyHostToDevice));
 
     for (int r = 0; r < 4; ++r) {
@@ -12264,7 +12264,7 @@ void test_fitq2_round22_kernels(cudaStream_t stream) {
 }
 
 void test_fitq2_round23_kernels(cudaStream_t stream) {
-    std::printf("\n--- Suite 57: Round 23 Bet 1 (Flat 512-thr rdma_wait_unpack_moe_proj_flat_kernel Parity) ---\n");
+    std::printf("\n--- Suite 57: Round 23 Bet 1 (Flat 512-thr rdma_wait_unpack_moe_proj_flat_kernel_cutlass Parity) ---\n");
     std::mt19937 rng(2323u);
 
     RdmaDevChannel ch[4]{};
@@ -13377,7 +13377,7 @@ static void test_fitq2_round26_kernels(cudaStream_t stream) {
             NC_CUDA_CHECK(cudaMemcpy(d_part, hi.data(), static_cast<size_t>(Tm) * D * 2, cudaMemcpyHostToDevice));
             NC_CUDA_CHECK(cudaMemset(d_sin, 0xA5, (D >> 5) * 4));
 
-            // 3a) rdma_pipe_reduce_wide_post_ag_vec4_kernel vs scalar (4-rank RS!)
+            // 3a) rdma_pipe_reduce_wide_post_ag_vec4_kernel_cutlass vs scalar (4-rank RS!)
             ch.src[3][1] = d_ag_r;
             NC_CUDA_CHECK(cudaMemcpy(dw_ref, hw.data(), static_cast<size_t>(Tm) * S * D * 2, cudaMemcpyHostToDevice));
             set_rdma_wide_vec4_opt(false);
@@ -13886,7 +13886,7 @@ __device__ __forceinline__ int32_t ref63_dp4a_ones(uint32_t a_s8x4) {
     return out;
 }
 
-__global__ void ref63_rot_quant_a8_16warp_kernel(
+__global__ void ref63_rot_quant_a8_16warp_kernel_cutlass(
     const __nv_bfloat16* __restrict__ X,
     const uint32_t* __restrict__ sign_in,
     uint32_t* __restrict__ A_q,
@@ -14083,7 +14083,7 @@ static void test_rdma_ar_wide_v2_exactness(cudaStream_t stream) {
                 d_wl, d_rl, MAX_FORGET, d_r1, d_n1, d_o1_ref,
                 nullptr, nullptr, nullptr, T, D, S, EPS, stream,
                 nullptr, 0u, false, &pl_zero, nullptr, nullptr);
-            ref63_rot_quant_a8_16warp_kernel<<<T, 512, 0, stream>>>(
+            ref63_rot_quant_a8_16warp_kernel_cutlass<<<T, 512, 0, stream>>>(
                 d_o1_ref, sign_p, d_q_ref, d_sc_ref, d_sum_ref, D);
 
             // Test with non-null out1_normed pre-filled with 0xDEAD sentinel

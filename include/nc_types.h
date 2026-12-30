@@ -83,6 +83,9 @@ struct LinearWeight {
         if (mode == WeightQuantMode::BF16)  return static_cast<size_t>(N) * K * 2;
         if (mode == WeightQuantMode::MXFP8) return static_cast<size_t>(N) * K;
         if (mode == WeightQuantMode::FITQ2) {
+            if (fitq_code == FitqCode::PLAIN8) {
+                return static_cast<size_t>(N) * static_cast<size_t>(K);
+            }
             return static_cast<size_t>(N / 16) * static_cast<size_t>(K / 16) *
                    static_cast<size_t>(fitq_tile_words(fitq_code)) * sizeof(uint32_t);
         }
@@ -108,6 +111,16 @@ struct alignas(128) W2StripeK32 {
 };
 static_assert(sizeof(W2StripeK32) == 4352, "W2StripeK32 must be exactly 4352 bytes (34 x 128B)");
 
+// Per-expert metadata for ragged / mixed-code FITQ 2.0 routed MoE layers (32 bytes/expert)
+struct alignas(32) FitqExpertMeta {
+    uint64_t w1_stream_off = 0; // uint32 word offset into flat fitq_w1_streams
+    uint64_t w2_stream_off = 0; // uint32 word offset into flat fitq_w2_streams
+    uint32_t h_off         = 0; // element offset into flat fitq_w1_srow (/32 for w1_sign_out & w2_sign_in)
+    uint16_t h_local       = 0; // local hidden_dim for this expert (multiple of 128)
+    uint8_t  w1_code       = 0; // FitqCode
+    uint8_t  w2_code       = 0; // FitqCode
+};
+
 // Stacked MXFP4 routed expert weights for one MoE layer:
 //   w1_data   : [E, N=4096, K/2=384]   uint8 (packed 2x FP4 E2M1)
 //   w1_scale  : [E, N=4096, K/32=24]   uint8 (UE8M0)
@@ -120,20 +133,24 @@ struct MoeRoutedWeights {
     uint8_t* w2_data       = nullptr;
     uint8_t* w2_scale      = nullptr;
     int num_experts        = 512;
-    int hidden_dim         = 4096; // expert_hidden_dim (local per-layer H_local)
+    int hidden_dim         = 4096; // expert_hidden_dim (local per-layer H_local, or max_h_local when ragged)
     int latent_dim         = 768;  // expert_latent_dim
     W2StripeK32* w2_kmajor = nullptr;
 
-    // Native FITQ 2.0 routed MoE experts (fq3p5, output_major [E, N/16, K/16, 28]):
-    bool      is_fitq2         = false;
-    uint32_t* fitq_w1_streams  = nullptr; // [E, H_local/16, L/16, 28]
-    float*    fitq_w1_srow     = nullptr; // [E, H_local] (pre-multiplied by unit)
-    uint32_t* fitq_w1_sign_in  = nullptr; // [L/32] (shared across all E experts)
-    uint32_t* fitq_w1_sign_out = nullptr; // [E, H_local/32]
-    uint32_t* fitq_w2_streams  = nullptr; // [E, L/16, H_local/16, 28]
-    float*    fitq_w2_srow     = nullptr; // [E, L] (pre-multiplied by unit)
-    uint32_t* fitq_w2_sign_in  = nullptr; // [E, H_local/32] (per-expert!)
-    uint32_t* fitq_w2_sign_out = nullptr; // [E, L/32]
+    // Native FITQ 2.0 routed MoE experts:
+    //   Uniform mode (fitq_expert_meta == nullptr): fq3p5, output_major [E, H_local/16, L/16, 28]
+    //   Ragged/mixed-code mode (fitq_expert_meta != nullptr): tightly packed flat pools indexed by FitqExpertMeta[E]
+    bool            is_fitq2          = false;
+    uint32_t*       fitq_w1_streams   = nullptr;
+    float*          fitq_w1_srow      = nullptr;
+    uint32_t*       fitq_w1_sign_in   = nullptr; // [L/32] (shared across all E experts)
+    uint32_t*       fitq_w1_sign_out  = nullptr;
+    uint32_t*       fitq_w2_streams   = nullptr;
+    float*          fitq_w2_srow      = nullptr; // [E, L] (pre-multiplied by each expert's w2 unit)
+    uint32_t*       fitq_w2_sign_in   = nullptr;
+    uint32_t*       fitq_w2_sign_out  = nullptr; // [E, L/32]
+    FitqExpertMeta* fitq_expert_meta  = nullptr; // [E] non-null iff ragged/mixed-code FITQ2 experts
+    int             fitq_max_w_words  = 28;      // max tile words across all experts in this layer
 };
 
 // Wide residual connection parameters (num_streams = 3)
@@ -158,7 +175,8 @@ struct GdpLayerWeights {
 
 // Per-layer DSA Indexer + Sparse MQA weights (8 main layers + 1 MTP layer)
 struct SparseMqaLayerWeights {
-    LinearWeight wqkv;          // Stacked [wq(4096), wk(256), wv(256)] -> [4608, 3072]
+    LinearWeight wqkv;          // Stacked [wq(4096), wk(256), wv(256)] -> [4608, 3072], OR wq-only [4096, 5632] when wkv_bf16 != nullptr
+    LinearWeight wkv_bf16;      // Optional exact BF16 [wk(256), wv(256)] -> [512, 5632] when wq is FITQ2 and wk/wv are exact BF16
     LinearWeight wo;            // [3072, 4096]
     LinearWeight wqkv_full;     // Round 20 Bet 3 (FITQ2 TP=4): full [8704, 5632] (32 Q + K + V) for QP SMQA
     LinearWeight wo_full;       // Round 20 Bet 3 (FITQ2 TP=4): full [5632, 8192] for QP SMQA
@@ -243,7 +261,9 @@ struct ModelWeights {
     RuntimeConfig rt;
     std::vector<BlockSpec> block_specs;
 
-    __nv_bfloat16* tok_embeddings       = nullptr; // [262144, 3072] BF16
+    __nv_bfloat16* tok_embeddings       = nullptr; // [262144, D] BF16 (nullptr when int8row is active)
+    uint8_t*       tok_embeddings_u8    = nullptr; // Optional FITQ2 int8row [262144, D] U8 (u - 128)
+    uint16_t*      tok_embeddings_scale = nullptr; // Optional FITQ2 int8row [262144] F16 per-row scale
     __nv_bfloat16* wide_readout_logit   = nullptr; // [3] BF16
     __nv_bfloat16* final_norm           = nullptr; // [3072] BF16
     LinearWeight lm_head;                          // [262144, 3072] BF16 or MXFP8 (exact target)

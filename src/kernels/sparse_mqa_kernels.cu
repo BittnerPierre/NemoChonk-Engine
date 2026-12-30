@@ -83,7 +83,7 @@ __device__ __forceinline__ size_t idx_aligned_layer_bytes(int layer_stride_rows)
 }
 
 // Single-launch multi-layer COW physical page copy (9L Nano / 13L Flash)
-__global__ void kv_idx_copy_page_kernel(
+__global__ void kv_idx_copy_page_kernel_cutlass(
     uint8_t* __restrict__ kv_base,
     uint8_t* __restrict__ idx_base,
     int page_capacity,
@@ -173,7 +173,7 @@ __device__ __forceinline__ float ue8m0_scale_f32(float amax, float floor_val) {
 }
 
 // 1. DSA Indexer prep: quantize Q [T, dsa_n_heads, 128] -> FP8 + scaled weights, and K [T, 128] -> FP8 cache (132 B/tok)
-__global__ void dsa_indexer_prep_and_cache_kernel(
+__global__ void dsa_indexer_prep_and_cache_kernel_cutlass(
     const __nv_bfloat16* __restrict__ q_raw,       // [T, dsa_n_heads * 128]
     const __nv_bfloat16* __restrict__ k_normed,    // [T, 128]
     const __nv_bfloat16* __restrict__ weights_raw, // [T, dsa_n_heads] (strided)
@@ -243,7 +243,7 @@ __global__ void dsa_indexer_prep_and_cache_kernel(
 }
 
 // Round 7 Bet B: Q-only DSA indexer prep (for sequence-parallel TP=4 prefill where K cache is written for all T rows)
-__global__ void dsa_indexer_prep_q_only_kernel(
+__global__ void dsa_indexer_prep_q_only_kernel_cutlass(
     const __nv_bfloat16* __restrict__ q_raw,       // [T, dsa_n_heads * 128]
     const __nv_bfloat16* __restrict__ weights_raw, // [T, dsa_n_heads] (strided)
     int weights_stride,
@@ -286,7 +286,7 @@ __global__ void dsa_indexer_prep_q_only_kernel(
 }
 
 // Fast path when total_len <= topk: every causal token 0..pos is selected (no scan needed!)
-__global__ void fill_causal_indices_kernel(
+__global__ void fill_causal_indices_kernel_cutlass(
     int32_t* __restrict__ topk_indices,
     int T, int start_pos, int topk)
 {
@@ -301,7 +301,7 @@ __global__ void fill_causal_indices_kernel(
 
 // Full causal DSA Lightning Indexer scoring when total_len > topk:
 //   score(t, j) = k_scale[j] * sum_{h=0..dsa_n_heads-1} weights[t, h] * ReLU(dot(q_fp8[t, h], k_fp8[j]))
-__global__ void dsa_indexer_score_kernel(
+__global__ void dsa_indexer_score_kernel_cutlass(
     const uint8_t* __restrict__ q_fp8,       // [T, dsa_n_heads, 128]
     const float* __restrict__ weights,       // [T, dsa_n_heads]
     const uint8_t* __restrict__ idx_k_cache, // [max_seq_len, 132]
@@ -362,7 +362,7 @@ __global__ void dsa_indexer_score_kernel(
 //   Tile: BQ=16 queries x BK=64 keys, 4 warps (128 threads), 17.9 KiB SMEM -> 5 CTAs/SM!
 //   Computes exact: score(t, j) = k_scale[j] * sum_{h=0..3} w[t,h] * ReLU(dot(q_fp8[t,h], k_fp8[j]))
 template <int DSA_H = 4>
-__global__ void dsa_indexer_score_tc_kernel(
+__global__ void dsa_indexer_score_tc_kernel_cutlass(
     const uint8_t* __restrict__ q_fp8,       // [T, DSA_H, 128]
     const float* __restrict__ weights,       // [T, DSA_H]
     const uint8_t* __restrict__ idx_k_cache, // [max_seq_len, 132]
@@ -519,7 +519,7 @@ __device__ __forceinline__ uint32_t float_to_ord(float f) {
 
 // Fast radix-threshold Top-K selection kernel (selects exact Top-2048 out of up to 1M float scores per token!)
 // Uses 2-pass 256-bin IEEE-754 order-preserving float radix histogram to find exact K-th threshold in O(L) time!
-__global__ void select_topk_radix_kernel(
+__global__ void select_topk_radix_kernel_cutlass(
     const float* __restrict__ scores, // [T, stride]
     int stride,
     int32_t* __restrict__ topk_indices, // [T, topk]
@@ -608,7 +608,7 @@ __global__ void select_topk_radix_kernel(
 
 // 2. Write K [T, 256] and V [T, 256] into exact 528-byte FP8 Sparse MQA cache rows!
 // Layout: [K_fp8(256) | V_fp8(256) | k_scale0, k_scale1, v_scale0, v_scale1 (4x fp32)]
-__global__ void sparse_mqa_write_fp8_kv_kernel(
+__global__ void sparse_mqa_write_fp8_kv_kernel_cutlass(
     const __nv_bfloat16* __restrict__ qkv, // [T, 4608] -> K at +4096, V at +4352
     uint8_t* __restrict__ kv_cache,        // [max_seq_len, 528]
     int T, int start_pos,
@@ -650,7 +650,7 @@ __global__ void sparse_mqa_write_fp8_kv_kernel(
 // Geometry: 16 Q heads, 1 KV head, head_dim = 256, NoPE, scale = 1 / sqrt(256) = 0.0625.
 // Grid: (T, 16 Q heads) -> Each block (1 warp = 32 threads, or 4 warps split-K) processes 1 (token, Q-head)!
 // Here we use 4 warps (128 threads) per (token, head) with split-K across the Top-2048 keys, then exact LSE merge!
-__global__ void sparse_mqa_fp8_attn_kernel(
+__global__ void sparse_mqa_fp8_attn_kernel_cutlass(
     const __nv_bfloat16* __restrict__ qkv,       // [T, n_heads*256 + 512]
     const uint8_t* __restrict__ kv_cache,        // [max_seq_len, 528]
     const int32_t* __restrict__ topk_indices,    // [T, topk]
@@ -792,7 +792,7 @@ __global__ void sparse_mqa_fp8_attn_kernel(
 //   - Per-tile scale normalization (q_scale for Q*K^T; vs0_max/vs1_max for P*V) -> 100% overflow/underflow-proof!
 //   - Online FP32 softmax across BK=32 keys (1 lane = 1 key, 4 heads/warp)
 template <int N_HEADS = 16>
-__global__ void sparse_mqa_fp8_attn_tc_kernel(
+__global__ void sparse_mqa_fp8_attn_tc_kernel_cutlass(
     const __nv_bfloat16* __restrict__ qkv,       // [T, N_HEADS*256 + 512] -> Q at +0 [T, N_HEADS, 256]
     const uint8_t* __restrict__ kv_cache,        // [max_seq_len, 528]
     const int32_t* __restrict__ topk_indices,    // [T, topk]
@@ -1079,10 +1079,10 @@ __global__ void sparse_mqa_fp8_attn_tc_kernel(
 //   - H1: Vectorized V LDS.32 (0 bank conflicts) + __byte_perm (64 LDS.U8 -> 16 LDS.32) + BF16x4 epilogue
 //   - H2: Padded s_S[16][40] + float2 stores (eliminates 8-way store bank conflicts)
 //   - H4 (USE_REG_Q=true): Register-cached invariant Q[16][4] + transient s_Q aliased in s_KV[1] (-103 GB SMEM reads/4K)
-//   - 100% bit-exact FP16 MMA operand order & FP32 online softmax vs sparse_mqa_fp8_attn_tc_kernel<16>!
+//   - 100% bit-exact FP16 MMA operand order & FP32 online softmax vs sparse_mqa_fp8_attn_tc_kernel_cutlass<16>!
 template <int N_HEADS = 16, bool USE_REG_Q = true>
 __launch_bounds__(128, 2)
-__global__ void sparse_mqa_fp8_attn_tc_v2_kernel(
+__global__ void sparse_mqa_fp8_attn_tc_v2_kernel_cutlass(
     const __nv_bfloat16* __restrict__ qkv,       // [T, N_HEADS*256 + 512]
     const uint8_t* __restrict__ kv_cache,        // [max_seq_len, 528]
     const int32_t* __restrict__ topk_indices,    // [T, topk]
@@ -1416,7 +1416,7 @@ __global__ void sparse_mqa_fp8_attn_tc_v2_kernel(
 // Round 2: Cache-Only MTP Writers & Batched Multi-Lane Sparse MQA / DSA Kernels
 // ============================================================================
 
-__global__ void dsa_indexer_cache_k_only_kernel(
+__global__ void dsa_indexer_cache_k_only_kernel_cutlass(
     const __nv_bfloat16* __restrict__ k_normed, // [T, 128]
     uint8_t* __restrict__ idx_k_cache,          // [max_seq_len, 132]
     int T, int start_pos,
@@ -1449,7 +1449,7 @@ __global__ void dsa_indexer_cache_k_only_kernel(
     }
 }
 
-__global__ void sparse_mqa_write_fp8_kv_strided_kernel(
+__global__ void sparse_mqa_write_fp8_kv_strided_kernel_cutlass(
     const __nv_bfloat16* __restrict__ kv_buf,
     int row_stride,
     int kv_col_offset,
@@ -1488,7 +1488,7 @@ __global__ void sparse_mqa_write_fp8_kv_strided_kernel(
     }
 }
 
-__global__ void dsa_indexer_cache_k_only_lanes_kernel(
+__global__ void dsa_indexer_cache_k_only_lanes_kernel_cutlass(
     const __nv_bfloat16* __restrict__ k_normed,
     SmqaLaneBatch batch)
 {
@@ -1522,7 +1522,7 @@ __global__ void dsa_indexer_cache_k_only_lanes_kernel(
     }
 }
 
-__global__ void dsa_indexer_cache_k_only_lanes_dev_kernel(
+__global__ void dsa_indexer_cache_k_only_lanes_dev_kernel_cutlass(
     const __nv_bfloat16* __restrict__ k_normed,
     const SmqaLaneBatch* __restrict__ d_batch,
     int cache_layer_idx)
@@ -1560,7 +1560,7 @@ __global__ void dsa_indexer_cache_k_only_lanes_dev_kernel(
     }
 }
 
-__global__ void sparse_mqa_write_fp8_kv_strided_lanes_kernel(
+__global__ void sparse_mqa_write_fp8_kv_strided_lanes_kernel_cutlass(
     const __nv_bfloat16* __restrict__ kv_buf,
     int row_stride,
     int kv_col_offset,
@@ -1599,7 +1599,7 @@ __global__ void sparse_mqa_write_fp8_kv_strided_lanes_kernel(
     }
 }
 
-__global__ void dsa_indexer_prep_and_cache_lanes_kernel(
+__global__ void dsa_indexer_prep_and_cache_lanes_kernel_cutlass(
     const __nv_bfloat16* __restrict__ q_raw,
     const __nv_bfloat16* __restrict__ k_normed,
     const __nv_bfloat16* __restrict__ weights_raw,
@@ -1667,7 +1667,7 @@ __global__ void dsa_indexer_prep_and_cache_lanes_kernel(
     }
 }
 
-__global__ void fill_causal_indices_lanes_kernel(
+__global__ void fill_causal_indices_lanes_kernel_cutlass(
     int32_t* __restrict__ topk_indices,
     SmqaLaneBatch batch,
     int topk)
@@ -1683,7 +1683,7 @@ __global__ void fill_causal_indices_lanes_kernel(
     }
 }
 
-__global__ void dsa_indexer_score_lanes_kernel(
+__global__ void dsa_indexer_score_lanes_kernel_cutlass(
     const uint8_t* __restrict__ q_fp8,
     const float* __restrict__ weights,
     SmqaLaneBatch batch,
@@ -1745,7 +1745,7 @@ __global__ void dsa_indexer_score_lanes_kernel(
     }
 }
 
-__global__ void select_topk_radix_lanes_kernel(
+__global__ void select_topk_radix_lanes_kernel_cutlass(
     const float* __restrict__ scores,
     int score_stride,
     int32_t* __restrict__ topk_indices,
@@ -1832,7 +1832,7 @@ __global__ void select_topk_radix_lanes_kernel(
     }
 }
 
-__global__ void sparse_mqa_fp8_attn_lanes_kernel(
+__global__ void sparse_mqa_fp8_attn_lanes_kernel_cutlass(
     const __nv_bfloat16* __restrict__ qkv,
     SmqaLaneBatch batch,
     const int32_t* __restrict__ topk_indices,
@@ -1971,7 +1971,7 @@ __global__ void sparse_mqa_fp8_attn_lanes_kernel(
 // ============================================================================
 // Round 4 Parallel Track P-B: Device-Resident SmqaLaneBatch Kernels (CUDA Graph Safe!)
 // ============================================================================
-__global__ void sparse_mqa_write_fp8_kv_strided_lanes_dev_kernel(
+__global__ void sparse_mqa_write_fp8_kv_strided_lanes_dev_kernel_cutlass(
     const __nv_bfloat16* __restrict__ kv_buf,
     int row_stride, int kv_col_offset,
     const SmqaLaneBatch* __restrict__ d_batch,
@@ -2010,7 +2010,7 @@ __global__ void sparse_mqa_write_fp8_kv_strided_lanes_dev_kernel(
 }
 
 template <int DSA_H>
-__global__ void dsa_indexer_prep_and_cache_lanes_dev_kernel(
+__global__ void dsa_indexer_prep_and_cache_lanes_dev_kernel_cutlass(
     const __nv_bfloat16* __restrict__ q_raw,
     const __nv_bfloat16* __restrict__ k_normed,
     const __nv_bfloat16* __restrict__ weights_raw,
@@ -2073,7 +2073,7 @@ __global__ void dsa_indexer_prep_and_cache_lanes_dev_kernel(
     }
 }
 
-__global__ void fill_causal_indices_lanes_dev_kernel(
+__global__ void fill_causal_indices_lanes_dev_kernel_cutlass(
     int32_t* __restrict__ topk_indices,
     const SmqaLaneBatch* __restrict__ d_batch,
     int topk)
@@ -2092,7 +2092,7 @@ __global__ void fill_causal_indices_lanes_dev_kernel(
 
 // Grid-stride over key positions j so launch grid NEVER changes with start_pos (100% CUDA Graph safe!)
 template <int DSA_H>
-__global__ void dsa_indexer_score_lanes_dev_kernel(
+__global__ void dsa_indexer_score_lanes_dev_kernel_cutlass(
     const uint8_t* __restrict__ q_fp8,
     const float* __restrict__ weights,
     const SmqaLaneBatch* __restrict__ d_batch,
@@ -2156,7 +2156,7 @@ __global__ void dsa_indexer_score_lanes_dev_kernel(
     }
 }
 
-__global__ void select_topk_radix_lanes_dev_kernel(
+__global__ void select_topk_radix_lanes_dev_kernel_cutlass(
     const float* __restrict__ scores,
     int32_t* __restrict__ topk_indices,
     const SmqaLaneBatch* __restrict__ d_batch,
@@ -2227,7 +2227,7 @@ __global__ void select_topk_radix_lanes_dev_kernel(
     }
 }
 
-__global__ void sparse_mqa_fp8_attn_lanes_dev_kernel(
+__global__ void sparse_mqa_fp8_attn_lanes_dev_kernel_cutlass(
     const __nv_bfloat16* __restrict__ qkv,
     const SmqaLaneBatch* __restrict__ d_batch,
     int cache_layer_idx,
@@ -2591,7 +2591,7 @@ __device__ __forceinline__ void compact_row_subgroup4(
 
 // Stage A1: Adaptive uniform individual-key pilot scorer (BQ=64 for 4H / BQ=32 for 8H, BK=64, 49,664 B SMEM)
 template <bool USE_NATIVE_FP8, int DSA_H = 4>
-__global__ __launch_bounds__(256, 2) void dsa_prefill_pilot_score_kernel(
+__global__ __launch_bounds__(256, 2) void dsa_prefill_pilot_score_kernel_cutlass(
     const uint8_t* __restrict__ q_fp8,       // [T_macro, DSA_H, 128]
     const float* __restrict__ weights,       // [T_macro, DSA_H]
     const uint8_t* __restrict__ idx_k_cache, // planar IndexPage
@@ -2719,7 +2719,7 @@ __global__ __launch_bounds__(256, 2) void dsa_prefill_pilot_score_kernel(
 }
 
 // Stage A2: Select rank-r threshold tau[q] from L2-resident pilot scores + reset counters
-__global__ void dsa_prefill_pilot_thresh_kernel(
+__global__ void dsa_prefill_pilot_thresh_kernel_cutlass(
     const float* __restrict__ pilot_scores,
     int T_macro, int start_pos, int S_total, int pilot_stride,
     int topk, bool skip_pilot, int force_bad_tau_mode, int bq_mask,
@@ -2801,7 +2801,7 @@ __global__ void dsa_prefill_pilot_thresh_kernel(
 
 // Stage B: Persistent-K Native FP8 TC Scorer + 4-Lane Subgroup Compaction (49,664 B SMEM -> 2 CTAs/SM!)
 template <bool USE_NATIVE_FP8, int DSA_H = 4>
-__global__ __launch_bounds__(256, 2) void dsa_prefill_persist_compact_kernel(
+__global__ __launch_bounds__(256, 2) void dsa_prefill_persist_compact_kernel_cutlass(
     const uint8_t* __restrict__ q_fp8,       // [T_macro, DSA_H, 128]
     const float* __restrict__ weights,       // [T_macro, DSA_H]
     const uint8_t* __restrict__ idx_k_cache, // planar IndexPage
@@ -2954,7 +2954,7 @@ __global__ __launch_bounds__(256, 2) void dsa_prefill_persist_compact_kernel(
 }
 
 // Stage C1: Certified Top-2048 Consumer (100% exact proof over compact candidates; flags repair if needed)
-__global__ void dsa_prefill_certify_topk_kernel(
+__global__ void dsa_prefill_certify_topk_kernel_cutlass(
     const DsaCand* __restrict__ cand_buf,
     const uint32_t* __restrict__ eq_keys,
     const uint32_t* __restrict__ gt_cnt,
@@ -3066,7 +3066,7 @@ __global__ void dsa_prefill_certify_topk_kernel(
 //   - Eliminates ALL compaction atomics, eq_keys writes, 4-pass global radix reads, and dummy repair launches!
 // ============================================================================
 template <bool USE_NATIVE_FP8, int DSA_H = 4>
-__global__ __launch_bounds__(256, 2) void dsa_prefill_dense_score_kernel(
+__global__ __launch_bounds__(256, 2) void dsa_prefill_dense_score_kernel_cutlass(
     const uint8_t* __restrict__ q_fp8,       // [T_macro, DSA_H, 128]
     const float* __restrict__ weights,       // [T_macro, DSA_H]
     const uint8_t* __restrict__ idx_k_cache, // planar IndexPage
@@ -3209,7 +3209,7 @@ __global__ __launch_bounds__(256, 2) void dsa_prefill_dense_score_kernel(
 }
 
 template <int MAX_ITEMS>
-__global__ void dsa_prefill_dense_radix_reg_kernel(
+__global__ void dsa_prefill_dense_radix_reg_kernel_cutlass(
     const float* __restrict__ dense_scores,
     int dense_stride,
     int32_t* __restrict__ topk_indices,
@@ -3467,7 +3467,7 @@ __global__ void dsa_prefill_dense_radix_reg_kernel(
 
 // Stage C2: Zero-host-sync exact repair scorer for <= DSA_REPAIR_FAST_MAX rows (early exits in ~2us!)
 template <int DSA_H = 4>
-__global__ void dsa_prefill_repair_score_kernel(
+__global__ void dsa_prefill_repair_score_kernel_cutlass(
     const uint8_t* __restrict__ q_fp8,
     const float* __restrict__ weights,
     const uint8_t* __restrict__ idx_k_cache,
@@ -3519,7 +3519,7 @@ __global__ void dsa_prefill_repair_score_kernel(
     }
 }
 
-__global__ void dsa_prefill_repair_select_kernel(
+__global__ void dsa_prefill_repair_select_kernel_cutlass(
     const float* __restrict__ score_scratch,
     const int32_t* __restrict__ repair_ids,
     const uint32_t* __restrict__ repair_cnt,
@@ -3588,7 +3588,7 @@ __global__ void dsa_prefill_repair_select_kernel(
 
 // Stage C3: Self-contained overflow repair (only if > 8 rows in 1 chunk simultaneously fail!)
 template <int DSA_H = 4>
-__global__ void dsa_prefill_repair_overflow_kernel(
+__global__ void dsa_prefill_repair_overflow_kernel_cutlass(
     const uint8_t* __restrict__ q_fp8,
     const float* __restrict__ weights,
     const uint8_t* __restrict__ idx_k_cache,
@@ -3722,7 +3722,7 @@ static DsaDecodeArena g_dsa_dec;
 // 2B.1: Cooperative K-Reuse Native FP8 TC Decode Indexer
 // Grid: dim3(ctas_per_lane, num_lanes), Block: 128 threads (4 warps)
 // Loads ALL R=1..4 query rows of lane l ONCE into s_Q[16][128], streams BK=32 keys from IndexPage!
-__global__ void dsa_indexer_score_lanes_dev_wide_kernel(
+__global__ void dsa_indexer_score_lanes_dev_wide_kernel_cutlass(
     const uint8_t* __restrict__ q_fp8,
     const float* __restrict__ weights,
     const SmqaLaneBatch* __restrict__ d_batch,
@@ -3879,7 +3879,7 @@ __global__ void dsa_indexer_score_lanes_dev_wide_kernel(
 // Loads ALL R=1..8 query rows x 8 heads ONCE into s_Q[64][128] (8 KiB XOR-swizzled),
 // streams BK=32 keys ONCE from IndexPage via double-buffered cp.async.cg.L2::256,
 // computes 2 rows x 8 heads per mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32!
-__global__ void __launch_bounds__(128, 2) dsa_indexer_score_lanes_dev_wide_h8_kernel(
+__global__ void __launch_bounds__(128, 2) dsa_indexer_score_lanes_dev_wide_h8_kernel_cutlass(
     const uint8_t* __restrict__ q_fp8,
     const float* __restrict__ weights,
     const SmqaLaneBatch* __restrict__ d_batch,
@@ -4058,8 +4058,8 @@ __global__ void __launch_bounds__(128, 2) dsa_indexer_score_lanes_dev_wide_h8_ke
 //   - Packs up to 4 query rows from lanes sharing immutable physical IndexPages into s_Q[16][128]
 //     (0 B extra SMEM, exact 4x IndexPage DRAM cut at C=32 K=0 / 2x at C=16 K=1!)
 //   - Contiguous-chunk flattened work assignment across fixed captured grid dim3(ctas_per_lane, num_lanes)
-//   - 0 bit diffs vs dsa_indexer_score_lanes_dev_wide_kernel; instant zero-overhead fallback when use_shared==0!
-__global__ void dsa_indexer_score_lanes_dev_shared_kernel(
+//   - 0 bit diffs vs dsa_indexer_score_lanes_dev_wide_kernel_cutlass; instant zero-overhead fallback when use_shared==0!
+__global__ void dsa_indexer_score_lanes_dev_shared_kernel_cutlass(
     const uint8_t* __restrict__ q_fp8,
     const float* __restrict__ weights,
     const SmqaLaneBatch* __restrict__ d_batch,
@@ -4350,7 +4350,7 @@ __global__ void dsa_indexer_score_lanes_dev_shared_kernel(
 }
 
 // 2B.2: Fixed-Grid 11-Bit Striped Parallel Radix Selector (4 tiny graph-safe kernels, 2 passes in L2!)
-__global__ void dsa_decode_hist11_kernel(
+__global__ void dsa_decode_hist11_kernel_cutlass(
     const float* __restrict__ scores,
     const SmqaLaneBatch* __restrict__ d_batch,
     uint32_t* __restrict__ stripe_hist, // [DEC_MAX_ROWS, DEC_STRIPES, DEC_HIST_BINS]
@@ -4389,7 +4389,7 @@ __global__ void dsa_decode_hist11_kernel(
     for (int b = threadIdx.x; b < DEC_HIST_BINS; b += blockDim.x) dst[b] = s_hist[b];
 }
 
-__global__ void dsa_decode_reduce_hist_kernel(
+__global__ void dsa_decode_reduce_hist_kernel_cutlass(
     const SmqaLaneBatch* __restrict__ d_batch,
     const uint32_t* __restrict__ stripe_hist,
     uint32_t* __restrict__ top11_thresh,
@@ -4443,7 +4443,7 @@ __global__ void dsa_decode_reduce_hist_kernel(
     }
 }
 
-__global__ void dsa_decode_collect_kernel(
+__global__ void dsa_decode_collect_kernel_cutlass(
     const float* __restrict__ scores,
     const SmqaLaneBatch* __restrict__ d_batch,
     const uint32_t* __restrict__ top11_thresh,
@@ -4510,7 +4510,7 @@ __global__ void dsa_decode_collect_kernel(
     }
 }
 
-__global__ void dsa_decode_finish_boundary_kernel(
+__global__ void dsa_decode_finish_boundary_kernel_cutlass(
     const float* __restrict__ scores,
     const SmqaLaneBatch* __restrict__ d_batch,
     const uint32_t* __restrict__ top11_thresh,
@@ -4641,7 +4641,7 @@ __global__ void dsa_decode_finish_boundary_kernel(
 
 // 2B.3: Split-K Tensor-Core Sparse MQA Decode (16 Q heads share 1 KV read -> 16x fewer KV reads!)
 template <int N_HEADS = 16>
-__global__ void sparse_mqa_fp8_attn_lanes_dev_tc_splitk_kernel(
+__global__ void sparse_mqa_fp8_attn_lanes_dev_tc_splitk_kernel_cutlass(
     const __nv_bfloat16* __restrict__ qkv,
     const SmqaLaneBatch* __restrict__ d_batch,
     int cache_layer_idx,
@@ -4910,7 +4910,7 @@ __global__ void sparse_mqa_fp8_attn_lanes_dev_tc_splitk_kernel(
 // ============================================================================
 // Round 11 (ported from NemoChonk-Flash Round 8/9):
 //   - Zero-barrier 1-warp BK=16 FP8->FP16 TC attention core (exp2f, in-register P & vs_rel, L2::256B)
-//   - Dense causal BQ=4 Flash-MQA prefill (`sparse_mqa_fp8_attn_dense_bq4_kernel`, 4x KV reuse, 1.50x faster!)
+//   - Dense causal BQ=4 Flash-MQA prefill (`sparse_mqa_fp8_attn_dense_bq4_kernel_cutlass`, 4x KV reuse, 1.50x faster!)
 // Note: 1-warp standalone sparse prefill & split-k decode were A/B benchmarked on GB10 and removed
 //       because FP8 byte-gather V decode needs 4-warp/CTA occupancy (8 warps/SM) to hide latency.
 // ============================================================================
@@ -5060,7 +5060,7 @@ __device__ __forceinline__ void mqa_w1_bk16_step(
 
 // Dense causal BQ=4 Flash-MQA prefill (4 warps = 4 query tokens sharing 1 double-buffered KV tile!)
 // Requires dynamic shared memory: 49,664 B -> 2 CTAs/SM (99,328 B <= 101,376 B on SM120/SM121).
-__global__ void __launch_bounds__(128, 2) sparse_mqa_fp8_attn_dense_bq4_kernel(
+__global__ void __launch_bounds__(128, 2) sparse_mqa_fp8_attn_dense_bq4_kernel_cutlass(
     const __nv_bfloat16* __restrict__ qkv,
     const uint8_t* __restrict__ kv_cache,
     __nv_bfloat16* __restrict__ out,
@@ -5174,9 +5174,9 @@ __global__ void __launch_bounds__(128, 2) sparse_mqa_fp8_attn_dense_bq4_kernel(
 
 // ============================================================================
 // Flash R2 Phase 3B: 8-Head Flash Sparse MQA Prefill Kernels (100% TC Fill!)
-//   1. sparse_mqa_fp8_attn_dense_bq8_h8_kernel:
+//   1. sparse_mqa_fp8_attn_dense_bq8_h8_kernel_cutlass:
 //      4 warps x 2 query tokens/warp x 8 heads = 64 Q rows sharing 1 KV tile (8x KV reuse, 100% TC fill!)
-//   2. sparse_mqa_fp8_attn_tc_h8_kernel:
+//   2. sparse_mqa_fp8_attn_tc_h8_kernel_cutlass:
 //      Transposed K[32,256] x Q[8,256]^T + V^T[256,32] x P^T[32,8] -> 2x fewer MMAs, 0 idle warps!
 // ============================================================================
 template <int Q_STRIDE>
@@ -5319,7 +5319,7 @@ __device__ __forceinline__ void mqa_w1_bk16_step_dual(
     }
 }
 
-__global__ void __launch_bounds__(128, 2) sparse_mqa_fp8_attn_dense_bq8_h8_kernel(
+__global__ void __launch_bounds__(128, 2) sparse_mqa_fp8_attn_dense_bq8_h8_kernel_cutlass(
     const __nv_bfloat16* __restrict__ qkv,
     const uint8_t* __restrict__ kv_cache,
     __nv_bfloat16* __restrict__ out,
@@ -5481,7 +5481,7 @@ __global__ void __launch_bounds__(128, 2) sparse_mqa_fp8_attn_dense_bq8_h8_kerne
 }
 
 // Transposed 8-head Sparse MQA Prefill Kernel (100% TC fill: 2x fewer QK & PV MMAs, 0 idle warps!)
-__global__ void __launch_bounds__(128, 2) sparse_mqa_fp8_attn_tc_h8_kernel(
+__global__ void __launch_bounds__(128, 2) sparse_mqa_fp8_attn_tc_h8_kernel_cutlass(
     const __nv_bfloat16* __restrict__ qkv,       // [T, 8*256 + 512]
     const uint8_t* __restrict__ kv_cache,        // [max_seq_len, 528]
     const int32_t* __restrict__ topk_indices,    // [T, topk]
@@ -5767,7 +5767,7 @@ __device__ __forceinline__ uint8_t float_to_e4m3_u8_mqa(float x) {
 
 // Round 20 Bet 3 (Primary): Native FP8 E4M3xE4M3->FP32 32-head Query-Parallel SMQA (BK=32, 2 CTAs/SM, 0 spills!)
 //   XOR-swizzled s_Q & s_P eliminate all SMEM bank conflicts -> 3.64 ms/layer @ 1,472 rows (2.6x faster than tc_h8)!
-__global__ void __launch_bounds__(256, 2) sparse_mqa_fp8_attn_tc_h32_e4m3_kernel(
+__global__ void __launch_bounds__(256, 2) sparse_mqa_fp8_attn_tc_h32_e4m3_kernel_cutlass(
     const __nv_bfloat16* __restrict__ qkv_owned,
     const uint8_t* __restrict__ kv_cache,
     const int32_t* __restrict__ topk_indices_owned,
@@ -5983,7 +5983,7 @@ __global__ void __launch_bounds__(256, 2) sparse_mqa_fp8_attn_tc_h32_e4m3_kernel
 }
 
 // Round 20 Bet 3 (Exact-FP16 Fallback): 32-head Query-Parallel SMQA (BK=16, 2 CTAs/SM, 0 spills, cos=0.99999993)
-__global__ void __launch_bounds__(256, 2) sparse_mqa_fp8_attn_tc_h32_bk16_kernel(
+__global__ void __launch_bounds__(256, 2) sparse_mqa_fp8_attn_tc_h32_bk16_kernel_cutlass(
     const __nv_bfloat16* __restrict__ qkv_owned,
     const uint8_t* __restrict__ kv_cache,
     const int32_t* __restrict__ topk_indices_owned,
@@ -6188,7 +6188,7 @@ __global__ void __launch_bounds__(256, 2) sparse_mqa_fp8_attn_tc_h32_bk16_kernel
 // Round 21 Bet 2b: Bit-exact 32-head QP SMQA A2 (conflict-free LDS.32 + __byte_perm V-gather +
 // 3-stage s_KV[3] 2-sync pipeline halving syncs 512->256 + XOR-swizzled s_P[32][16] & s_S[32][16]).
 // Verified 0 bit diffs vs tc_h32_bk16; 119 regs, 0 spills, 48,864 B static SMEM (<= 48 KiB -> 2 CTAs/SM).
-__global__ void __launch_bounds__(256, 2) sparse_mqa_fp8_attn_tc_h32_bk16_a2_kernel(
+__global__ void __launch_bounds__(256, 2) sparse_mqa_fp8_attn_tc_h32_bk16_a2_kernel_cutlass(
     const __nv_bfloat16* __restrict__ qkv_owned,
     const uint8_t* __restrict__ kv_cache,
     const int32_t* __restrict__ topk_indices_owned,
@@ -6413,7 +6413,7 @@ __global__ void __launch_bounds__(256, 2) sparse_mqa_fp8_attn_tc_h32_bk16_a2_ker
 }
 
 template <int NUM_SPLITS, int N_HEADS = 16>
-__global__ void sparse_mqa_splitk_merge_kernel(
+__global__ void sparse_mqa_splitk_merge_kernel_cutlass(
     const SmqaLaneBatch* __restrict__ d_batch,
     const float* __restrict__ o_part,
     const float* __restrict__ m_part,
@@ -6488,9 +6488,9 @@ void ensure_dsa_decode_arena() {
     NC_CUDA_CHECK(cudaMalloc(&g_dsa_dec.attn_m_part,  static_cast<size_t>(DEC_MAX_ROWS) * DEC_ATTN_MAX_SPLITS * 16 * sizeof(float)));
     NC_CUDA_CHECK(cudaMalloc(&g_dsa_dec.attn_l_part,  static_cast<size_t>(DEC_MAX_ROWS) * DEC_ATTN_MAX_SPLITS * 16 * sizeof(float)));
 
-    cudaFuncSetAttribute(sparse_mqa_fp8_attn_lanes_dev_tc_splitk_kernel<16>,
+    cudaFuncSetAttribute(sparse_mqa_fp8_attn_lanes_dev_tc_splitk_kernel_cutlass<16>,
         cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-    cudaFuncSetAttribute(sparse_mqa_fp8_attn_lanes_dev_tc_splitk_kernel<8>,
+    cudaFuncSetAttribute(sparse_mqa_fp8_attn_lanes_dev_tc_splitk_kernel_cutlass<8>,
         cudaFuncAttributePreferredSharedMemoryCarveout, 100);
     g_dsa_dec.ready = true;
 }
@@ -6514,18 +6514,18 @@ void ensure_dsa_prefill_arena() {
         cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize, DSA_PERSIST_SMEM_B);
         cudaFuncSetAttribute(fn, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
     };
-    set_smem(reinterpret_cast<const void*>(dsa_prefill_pilot_score_kernel<true, 4>));
-    set_smem(reinterpret_cast<const void*>(dsa_prefill_pilot_score_kernel<false, 4>));
-    set_smem(reinterpret_cast<const void*>(dsa_prefill_persist_compact_kernel<true, 4>));
-    set_smem(reinterpret_cast<const void*>(dsa_prefill_persist_compact_kernel<false, 4>));
-    set_smem(reinterpret_cast<const void*>(dsa_prefill_pilot_score_kernel<true, 8>));
-    set_smem(reinterpret_cast<const void*>(dsa_prefill_pilot_score_kernel<false, 8>));
-    set_smem(reinterpret_cast<const void*>(dsa_prefill_persist_compact_kernel<true, 8>));
-    set_smem(reinterpret_cast<const void*>(dsa_prefill_persist_compact_kernel<false, 8>));
-    set_smem(reinterpret_cast<const void*>(dsa_prefill_dense_score_kernel<true, 4>));
-    set_smem(reinterpret_cast<const void*>(dsa_prefill_dense_score_kernel<false, 4>));
-    set_smem(reinterpret_cast<const void*>(dsa_prefill_dense_score_kernel<true, 8>));
-    set_smem(reinterpret_cast<const void*>(dsa_prefill_dense_score_kernel<false, 8>));
+    set_smem(reinterpret_cast<const void*>(dsa_prefill_pilot_score_kernel_cutlass<true, 4>));
+    set_smem(reinterpret_cast<const void*>(dsa_prefill_pilot_score_kernel_cutlass<false, 4>));
+    set_smem(reinterpret_cast<const void*>(dsa_prefill_persist_compact_kernel_cutlass<true, 4>));
+    set_smem(reinterpret_cast<const void*>(dsa_prefill_persist_compact_kernel_cutlass<false, 4>));
+    set_smem(reinterpret_cast<const void*>(dsa_prefill_pilot_score_kernel_cutlass<true, 8>));
+    set_smem(reinterpret_cast<const void*>(dsa_prefill_pilot_score_kernel_cutlass<false, 8>));
+    set_smem(reinterpret_cast<const void*>(dsa_prefill_persist_compact_kernel_cutlass<true, 8>));
+    set_smem(reinterpret_cast<const void*>(dsa_prefill_persist_compact_kernel_cutlass<false, 8>));
+    set_smem(reinterpret_cast<const void*>(dsa_prefill_dense_score_kernel_cutlass<true, 4>));
+    set_smem(reinterpret_cast<const void*>(dsa_prefill_dense_score_kernel_cutlass<false, 4>));
+    set_smem(reinterpret_cast<const void*>(dsa_prefill_dense_score_kernel_cutlass<true, 8>));
+    set_smem(reinterpret_cast<const void*>(dsa_prefill_dense_score_kernel_cutlass<false, 8>));
 
     g_dsa_pf.ready = true;
 }
@@ -6548,7 +6548,7 @@ void launch_kv_idx_copy_page(
     int num_layers)
 {
     if (!kv_base || !idx_base || page_capacity <= 0 || src_phys == dst_phys) return;
-    kv_idx_copy_page_kernel<<<192, 256, 0, stream>>>(
+    kv_idx_copy_page_kernel_cutlass<<<192, 256, 0, stream>>>(
         kv_base, idx_base, page_capacity, src_phys, dst_phys, num_layers);
 }
 
@@ -6567,7 +6567,7 @@ void launch_dsa_indexer_prep_and_cache(
 {
     if (T <= 0) return;
     int threads = (dsa_n_heads + 1) * 32;
-    dsa_indexer_prep_and_cache_kernel<<<T, threads, 0, stream>>>(
+    dsa_indexer_prep_and_cache_kernel_cutlass<<<T, threads, 0, stream>>>(
         q_raw, k_normed, weights_raw, weights_stride,
         q_fp8_out, weights_out, idx_k_cache, T, start_pos, page_table, dsa_n_heads);
 }
@@ -6584,7 +6584,7 @@ void launch_dsa_indexer_prep_q_only(
 {
     if (T <= 0) return;
     int threads = dsa_n_heads * 32;
-    dsa_indexer_prep_q_only_kernel<<<T, threads, 0, stream>>>(
+    dsa_indexer_prep_q_only_kernel_cutlass<<<T, threads, 0, stream>>>(
         q_raw, weights_raw, weights_stride, q_fp8_out, weights_out, T, dsa_n_heads);
 }
 
@@ -6602,7 +6602,7 @@ void launch_dsa_indexer_score_topk(
     if (T <= 0) return;
     int max_valid = start_pos + T;
     if (max_valid <= topk) {
-        fill_causal_indices_kernel<<<T, 256, 0, stream>>>(topk_indices, T, start_pos, topk);
+        fill_causal_indices_kernel_cutlass<<<T, 256, 0, stream>>>(topk_indices, T, start_pos, topk);
         return;
     }
     static const bool env_flash_tc_dsa = []() {
@@ -6613,20 +6613,20 @@ void launch_dsa_indexer_score_topk(
         // P1.2: Macro-tiled FP8->FP16 Tensor Core DSA Indexer scoring (BQ=16, BK=64) for Nano (4H) & Flash (8H)
         dim3 tc_grid((max_valid + 63) / 64, (T + 15) / 16);
         if (dsa_n_heads == 8) {
-            dsa_indexer_score_tc_kernel<8><<<tc_grid, 128, 0, stream>>>(
+            dsa_indexer_score_tc_kernel_cutlass<8><<<tc_grid, 128, 0, stream>>>(
                 q_fp8, weights, idx_k_cache, score_scratch, T, start_pos, topk, max_seq_len, page_table);
         } else {
-            dsa_indexer_score_tc_kernel<4><<<tc_grid, 128, 0, stream>>>(
+            dsa_indexer_score_tc_kernel_cutlass<4><<<tc_grid, 128, 0, stream>>>(
                 q_fp8, weights, idx_k_cache, score_scratch, T, start_pos, topk, max_seq_len, page_table);
         }
     } else {
         constexpr int WARPS = 8;
         dim3 score_grid((max_valid + WARPS - 1) / WARPS, T);
-        dsa_indexer_score_kernel<<<score_grid, WARPS * 32, 0, stream>>>(
+        dsa_indexer_score_kernel_cutlass<<<score_grid, WARPS * 32, 0, stream>>>(
             q_fp8, weights, idx_k_cache, score_scratch, T, start_pos, max_seq_len, page_table, dsa_n_heads);
     }
 
-    select_topk_radix_kernel<<<T, 256, 0, stream>>>(
+    select_topk_radix_kernel_cutlass<<<T, 256, 0, stream>>>(
         score_scratch, max_seq_len, topk_indices, T, start_pos, topk);
 }
 
@@ -6647,7 +6647,7 @@ void launch_dsa_indexer_score_topk_prefill(
     if (T <= 0) return;
     int max_valid_all = start_pos + T;
     if (max_valid_all <= topk) {
-        fill_causal_indices_kernel<<<T, 256, 0, stream>>>(topk_indices, T, start_pos, topk);
+        fill_causal_indices_kernel_cutlass<<<T, 256, 0, stream>>>(topk_indices, T, start_pos, topk);
         return;
     }
     ensure_dsa_prefill_arena();
@@ -6667,7 +6667,7 @@ void launch_dsa_indexer_score_topk_prefill(
         int32_t* topk_sub    = topk_indices + static_cast<size_t>(t0) * topk;
 
         if (max_valid <= topk) {
-            fill_causal_indices_kernel<<<tb, 256, 0, stream>>>(topk_sub, tb, sp, topk);
+            fill_causal_indices_kernel_cutlass<<<tb, 256, 0, stream>>>(topk_sub, tb, sp, topk);
             continue;
         }
 
@@ -6688,29 +6688,29 @@ void launch_dsa_indexer_score_topk_prefill(
             dim3 bgrid(n_qtiles, k_parts);
             if (is_8h) {
                 if (use_native_fp8) {
-                    dsa_prefill_dense_score_kernel<true, 8><<<bgrid, 256, DSA_PERSIST_SMEM_B, stream>>>(
+                    dsa_prefill_dense_score_kernel_cutlass<true, 8><<<bgrid, 256, DSA_PERSIST_SMEM_B, stream>>>(
                         q_sub, w_sub, idx_k_cache, dense_scores, dense_stride, tb, sp, topk, k_parts, page_table);
                 } else {
-                    dsa_prefill_dense_score_kernel<false, 8><<<bgrid, 256, DSA_PERSIST_SMEM_B, stream>>>(
+                    dsa_prefill_dense_score_kernel_cutlass<false, 8><<<bgrid, 256, DSA_PERSIST_SMEM_B, stream>>>(
                         q_sub, w_sub, idx_k_cache, dense_scores, dense_stride, tb, sp, topk, k_parts, page_table);
                 }
             } else {
                 if (use_native_fp8) {
-                    dsa_prefill_dense_score_kernel<true, 4><<<bgrid, 256, DSA_PERSIST_SMEM_B, stream>>>(
+                    dsa_prefill_dense_score_kernel_cutlass<true, 4><<<bgrid, 256, DSA_PERSIST_SMEM_B, stream>>>(
                         q_sub, w_sub, idx_k_cache, dense_scores, dense_stride, tb, sp, topk, k_parts, page_table);
                 } else {
-                    dsa_prefill_dense_score_kernel<false, 4><<<bgrid, 256, DSA_PERSIST_SMEM_B, stream>>>(
+                    dsa_prefill_dense_score_kernel_cutlass<false, 4><<<bgrid, 256, DSA_PERSIST_SMEM_B, stream>>>(
                         q_sub, w_sub, idx_k_cache, dense_scores, dense_stride, tb, sp, topk, k_parts, page_table);
                 }
             }
             if (max_valid <= 4096) {
-                dsa_prefill_dense_radix_reg_kernel<16><<<tb, 256, 0, stream>>>(
+                dsa_prefill_dense_radix_reg_kernel_cutlass<16><<<tb, 256, 0, stream>>>(
                     dense_scores, dense_stride, topk_sub, tb, sp, topk);
             } else if (max_valid <= 8192) {
-                dsa_prefill_dense_radix_reg_kernel<32><<<tb, 256, 0, stream>>>(
+                dsa_prefill_dense_radix_reg_kernel_cutlass<32><<<tb, 256, 0, stream>>>(
                     dense_scores, dense_stride, topk_sub, tb, sp, topk);
             } else {
-                dsa_prefill_dense_radix_reg_kernel<48><<<tb, 256, 0, stream>>>(
+                dsa_prefill_dense_radix_reg_kernel_cutlass<48><<<tb, 256, 0, stream>>>(
                     dense_scores, dense_stride, topk_sub, tb, sp, topk);
             }
             continue;
@@ -6740,24 +6740,24 @@ void launch_dsa_indexer_score_topk_prefill(
             dim3 pgrid(n_qtiles, actual_parts);
             if (is_8h) {
                 if (use_native_fp8) {
-                    dsa_prefill_pilot_score_kernel<true, 8><<<pgrid, 256, DSA_PERSIST_SMEM_B, stream>>>(
+                    dsa_prefill_pilot_score_kernel_cutlass<true, 8><<<pgrid, 256, DSA_PERSIST_SMEM_B, stream>>>(
                         q_sub, w_sub, idx_k_cache, score_scratch, tb, sp, S_total, pilot_stride, tiles_per_part, page_table);
                 } else {
-                    dsa_prefill_pilot_score_kernel<false, 8><<<pgrid, 256, DSA_PERSIST_SMEM_B, stream>>>(
+                    dsa_prefill_pilot_score_kernel_cutlass<false, 8><<<pgrid, 256, DSA_PERSIST_SMEM_B, stream>>>(
                         q_sub, w_sub, idx_k_cache, score_scratch, tb, sp, S_total, pilot_stride, tiles_per_part, page_table);
                 }
             } else {
                 if (use_native_fp8) {
-                    dsa_prefill_pilot_score_kernel<true, 4><<<pgrid, 256, DSA_PERSIST_SMEM_B, stream>>>(
+                    dsa_prefill_pilot_score_kernel_cutlass<true, 4><<<pgrid, 256, DSA_PERSIST_SMEM_B, stream>>>(
                         q_sub, w_sub, idx_k_cache, score_scratch, tb, sp, S_total, pilot_stride, tiles_per_part, page_table);
                 } else {
-                    dsa_prefill_pilot_score_kernel<false, 4><<<pgrid, 256, DSA_PERSIST_SMEM_B, stream>>>(
+                    dsa_prefill_pilot_score_kernel_cutlass<false, 4><<<pgrid, 256, DSA_PERSIST_SMEM_B, stream>>>(
                         q_sub, w_sub, idx_k_cache, score_scratch, tb, sp, S_total, pilot_stride, tiles_per_part, page_table);
                 }
             }
         }
 
-        dsa_prefill_pilot_thresh_kernel<<<tb, 256, 0, stream>>>(
+        dsa_prefill_pilot_thresh_kernel_cutlass<<<tb, 256, 0, stream>>>(
             score_scratch, tb, sp, S_total, pilot_stride, topk, skip_pilot, force_bad_tau_mode, bq_mask,
             g_dsa_pf.tau, g_dsa_pf.gt_cnt, g_dsa_pf.eq_cnt, g_dsa_pf.repair_cnt);
 
@@ -6770,24 +6770,24 @@ void launch_dsa_indexer_score_topk_prefill(
         dim3 bgrid(n_qtiles, k_parts);
         if (is_8h) {
             if (use_native_fp8) {
-                dsa_prefill_persist_compact_kernel<true, 8><<<bgrid, 256, DSA_PERSIST_SMEM_B, stream>>>(
+                dsa_prefill_persist_compact_kernel_cutlass<true, 8><<<bgrid, 256, DSA_PERSIST_SMEM_B, stream>>>(
                     q_sub, w_sub, idx_k_cache, g_dsa_pf.tau,
                     g_dsa_pf.cand_buf, g_dsa_pf.eq_keys, g_dsa_pf.gt_cnt, g_dsa_pf.eq_cnt,
                     tb, sp, topk, k_parts, page_table);
             } else {
-                dsa_prefill_persist_compact_kernel<false, 8><<<bgrid, 256, DSA_PERSIST_SMEM_B, stream>>>(
+                dsa_prefill_persist_compact_kernel_cutlass<false, 8><<<bgrid, 256, DSA_PERSIST_SMEM_B, stream>>>(
                     q_sub, w_sub, idx_k_cache, g_dsa_pf.tau,
                     g_dsa_pf.cand_buf, g_dsa_pf.eq_keys, g_dsa_pf.gt_cnt, g_dsa_pf.eq_cnt,
                     tb, sp, topk, k_parts, page_table);
             }
         } else {
             if (use_native_fp8) {
-                dsa_prefill_persist_compact_kernel<true, 4><<<bgrid, 256, DSA_PERSIST_SMEM_B, stream>>>(
+                dsa_prefill_persist_compact_kernel_cutlass<true, 4><<<bgrid, 256, DSA_PERSIST_SMEM_B, stream>>>(
                     q_sub, w_sub, idx_k_cache, g_dsa_pf.tau,
                     g_dsa_pf.cand_buf, g_dsa_pf.eq_keys, g_dsa_pf.gt_cnt, g_dsa_pf.eq_cnt,
                     tb, sp, topk, k_parts, page_table);
             } else {
-                dsa_prefill_persist_compact_kernel<false, 4><<<bgrid, 256, DSA_PERSIST_SMEM_B, stream>>>(
+                dsa_prefill_persist_compact_kernel_cutlass<false, 4><<<bgrid, 256, DSA_PERSIST_SMEM_B, stream>>>(
                     q_sub, w_sub, idx_k_cache, g_dsa_pf.tau,
                     g_dsa_pf.cand_buf, g_dsa_pf.eq_keys, g_dsa_pf.gt_cnt, g_dsa_pf.eq_cnt,
                     tb, sp, topk, k_parts, page_table);
@@ -6795,7 +6795,7 @@ void launch_dsa_indexer_score_topk_prefill(
         }
 
         // Stage C: Certified Compact Top-2048 + Zero-Sync Exact Repair
-        dsa_prefill_certify_topk_kernel<<<tb, 256, 0, stream>>>(
+        dsa_prefill_certify_topk_kernel_cutlass<<<tb, 256, 0, stream>>>(
             g_dsa_pf.cand_buf, g_dsa_pf.eq_keys, g_dsa_pf.gt_cnt, g_dsa_pf.eq_cnt,
             topk_sub, g_dsa_pf.repair_ids, g_dsa_pf.repair_cnt, tb, sp, topk);
 
@@ -6806,25 +6806,25 @@ void launch_dsa_indexer_score_topk_prefill(
         if (fast_limit > 0) {
             dim3 rscore_grid(g_dsa_pf.sm_count, fast_limit);
             if (is_8h) {
-                dsa_prefill_repair_score_kernel<8><<<rscore_grid, 256, 0, stream>>>(
+                dsa_prefill_repair_score_kernel_cutlass<8><<<rscore_grid, 256, 0, stream>>>(
                     q_sub, w_sub, idx_k_cache, g_dsa_pf.repair_ids, g_dsa_pf.repair_cnt,
                     score_scratch, repair_stride, sp, page_table);
             } else {
-                dsa_prefill_repair_score_kernel<4><<<rscore_grid, 256, 0, stream>>>(
+                dsa_prefill_repair_score_kernel_cutlass<4><<<rscore_grid, 256, 0, stream>>>(
                     q_sub, w_sub, idx_k_cache, g_dsa_pf.repair_ids, g_dsa_pf.repair_cnt,
                     score_scratch, repair_stride, sp, page_table);
             }
-            dsa_prefill_repair_select_kernel<<<fast_limit, 256, 0, stream>>>(
+            dsa_prefill_repair_select_kernel_cutlass<<<fast_limit, 256, 0, stream>>>(
                 score_scratch, g_dsa_pf.repair_ids, g_dsa_pf.repair_cnt,
                 topk_sub, repair_stride, sp, topk);
         }
         if (tb > fast_limit) {
             if (is_8h) {
-                dsa_prefill_repair_overflow_kernel<8><<<tb - fast_limit, 256, 0, stream>>>(
+                dsa_prefill_repair_overflow_kernel_cutlass<8><<<tb - fast_limit, 256, 0, stream>>>(
                     q_sub, w_sub, idx_k_cache, g_dsa_pf.repair_ids, g_dsa_pf.repair_cnt,
                     topk_sub, sp, topk, fast_limit, page_table);
             } else {
-                dsa_prefill_repair_overflow_kernel<4><<<tb - fast_limit, 256, 0, stream>>>(
+                dsa_prefill_repair_overflow_kernel_cutlass<4><<<tb - fast_limit, 256, 0, stream>>>(
                     q_sub, w_sub, idx_k_cache, g_dsa_pf.repair_ids, g_dsa_pf.repair_cnt,
                     topk_sub, sp, topk, fast_limit, page_table);
             }
@@ -6840,7 +6840,7 @@ void launch_sparse_mqa_write_fp8_kv(
     const uint32_t* page_table)
 {
     if (T <= 0) return;
-    sparse_mqa_write_fp8_kv_kernel<<<T, 128, 0, stream>>>(qkv, kv_cache, T, start_pos, page_table);
+    sparse_mqa_write_fp8_kv_kernel_cutlass<<<T, 128, 0, stream>>>(qkv, kv_cache, T, start_pos, page_table);
 }
 
 static int g_smqa_h32_a2_ovr = -1; // Round 21 Bet 2b: -1=env(default on), 0=off, 1=on
@@ -6870,15 +6870,15 @@ void launch_sparse_mqa_fp8_attn_h32_owned(
     }();
     const bool use_a2 = (g_smqa_h32_a2_ovr >= 0) ? (g_smqa_h32_a2_ovr != 0) : env_h32_a2;
     if (env_h32_fp8) {
-        sparse_mqa_fp8_attn_tc_h32_e4m3_kernel<<<T_own, 256, 0, stream>>>(
+        sparse_mqa_fp8_attn_tc_h32_e4m3_kernel_cutlass<<<T_own, 256, 0, stream>>>(
             qkv_owned, kv_cache, topk_indices_owned, out_owned,
             T_own, T_full, start_pos, topk, rank, n_full_macros, q_tail, page_table);
     } else if (use_a2) {
-        sparse_mqa_fp8_attn_tc_h32_bk16_a2_kernel<<<T_own, 256, 0, stream>>>(
+        sparse_mqa_fp8_attn_tc_h32_bk16_a2_kernel_cutlass<<<T_own, 256, 0, stream>>>(
             qkv_owned, kv_cache, topk_indices_owned, out_owned,
             T_own, T_full, start_pos, topk, rank, n_full_macros, q_tail, page_table);
     } else {
-        sparse_mqa_fp8_attn_tc_h32_bk16_kernel<<<T_own, 256, 0, stream>>>(
+        sparse_mqa_fp8_attn_tc_h32_bk16_kernel_cutlass<<<T_own, 256, 0, stream>>>(
             qkv_owned, kv_cache, topk_indices_owned, out_owned,
             T_own, T_full, start_pos, topk, rank, n_full_macros, q_tail, page_table);
     }
@@ -6912,14 +6912,14 @@ void launch_sparse_mqa_fp8_attn(
             static bool s_bq4_attr = false;
             constexpr size_t BQ4_SMEM = 2 * 16 * SPARSE_MQA_FP8_ROW_BYTES + 4 * 16 * 256 * sizeof(__half); // 49,664 B
             if (!s_bq4_attr) {
-                cudaFuncSetAttribute(sparse_mqa_fp8_attn_dense_bq4_kernel,
+                cudaFuncSetAttribute(sparse_mqa_fp8_attn_dense_bq4_kernel_cutlass,
                     cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(BQ4_SMEM));
-                cudaFuncSetAttribute(sparse_mqa_fp8_attn_dense_bq4_kernel,
+                cudaFuncSetAttribute(sparse_mqa_fp8_attn_dense_bq4_kernel_cutlass,
                     cudaFuncAttributePreferredSharedMemoryCarveout, 100);
                 s_bq4_attr = true;
             }
             int blocks = (t_dense + 3) / 4;
-            sparse_mqa_fp8_attn_dense_bq4_kernel<<<blocks, 128, BQ4_SMEM, stream>>>(
+            sparse_mqa_fp8_attn_dense_bq4_kernel_cutlass<<<blocks, 128, BQ4_SMEM, stream>>>(
                 qkv, kv_cache, out, t_dense, start_pos, page_table);
             if (t_dense == T) return;
         } else {
@@ -6933,13 +6933,13 @@ void launch_sparse_mqa_fp8_attn(
 
         static bool s_mqa_tc_carveout = false;
         if (!s_mqa_tc_carveout) {
-            cudaFuncSetAttribute(sparse_mqa_fp8_attn_tc_kernel<16>,
+            cudaFuncSetAttribute(sparse_mqa_fp8_attn_tc_kernel_cutlass<16>,
                 cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-            cudaFuncSetAttribute(sparse_mqa_fp8_attn_tc_kernel<8>,
+            cudaFuncSetAttribute(sparse_mqa_fp8_attn_tc_kernel_cutlass<8>,
                 cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-            cudaFuncSetAttribute(sparse_mqa_fp8_attn_tc_v2_kernel<16, false>,
+            cudaFuncSetAttribute(sparse_mqa_fp8_attn_tc_v2_kernel_cutlass<16, false>,
                 cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-            cudaFuncSetAttribute(sparse_mqa_fp8_attn_tc_v2_kernel<16, true>,
+            cudaFuncSetAttribute(sparse_mqa_fp8_attn_tc_v2_kernel_cutlass<16, true>,
                 cudaFuncAttributePreferredSharedMemoryCarveout, 100);
             s_mqa_tc_carveout = true;
         }
@@ -6949,13 +6949,13 @@ void launch_sparse_mqa_fp8_attn(
         }();
         const int h16_mode = (env_smqa_h16_v2 >= 0) ? env_smqa_h16_v2 : (g_smqa_fitq2_r13_opt ? 2 : 0);
         if (h16_mode == 2) {
-            sparse_mqa_fp8_attn_tc_v2_kernel<16, true><<<T_rem, 128, 0, stream>>>(
+            sparse_mqa_fp8_attn_tc_v2_kernel_cutlass<16, true><<<T_rem, 128, 0, stream>>>(
                 qkv_rem, kv_cache, topk_rem, out_rem, T_rem, start_pos + t_dense, topk, page_table);
         } else if (h16_mode == 1) {
-            sparse_mqa_fp8_attn_tc_v2_kernel<16, false><<<T_rem, 128, 0, stream>>>(
+            sparse_mqa_fp8_attn_tc_v2_kernel_cutlass<16, false><<<T_rem, 128, 0, stream>>>(
                 qkv_rem, kv_cache, topk_rem, out_rem, T_rem, start_pos + t_dense, topk, page_table);
         } else {
-            sparse_mqa_fp8_attn_tc_kernel<16><<<T_rem, 128, 0, stream>>>(
+            sparse_mqa_fp8_attn_tc_kernel_cutlass<16><<<T_rem, 128, 0, stream>>>(
                 qkv_rem, kv_cache, topk_rem, out_rem, T_rem, start_pos + t_dense, topk, page_table);
         }
     } else if (n_heads == 8 && T > 8 && []() {
@@ -6979,14 +6979,14 @@ void launch_sparse_mqa_fp8_attn(
                 static bool s_bq8_attr = false;
                 constexpr size_t BQ8_SMEM = 2 * 16 * SPARSE_MQA_FP8_ROW_BYTES + 4 * 16 * 256 * sizeof(__half); // 49,664 B
                 if (!s_bq8_attr) {
-                    cudaFuncSetAttribute(sparse_mqa_fp8_attn_dense_bq8_h8_kernel,
+                    cudaFuncSetAttribute(sparse_mqa_fp8_attn_dense_bq8_h8_kernel_cutlass,
                         cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(BQ8_SMEM));
-                    cudaFuncSetAttribute(sparse_mqa_fp8_attn_dense_bq8_h8_kernel,
+                    cudaFuncSetAttribute(sparse_mqa_fp8_attn_dense_bq8_h8_kernel_cutlass,
                         cudaFuncAttributePreferredSharedMemoryCarveout, 100);
                     s_bq8_attr = true;
                 }
                 int blocks = (t_dense + 7) / 8;
-                sparse_mqa_fp8_attn_dense_bq8_h8_kernel<<<blocks, 128, BQ8_SMEM, stream>>>(
+                sparse_mqa_fp8_attn_dense_bq8_h8_kernel_cutlass<<<blocks, 128, BQ8_SMEM, stream>>>(
                     qkv, kv_cache, out, t_dense, start_pos, page_table);
                 if (t_dense == T) return;
             } else {
@@ -6998,25 +6998,25 @@ void launch_sparse_mqa_fp8_attn(
             __nv_bfloat16* out_rem       = out + static_cast<int64_t>(t_dense) * 8 * 256;
             static bool s_h8_tc_attr = false;
             if (!s_h8_tc_attr) {
-                cudaFuncSetAttribute(sparse_mqa_fp8_attn_tc_h8_kernel,
+                cudaFuncSetAttribute(sparse_mqa_fp8_attn_tc_h8_kernel_cutlass,
                     cudaFuncAttributePreferredSharedMemoryCarveout, 100);
                 s_h8_tc_attr = true;
             }
-            sparse_mqa_fp8_attn_tc_h8_kernel<<<T_rem, 128, 0, stream>>>(
+            sparse_mqa_fp8_attn_tc_h8_kernel_cutlass<<<T_rem, 128, 0, stream>>>(
                 qkv_rem, kv_cache, topk_rem, out_rem, T_rem, start_pos + t_dense, topk, page_table);
         } else {
             static bool s_mqa_tc8_carveout = false;
             if (!s_mqa_tc8_carveout) {
-                cudaFuncSetAttribute(sparse_mqa_fp8_attn_tc_kernel<8>,
+                cudaFuncSetAttribute(sparse_mqa_fp8_attn_tc_kernel_cutlass<8>,
                     cudaFuncAttributePreferredSharedMemoryCarveout, 100);
                 s_mqa_tc8_carveout = true;
             }
-            sparse_mqa_fp8_attn_tc_kernel<8><<<T, 128, 0, stream>>>(
+            sparse_mqa_fp8_attn_tc_kernel_cutlass<8><<<T, 128, 0, stream>>>(
                 qkv, kv_cache, topk_indices, out, T, start_pos, topk, page_table);
         }
     } else {
         dim3 grid(T, n_heads);
-        sparse_mqa_fp8_attn_kernel<<<grid, 128, 0, stream>>>(
+        sparse_mqa_fp8_attn_kernel_cutlass<<<grid, 128, 0, stream>>>(
             qkv, kv_cache, topk_indices, out, T, start_pos, topk, page_table, n_heads);
     }
 }
@@ -7029,7 +7029,7 @@ void launch_dsa_indexer_cache_k_only(
     const uint32_t* page_table)
 {
     if (T <= 0) return;
-    dsa_indexer_cache_k_only_kernel<<<T, 32, 0, stream>>>(k_normed, idx_k_cache, T, start_pos, page_table);
+    dsa_indexer_cache_k_only_kernel_cutlass<<<T, 32, 0, stream>>>(k_normed, idx_k_cache, T, start_pos, page_table);
 }
 
 void launch_sparse_mqa_write_fp8_kv_strided(
@@ -7042,7 +7042,7 @@ void launch_sparse_mqa_write_fp8_kv_strided(
     const uint32_t* page_table)
 {
     if (T <= 0) return;
-    sparse_mqa_write_fp8_kv_strided_kernel<<<T, 128, 0, stream>>>(
+    sparse_mqa_write_fp8_kv_strided_kernel_cutlass<<<T, 128, 0, stream>>>(
         kv_buf, row_stride, kv_col_offset, kv_cache, T, start_pos, page_table);
 }
 
@@ -7053,7 +7053,7 @@ void launch_dsa_indexer_cache_k_only_lanes(
 {
     if (batch.num_lanes <= 0 || batch.max_rows <= 0) return;
     dim3 g(batch.max_rows, batch.num_lanes);
-    dsa_indexer_cache_k_only_lanes_kernel<<<g, 32, 0, stream>>>(k_normed, batch);
+    dsa_indexer_cache_k_only_lanes_kernel_cutlass<<<g, 32, 0, stream>>>(k_normed, batch);
 }
 
 void launch_sparse_mqa_write_fp8_kv_strided_lanes(
@@ -7065,7 +7065,7 @@ void launch_sparse_mqa_write_fp8_kv_strided_lanes(
 {
     if (batch.num_lanes <= 0 || batch.max_rows <= 0) return;
     dim3 g(batch.max_rows, batch.num_lanes);
-    sparse_mqa_write_fp8_kv_strided_lanes_kernel<<<g, 128, 0, stream>>>(
+    sparse_mqa_write_fp8_kv_strided_lanes_kernel_cutlass<<<g, 128, 0, stream>>>(
         kv_buf, row_stride, kv_col_offset, batch);
 }
 
@@ -7083,7 +7083,7 @@ void launch_dsa_indexer_prep_and_cache_lanes(
     if (batch.num_lanes <= 0 || batch.max_rows <= 0) return;
     dim3 g(batch.max_rows, batch.num_lanes);
     int threads = (dsa_n_heads + 1) * 32;
-    dsa_indexer_prep_and_cache_lanes_kernel<<<g, threads, 0, stream>>>(
+    dsa_indexer_prep_and_cache_lanes_kernel_cutlass<<<g, threads, 0, stream>>>(
         q_raw, k_normed, weights_raw, weights_stride, q_fp8_out, weights_out, batch, dsa_n_heads);
 }
 
@@ -7109,7 +7109,7 @@ void launch_dsa_indexer_score_topk_lanes(
     }
     if (max_valid_all <= topk) {
         dim3 g(batch.max_rows, batch.num_lanes);
-        fill_causal_indices_lanes_kernel<<<g, 256, 0, stream>>>(topk_indices, batch, topk);
+        fill_causal_indices_lanes_kernel_cutlass<<<g, 256, 0, stream>>>(topk_indices, batch, topk);
         return;
     }
 
@@ -7117,10 +7117,10 @@ void launch_dsa_indexer_score_topk_lanes(
     if (static_cast<int64_t>(total_rows) * score_stride <= score_cap) {
         constexpr int WARPS = 8;
         dim3 score_grid((max_valid_all + WARPS - 1) / WARPS, batch.max_rows, batch.num_lanes);
-        dsa_indexer_score_lanes_kernel<<<score_grid, WARPS * 32, 0, stream>>>(
+        dsa_indexer_score_lanes_kernel_cutlass<<<score_grid, WARPS * 32, 0, stream>>>(
             q_fp8, weights, batch, score_scratch, topk, score_stride, dsa_n_heads);
         dim3 topk_grid(batch.max_rows, batch.num_lanes);
-        select_topk_radix_lanes_kernel<<<topk_grid, 256, 0, stream>>>(
+        select_topk_radix_lanes_kernel_cutlass<<<topk_grid, 256, 0, stream>>>(
             score_scratch, score_stride, topk_indices, batch, topk);
     } else {
         for (int l = 0; l < batch.num_lanes; ++l) {
@@ -7147,17 +7147,17 @@ void launch_sparse_mqa_fp8_attn_lanes(
 {
     if (batch.num_lanes <= 0 || batch.max_rows <= 0) return;
     dim3 g(batch.max_rows, n_heads, batch.num_lanes);
-    sparse_mqa_fp8_attn_lanes_kernel<<<g, 128, 0, stream>>>(qkv, batch, topk_indices, out, topk, n_heads);
+    sparse_mqa_fp8_attn_lanes_kernel_cutlass<<<g, 128, 0, stream>>>(qkv, batch, topk_indices, out, topk, n_heads);
 }
 
 void warmup_sparse_mqa_kernels() {
-    cudaFuncSetAttribute(sparse_mqa_fp8_attn_tc_kernel<16>,
+    cudaFuncSetAttribute(sparse_mqa_fp8_attn_tc_kernel_cutlass<16>,
         cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-    cudaFuncSetAttribute(sparse_mqa_fp8_attn_tc_kernel<8>,
+    cudaFuncSetAttribute(sparse_mqa_fp8_attn_tc_kernel_cutlass<8>,
         cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-    cudaFuncSetAttribute(sparse_mqa_fp8_attn_lanes_dev_tc_splitk_kernel<16>,
+    cudaFuncSetAttribute(sparse_mqa_fp8_attn_lanes_dev_tc_splitk_kernel_cutlass<16>,
         cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-    cudaFuncSetAttribute(sparse_mqa_fp8_attn_lanes_dev_tc_splitk_kernel<8>,
+    cudaFuncSetAttribute(sparse_mqa_fp8_attn_lanes_dev_tc_splitk_kernel_cutlass<8>,
         cudaFuncAttributePreferredSharedMemoryCarveout, 100);
     ensure_dsa_prefill_arena();
     ensure_dsa_decode_arena();
@@ -7171,7 +7171,7 @@ void launch_dsa_indexer_cache_k_only_lanes_dev(
 {
     if (num_lanes <= 0 || max_rows <= 0) return;
     dim3 g(max_rows, num_lanes);
-    dsa_indexer_cache_k_only_lanes_dev_kernel<<<g, 32, 0, stream>>>(k_normed, d_batch, cache_layer_idx);
+    dsa_indexer_cache_k_only_lanes_dev_kernel_cutlass<<<g, 32, 0, stream>>>(k_normed, d_batch, cache_layer_idx);
 }
 
 void launch_dsa_indexer_prep_and_cache_lanes_dev(
@@ -7189,10 +7189,10 @@ void launch_dsa_indexer_prep_and_cache_lanes_dev(
     if (num_lanes <= 0 || max_rows <= 0) return;
     dim3 g(max_rows, num_lanes);
     if (dsa_n_heads == 8) {
-        dsa_indexer_prep_and_cache_lanes_dev_kernel<8><<<g, 288, 0, stream>>>(
+        dsa_indexer_prep_and_cache_lanes_dev_kernel_cutlass<8><<<g, 288, 0, stream>>>(
             q_raw, k_normed, weights_raw, weights_stride, q_fp8_out, weights_out, d_batch, cache_layer_idx);
     } else {
-        dsa_indexer_prep_and_cache_lanes_dev_kernel<4><<<g, 160, 0, stream>>>(
+        dsa_indexer_prep_and_cache_lanes_dev_kernel_cutlass<4><<<g, 160, 0, stream>>>(
             q_raw, k_normed, weights_raw, weights_stride, q_fp8_out, weights_out, d_batch, cache_layer_idx);
     }
 }
@@ -7214,7 +7214,7 @@ void launch_dsa_indexer_score_topk_lanes_dev(
     if (num_lanes <= 0 || max_rows <= 0) return;
     if (!long_ctx) {
         dim3 g(max_rows, num_lanes);
-        fill_causal_indices_lanes_dev_kernel<<<g, 256, 0, stream>>>(topk_indices, d_batch, topk);
+        fill_causal_indices_lanes_dev_kernel_cutlass<<<g, 256, 0, stream>>>(topk_indices, d_batch, topk);
         return;
     }
 
@@ -7247,25 +7247,25 @@ void launch_dsa_indexer_score_topk_lanes_dev(
         if (ctas_per_lane > 48) ctas_per_lane = 48;
         dim3 score_grid(ctas_per_lane, num_lanes);
         if (s_dsa_shared_prefix != 0 && d_shared_plan != nullptr) {
-            dsa_indexer_score_lanes_dev_shared_kernel<<<score_grid, 128, 0, stream>>>(
+            dsa_indexer_score_lanes_dev_shared_kernel_cutlass<<<score_grid, 128, 0, stream>>>(
                 q_fp8, weights, d_batch, d_shared_plan, cache_layer_idx, score_scratch, topk);
         } else {
-            dsa_indexer_score_lanes_dev_wide_kernel<<<score_grid, 128, 0, stream>>>(
+            dsa_indexer_score_lanes_dev_wide_kernel_cutlass<<<score_grid, 128, 0, stream>>>(
                 q_fp8, weights, d_batch, cache_layer_idx, score_scratch, topk);
         }
 
         // 2B.2: Fixed-Grid 11-Bit Striped Parallel Radix Selector (16 stripes/row, 2 passes in L2!)
         dim3 sgrid(DEC_STRIPES, max_rows, num_lanes);
         dim3 rgrid(max_rows, num_lanes);
-        dsa_decode_hist11_kernel<<<sgrid, 256, 0, stream>>>(
+        dsa_decode_hist11_kernel_cutlass<<<sgrid, 256, 0, stream>>>(
             score_scratch, d_batch, g_dsa_dec.stripe_hist, topk);
-        dsa_decode_reduce_hist_kernel<<<rgrid, 256, 0, stream>>>(
+        dsa_decode_reduce_hist_kernel_cutlass<<<rgrid, 256, 0, stream>>>(
             d_batch, g_dsa_dec.stripe_hist, g_dsa_dec.top11_thresh, g_dsa_dec.gt_total,
             g_dsa_dec.out_cnt, g_dsa_dec.cand_cnt, topk_indices, topk);
-        dsa_decode_collect_kernel<<<sgrid, 256, 0, stream>>>(
+        dsa_decode_collect_kernel_cutlass<<<sgrid, 256, 0, stream>>>(
             score_scratch, d_batch, g_dsa_dec.top11_thresh, g_dsa_dec.out_cnt,
             g_dsa_dec.cand_cnt, topk_indices, g_dsa_dec.dec_cand, topk);
-        dsa_decode_finish_boundary_kernel<<<rgrid, 256, 0, stream>>>(
+        dsa_decode_finish_boundary_kernel_cutlass<<<rgrid, 256, 0, stream>>>(
             score_scratch, d_batch, g_dsa_dec.top11_thresh, g_dsa_dec.gt_total,
             g_dsa_dec.cand_cnt, g_dsa_dec.dec_cand, topk_indices, topk);
         return;
@@ -7291,34 +7291,34 @@ void launch_dsa_indexer_score_topk_lanes_dev(
             if (ctas_per_lane < 16) ctas_per_lane = 16;
             if (ctas_per_lane > 96) ctas_per_lane = 96;
             dim3 h8_grid(ctas_per_lane, num_lanes);
-            dsa_indexer_score_lanes_dev_wide_h8_kernel<<<h8_grid, 128, 0, stream>>>(
+            dsa_indexer_score_lanes_dev_wide_h8_kernel_cutlass<<<h8_grid, 128, 0, stream>>>(
                 q_fp8, weights, d_batch, cache_layer_idx, score_scratch, topk);
         } else {
-            dsa_indexer_score_lanes_dev_kernel<8><<<score_grid, WARPS * 32, 0, stream>>>(
+            dsa_indexer_score_lanes_dev_kernel_cutlass<8><<<score_grid, WARPS * 32, 0, stream>>>(
                 q_fp8, weights, d_batch, cache_layer_idx, score_scratch, topk);
         }
         if (g_dsa_dec.ready && eff_rows <= DEC_MAX_ROWS && max_rows <= 8) {
             dim3 sgrid(DEC_STRIPES, max_rows, num_lanes);
             dim3 rgrid(max_rows, num_lanes);
-            dsa_decode_hist11_kernel<<<sgrid, 256, 0, stream>>>(
+            dsa_decode_hist11_kernel_cutlass<<<sgrid, 256, 0, stream>>>(
                 score_scratch, d_batch, g_dsa_dec.stripe_hist, topk);
-            dsa_decode_reduce_hist_kernel<<<rgrid, 256, 0, stream>>>(
+            dsa_decode_reduce_hist_kernel_cutlass<<<rgrid, 256, 0, stream>>>(
                 d_batch, g_dsa_dec.stripe_hist, g_dsa_dec.top11_thresh, g_dsa_dec.gt_total,
                 g_dsa_dec.out_cnt, g_dsa_dec.cand_cnt, topk_indices, topk);
-            dsa_decode_collect_kernel<<<sgrid, 256, 0, stream>>>(
+            dsa_decode_collect_kernel_cutlass<<<sgrid, 256, 0, stream>>>(
                 score_scratch, d_batch, g_dsa_dec.top11_thresh, g_dsa_dec.out_cnt,
                 g_dsa_dec.cand_cnt, topk_indices, g_dsa_dec.dec_cand, topk);
-            dsa_decode_finish_boundary_kernel<<<rgrid, 256, 0, stream>>>(
+            dsa_decode_finish_boundary_kernel_cutlass<<<rgrid, 256, 0, stream>>>(
                 score_scratch, d_batch, g_dsa_dec.top11_thresh, g_dsa_dec.gt_total,
                 g_dsa_dec.cand_cnt, g_dsa_dec.dec_cand, topk_indices, topk);
             return;
         }
     } else {
-        dsa_indexer_score_lanes_dev_kernel<4><<<score_grid, WARPS * 32, 0, stream>>>(
+        dsa_indexer_score_lanes_dev_kernel_cutlass<4><<<score_grid, WARPS * 32, 0, stream>>>(
             q_fp8, weights, d_batch, cache_layer_idx, score_scratch, topk);
     }
     dim3 topk_grid(max_rows, num_lanes);
-    select_topk_radix_lanes_dev_kernel<<<topk_grid, 256, 0, stream>>>(
+    select_topk_radix_lanes_dev_kernel_cutlass<<<topk_grid, 256, 0, stream>>>(
         score_scratch, topk_indices, d_batch, topk);
 }
 
@@ -7332,7 +7332,7 @@ void launch_sparse_mqa_write_fp8_kv_strided_lanes_dev(
 {
     if (num_lanes <= 0 || max_rows <= 0) return;
     dim3 g(max_rows, num_lanes);
-    sparse_mqa_write_fp8_kv_strided_lanes_dev_kernel<<<g, 128, 0, stream>>>(
+    sparse_mqa_write_fp8_kv_strided_lanes_dev_kernel_cutlass<<<g, 128, 0, stream>>>(
         kv_buf, row_stride, kv_col_offset, d_batch, cache_layer_idx);
 }
 
@@ -7372,27 +7372,27 @@ void launch_sparse_mqa_fp8_attn_lanes_dev(
         dim3 g_sp(num_splits, max_rows, num_lanes);
         dim3 g_mg(max_rows, num_lanes);
         if (n_heads == 8) {
-            sparse_mqa_fp8_attn_lanes_dev_tc_splitk_kernel<8><<<g_sp, 128, 0, stream>>>(
+            sparse_mqa_fp8_attn_lanes_dev_tc_splitk_kernel_cutlass<8><<<g_sp, 128, 0, stream>>>(
                 qkv, d_batch, cache_layer_idx, topk_indices,
                 g_dsa_dec.attn_o_part, g_dsa_dec.attn_m_part, g_dsa_dec.attn_l_part,
                 topk, num_splits);
             if (num_splits == 12) {
-                sparse_mqa_splitk_merge_kernel<12, 8><<<g_mg, 256, 0, stream>>>(
+                sparse_mqa_splitk_merge_kernel_cutlass<12, 8><<<g_mg, 256, 0, stream>>>(
                     d_batch, g_dsa_dec.attn_o_part, g_dsa_dec.attn_m_part, g_dsa_dec.attn_l_part, out);
             } else {
-                sparse_mqa_splitk_merge_kernel<8, 8><<<g_mg, 256, 0, stream>>>(
+                sparse_mqa_splitk_merge_kernel_cutlass<8, 8><<<g_mg, 256, 0, stream>>>(
                     d_batch, g_dsa_dec.attn_o_part, g_dsa_dec.attn_m_part, g_dsa_dec.attn_l_part, out);
             }
         } else {
-            sparse_mqa_fp8_attn_lanes_dev_tc_splitk_kernel<16><<<g_sp, 128, 0, stream>>>(
+            sparse_mqa_fp8_attn_lanes_dev_tc_splitk_kernel_cutlass<16><<<g_sp, 128, 0, stream>>>(
                 qkv, d_batch, cache_layer_idx, topk_indices,
                 g_dsa_dec.attn_o_part, g_dsa_dec.attn_m_part, g_dsa_dec.attn_l_part,
                 topk, num_splits);
             if (num_splits == 12) {
-                sparse_mqa_splitk_merge_kernel<12, 16><<<g_mg, 256, 0, stream>>>(
+                sparse_mqa_splitk_merge_kernel_cutlass<12, 16><<<g_mg, 256, 0, stream>>>(
                     d_batch, g_dsa_dec.attn_o_part, g_dsa_dec.attn_m_part, g_dsa_dec.attn_l_part, out);
             } else {
-                sparse_mqa_splitk_merge_kernel<8, 16><<<g_mg, 256, 0, stream>>>(
+                sparse_mqa_splitk_merge_kernel_cutlass<8, 16><<<g_mg, 256, 0, stream>>>(
                     d_batch, g_dsa_dec.attn_o_part, g_dsa_dec.attn_m_part, g_dsa_dec.attn_l_part, out);
             }
         }
@@ -7400,7 +7400,7 @@ void launch_sparse_mqa_fp8_attn_lanes_dev(
     }
 
     dim3 g(max_rows, n_heads, num_lanes);
-    sparse_mqa_fp8_attn_lanes_dev_kernel<<<g, 128, 0, stream>>>(
+    sparse_mqa_fp8_attn_lanes_dev_kernel_cutlass<<<g, 128, 0, stream>>>(
         qkv, d_batch, cache_layer_idx, topk_indices, out, topk, n_heads);
 }
 

@@ -451,8 +451,15 @@ void NemoChonkEngine::allocate_scratchpads() {
         const char* e = std::getenv("NC_FITQ2_MOE_OG10");
         return e ? (std::atoi(e) != 0) : true;
     }();
+    bool has_ragged_fitq_moe = false;
+    for (const auto& blk : weights_.blocks) {
+        if (blk.spec.ffn == FfnType::MOE && blk.moe.experts.fitq_expert_meta != nullptr) {
+            has_ragged_fitq_moe = true;
+            break;
+        }
+    }
     const bool fitq2_tp4_og10 =
-        is_fitq2_model && (tp == 2 || tp == 4) && env_fitq2_moe_og10_alloc && env_fitq2_moe_m64_alloc &&
+        is_fitq2_model && !has_ragged_fitq_moe && (tp == 2 || tp == 4) && env_fitq2_moe_og10_alloc && env_fitq2_moe_m64_alloc &&
         env_fitq2_moe_k128_alloc && env_fitq2_moe_og_alloc && ((moe_L & 127) == 0);
     if (is_fitq2_tp24 && B > 2048) {
         const char* e_mtp = std::getenv("NC_MTP_CACHE_ONLY");
@@ -769,7 +776,7 @@ void NemoChonkEngine::free_scratchpads() {
 }
 
 bool NemoChonkEngine::init(const RuntimeConfig& rt) {
-    device_ = detect_device(0);
+    device_ = detect_device(rt.cuda_device);
     NC_CUDA_CHECK(cudaSetDevice(device_.device_id));
     std::printf("[engine] Target GPU: %s (SM %d.%d, %d SMs, %.1f GiB) -> Profile: %s\n",
                 device_.name.c_str(), device_.sm_major, device_.sm_minor, device_.sm_count,
@@ -923,8 +930,31 @@ bool NemoChonkEngine::init(const RuntimeConfig& rt) {
             int v = std::atoi(e);
             if (v > 0) req_pages = v;
         }
-        size_t avail_for_kv = (mem_budget > reserved + non_kv_state)
-            ? (mem_budget - reserved - non_kv_state) : (2ULL * 1024 * 1024 * 1024);
+        size_t avail_for_kv = 0;
+        if (!device_.is_spark && device_.is_pro6000) {
+            // Discrete 96 GiB RTX PRO 6000: compute exact free VRAM directly via cudaMemGetInfo instead of
+            // Spark unified-RAM 90% + 6 GiB penalty, maximizing shared KV pool (1M+ context!).
+            size_t free_vram = 0, total_vram = 0;
+            NC_CUDA_CHECK(cudaMemGetInfo(&free_vram, &total_vram));
+            double res_gib = 3.2; // covers ~1.7 GiB scratch + ~0.3 GiB FITQ/cuBLAS/graphs + ~1.2 GiB runtime cushion
+            if (const char* er = std::getenv("NC_PRO6000_MEM_RESERVE_GIB")) {
+                double v = std::atof(er);
+                if (v >= 1.5 && v <= 32.0) res_gib = v;
+            }
+            size_t disc_reserve = static_cast<size_t>(res_gib * 1024.0 * 1024.0 * 1024.0);
+            avail_for_kv = (free_vram > disc_reserve + non_kv_state)
+                ? (free_vram - disc_reserve - non_kv_state)
+                : (1ULL * 1024 * 1024 * 1024);
+            std::printf("[state] Discrete RTX PRO 6000 VRAM fit: free=%.2f GiB, non_kv=%.2f GiB, reserve=%.2f GiB -> avail_for_kv=%.2f GiB\n",
+                        free_vram / (1024.0 * 1024.0 * 1024.0),
+                        non_kv_state / (1024.0 * 1024.0 * 1024.0),
+                        res_gib,
+                        avail_for_kv / (1024.0 * 1024.0 * 1024.0));
+            std::fflush(stdout);
+        } else {
+            avail_for_kv = (mem_budget > reserved + non_kv_state)
+                ? (mem_budget - reserved - non_kv_state) : (2ULL * 1024 * 1024 * 1024);
+        }
         int max_fit_pages = static_cast<int>(avail_for_kv / bundled_page_bytes);
         int min_pages_1slot = (rt.max_seq_len + KV_PAGE_TOKENS - 1) / KV_PAGE_TOKENS;
         int actual_pages = std::max(std::min(min_pages_1slot, std::max(256, max_fit_pages)),
@@ -1003,7 +1033,7 @@ bool NemoChonkEngine::init(const RuntimeConfig& rt) {
             std::printf("[state] Note: allocated %d KV pages vs local fit estimate %d.\n",
                         kv_pool_.page_capacity, max_fit_pages);
         }
-        if (reserved + total_state_all > mem_budget) {
+        if (device_.is_spark && reserved + total_state_all > mem_budget) {
             size_t over = reserved + total_state_all - mem_budget;
             std::printf("[state] WARNING: paged state + weights + 6 GiB reserve exceeds 90%% budget by %.1f MiB (slots=%d pages=%d).\n",
                         static_cast<double>(over) / (1024.0 * 1024.0), actual_slots, kv_pool_.page_capacity);
@@ -1496,9 +1526,14 @@ void NemoChonkEngine::prepare_prefill_dense_weights() {
                 double rg = std::atof(er);
                 if (rg >= 2.0 && rg <= 64.0) spark_reserve = static_cast<size_t>(rg * 1024.0 * 1024.0 * 1024.0);
             }
-            const size_t reserve_margin = device_.is_spark
-                ? spark_reserve
+            size_t disc_optc_res = device_.is_pro6000
+                ? static_cast<size_t>(1.5 * 1024.0 * 1024.0 * 1024.0)
                 : (4ULL * 1024 * 1024 * 1024);
+            if (const char* er = std::getenv("NC_PRO6000_OPTC_RESERVE_GIB")) {
+                double rg = std::atof(er);
+                if (rg >= 0.5 && rg <= 32.0) disc_optc_res = static_cast<size_t>(rg * 1024.0 * 1024.0 * 1024.0);
+            }
+            const size_t reserve_margin = device_.is_spark ? spark_reserve : disc_optc_res;
             size_t budget = (avail > reserve_margin) ? (avail - reserve_margin) : 0;
             // Symmetric cap on Spark TP=2/4: 1.17 GiB admits the top marginal-ms/GiB-over-transient set
             // (shared.w1 + dense.w1/w2 + gdp.wo) while keeping spark5 MemAvailable >= 13-14 GiB!
@@ -1516,8 +1551,7 @@ void NemoChonkEngine::prepare_prefill_dense_weights() {
                         gdp_wo_full_pre_bytes += static_cast<size_t>(blk.gdp.wo_full.N) *
                                                  static_cast<size_t>(blk.gdp.wo_full.K);
                     } else {
-                        const size_t w_words = (blk.gdp.wo_full.fitq_code == FitqCode::FQ6) ? 48ULL :
-                                               ((blk.gdp.wo_full.fitq_code == FitqCode::FQ5) ? 40ULL : 28ULL);
+                        const size_t w_words = static_cast<size_t>(fitq_tile_words(blk.gdp.wo_full.fitq_code));
                         gdp_wo_full_pre_bytes += static_cast<size_t>(blk.gdp.wo_full.N / 16) *
                                                  static_cast<size_t>(blk.gdp.wo_full.K / 16) * w_words * 4ULL;
                     }
@@ -1572,8 +1606,9 @@ void NemoChonkEngine::prepare_prefill_dense_weights() {
             size_t bytes_admit = 0;
             for (LinearWeight* pw : optc_cands) {
                 if (pw->mode != WeightQuantMode::FITQ2) continue;
-                if (pw->fitq_optc_shadow != nullptr) continue; // Already resident (e.g., R20 zero-copy shared_w1 view)
-                if (pw->fitq_code != FitqCode::FQ5 && pw->fitq_code != FitqCode::FQ6) continue;
+                if (pw->fitq_optc_shadow != nullptr) continue; // Already resident (PLAIN8 or R20 shared_w1 view)
+                if (pw->fitq_code != FitqCode::FQ4P5 && pw->fitq_code != FitqCode::FQ5 &&
+                    pw->fitq_code != FitqCode::FQ5P5 && pw->fitq_code != FitqCode::FQ6) continue;
                 if ((pw->N & 127) != 0 || (pw->K & 127) != 0) continue;
                 size_t need = static_cast<size_t>(pw->N) * static_cast<size_t>(pw->K);
                 if (need > budget) continue;
@@ -1864,6 +1899,40 @@ void NemoChonkEngine::run_gdp_layer_lanes(
     }
 }
 
+void NemoChonkEngine::run_smqa_qkv_proj(
+    const SparseMqaLayerWeights& smqa,
+    const __nv_bfloat16* normed_in,
+    int rows,
+    bool is_prefill,
+    cudaStream_t stream)
+{
+    if (smqa.wkv_bf16.data == nullptr) {
+        if (is_prefill) {
+            run_prefill_dense_linear(normed_in, nullptr, nullptr, smqa.wqkv, 2,
+                                     scratch_.smqa_qkv, rows, false, stream);
+        } else {
+            launch_linear(lt_handle_, normed_in, smqa.wqkv, scratch_.smqa_qkv,
+                          scratch_.w_dequant, scratch_.w_dequant_bytes, rows, false, stream);
+        }
+        return;
+    }
+    // Split path: FITQ2/PLAIN8 wq -> scratch_.smqa_attn_out, exact BF16 wk+wv -> scratch_.gdp_attn_out,
+    // then pack [Q, KV] -> scratch_.smqa_qkv (100% alias-safe and 0 extra VRAM!).
+    const int q_dim  = smqa.wqkv.N;
+    const int kv_dim = smqa.wkv_bf16.N;
+    if (is_prefill) {
+        run_prefill_dense_linear(normed_in, nullptr, nullptr, smqa.wqkv, 2,
+                                 scratch_.smqa_attn_out, rows, false, stream);
+    } else {
+        launch_linear(lt_handle_, normed_in, smqa.wqkv, scratch_.smqa_attn_out,
+                      scratch_.w_dequant, scratch_.w_dequant_bytes, rows, false, stream);
+    }
+    launch_linear(lt_handle_, normed_in, smqa.wkv_bf16, scratch_.gdp_attn_out,
+                  nullptr, 0, rows, false, stream);
+    launch_pack_q_kv_rows(scratch_.smqa_attn_out, scratch_.gdp_attn_out,
+                          scratch_.smqa_qkv, rows, q_dim, kv_dim, stream);
+}
+
 void NemoChonkEngine::run_sparse_mqa_layer(
     const SparseMqaLayerWeights& smqa,
     int cache_layer_idx,
@@ -1917,7 +1986,7 @@ void NemoChonkEngine::run_sparse_mqa_layer(
         return e ? std::atoi(e) : 2048;
     }();
 
-    const bool is_fitq2_tp2_dsa = (tp_.world() == 2) && (smqa.idx_wq_b.mode == WeightQuantMode::FITQ2);
+    const bool is_fitq2_tp2_dsa = (tp_.world() == 2) && (weights_.lm_head.mode == WeightQuantMode::FITQ2);
     const bool is_nano_tp2_dsa  = (tp_.world() == 2) && weights_.cfg.is_nano();
     const bool use_dsa_sp =
         env_v7_dsa_sp && tp_.active() && tp_.rdma_active() && (tp_.world() == 4 || is_fitq2_tp2_dsa || is_nano_tp2_dsa) &&
@@ -2028,8 +2097,7 @@ void NemoChonkEngine::run_sparse_mqa_layer(
         // 4. Overlap QKV projection (if needed), FP8 KV write, and dense short-row attention [0..t_short)
         //    on main_stream_ behind DSA top-K AG on rdma_stream_!
         if (!precomputed_qkv) {
-            run_prefill_dense_linear(normed_in, nullptr, nullptr, smqa.wqkv, 2,
-                                     scratch_.smqa_qkv, T, false, main_stream_);
+            run_smqa_qkv_proj(smqa, normed_in, T, /*is_prefill=*/true, main_stream_);
         }
         launch_sparse_mqa_write_fp8_kv_strided(
             scratch_.smqa_qkv, qkv_local, q_local, kv_cache, T, start_pos, main_stream_, pt);
@@ -2096,8 +2164,7 @@ void NemoChonkEngine::run_sparse_mqa_layer(
 
         // 2. QKV projection (Q sharded by TP, K/V replicated) + write exact 528-byte FP8 KV rows
         if (!precomputed_qkv) {
-            run_prefill_dense_linear(normed_in, nullptr, nullptr, smqa.wqkv, 2,
-                                     scratch_.smqa_qkv, T, false, main_stream_);
+            run_smqa_qkv_proj(smqa, normed_in, T, /*is_prefill=*/true, main_stream_);
         }
         launch_sparse_mqa_write_fp8_kv_strided(
             scratch_.smqa_qkv, qkv_local, q_local, kv_cache, T, start_pos, main_stream_, pt);
@@ -2281,8 +2348,7 @@ void NemoChonkEngine::run_sparse_mqa_layer_lanes(
     launch_layernorm(scratch_.idx_kw_raw, smqa.idx_k_norm_w, smqa.idx_k_norm_b,
                      scratch_.idx_k_norm, total_rows, cfg.dsa_head_dim, cfg.dsa_norm_eps, main_stream_, dsa_kw);
 
-    launch_linear(lt_handle_, normed_in, smqa.wqkv, scratch_.smqa_qkv,
-                  scratch_.w_dequant, scratch_.w_dequant_bytes, total_rows, false, main_stream_);
+    run_smqa_qkv_proj(smqa, normed_in, total_rows, /*is_prefill=*/false, main_stream_);
 
     static const bool env_batched_smqa = []() {
         const char* e = std::getenv("NC_USE_BATCHED_SMQA");
@@ -2411,11 +2477,17 @@ void NemoChonkEngine::run_routed_moe_pre_ar(
 static inline LinearWeight slice_fitq_linear_rows(const LinearWeight& W, int row0, int nr) {
     LinearWeight sub = W;
     sub.N = nr;
-    sub.fitq_optc_shadow = nullptr;
-    sub.fitq_u8_shadow   = nullptr;
-    const size_t k_tiles = static_cast<size_t>(W.K >> 4);
-    const size_t w_words = static_cast<size_t>(fitq_tile_words(W.fitq_code));
-    sub.data = static_cast<uint32_t*>(W.data) + static_cast<size_t>(row0 >> 4) * k_tiles * w_words;
+    sub.fitq_u8_shadow = nullptr;
+    if (W.fitq_code == FitqCode::PLAIN8) {
+        sub.data = nullptr;
+        sub.fitq_optc_shadow = W.fitq_optc_shadow +
+            static_cast<size_t>(row0 >> 7) * static_cast<size_t>(W.K >> 6) * 512ULL;
+    } else {
+        sub.fitq_optc_shadow = nullptr;
+        const size_t k_tiles = static_cast<size_t>(W.K >> 4);
+        const size_t w_words = static_cast<size_t>(fitq_tile_words(W.fitq_code));
+        sub.data = static_cast<uint32_t*>(W.data) + static_cast<size_t>(row0 >> 4) * k_tiles * w_words;
+    }
     sub.fitq_s_row = W.fitq_s_row + row0;
     if (W.fitq_sign_out != nullptr) sub.fitq_sign_out = W.fitq_sign_out + (row0 >> 5);
     return sub;
@@ -3170,7 +3242,7 @@ void NemoChonkEngine::forward_trunk_range(
         // Round 2 Phase 2B: Non-spinning 1-warp-gate 2-window prefill RDMA overlap on all 36 MoE blocks!
         // Window 1 hides mixer_out AR (44/88 MiB) behind routed MoE; Window 2 hides moe_latent_o AR (12/24 MiB)
         // behind wide_write_dual_read_rmsnorm + shared_expert (zero cuBLAS aliasing, 47.9/48 SMs free!).
-        const bool is_fitq2_moe = is_moe && (blk.moe.routed_up_proj.mode == WeightQuantMode::FITQ2);
+        const bool is_fitq2_moe = is_moe && blk.moe.experts.is_fitq2;
         const bool overlap_prefill_rdma =
             env_prefill_rdma_overlap && (env_prefill_kshard_up_top || is_fitq2_moe) && is_moe &&
             tp_.active() && tp_.rdma_active() && (rdma_stream_ != nullptr) &&
@@ -3199,6 +3271,7 @@ void NemoChonkEngine::forward_trunk_range(
             p2b_base_ok && (blk.spec.ffn == FfnType::NONE) &&
             (bi + 1 < end_block) && (bi + 1 < n_blocks) &&
             (weights_.blocks[bi + 1].spec.mixer == MixerType::SPARSE_MQA) &&
+            (weights_.blocks[bi + 1].smqa.wkv_bf16.data == nullptr) &&
             ((dense_prefill_mx8_mask_ & 2) == 0);
         const bool mixer_defer = defer_mixer_ar || overlap_prefill_moe || overlap_prefill_rdma ||
                                  can_pipe_dense_in || can_pipe_none_smqa || use_seq_prefill;
@@ -4783,7 +4856,7 @@ void NemoChonkEngine::forward_trunk_range(
             const LinearWeight& W_aux, __nv_bfloat16* Y_aux,
             __nv_bfloat16* bf16_tile, int rows, int max_tile_k, bool keep_full_out1, cudaStream_t st)
         {
-            const int c_m = static_cast<int>(W_main.fitq_code);
+            const bool need_sum_m = fitq_needs_a8_sum(W_main.fitq_code);
             uint32_t* pf_aq = nullptr;
             float* pf_asc = nullptr;
             float* pf_asum = nullptr;
@@ -4806,7 +4879,7 @@ void NemoChonkEngine::forward_trunk_range(
                         rd1_l, n1_w, W_main.fitq_sign_in,
                         pf_aq + static_cast<size_t>(k0) * (W_main.K >> 2),
                         pf_asc + static_cast<size_t>(k0) * (W_main.K >> 7),
-                        (c_m == 2) ? (pf_asum + k0) : nullptr,
+                        need_sum_m ? (pf_asum + k0) : nullptr,
                         out1_ptr,
                         rd2_l, n2_w, o2 ? (o2 + gd) : nullptr,
                         kb, cfg.dim, cfg.num_residual_streams, cfg.norm_eps, st);
@@ -4815,7 +4888,7 @@ void NemoChonkEngine::forward_trunk_range(
                                   nullptr, 0, kb, false, st);
                 }
                 launch_fitq_linear_prequant(
-                    pf_aq, pf_asc, (c_m == 2) ? pf_asum : nullptr,
+                    pf_aq, pf_asc, need_sum_m ? pf_asum : nullptr,
                     W_main, optc_w,
                     Y_main + static_cast<size_t>(m0) * W_main.N,
                     mb, false, st);
@@ -4868,7 +4941,8 @@ void NemoChonkEngine::forward_trunk_range(
                 env_fitq2_win3_pipe && p2b_base_ok && is_fitq2_tp2_p2b &&
                 !is_yield_boundary && (bi + 1 < end_block) && (bi + 1 < n_blocks);
             const bool win3_pipe_gdp  = win3_pipe_base && (weights_.blocks[bi + 1].spec.mixer == MixerType::GDP);
-            const bool win3_pipe_smqa = win3_pipe_base && (weights_.blocks[bi + 1].spec.mixer == MixerType::SPARSE_MQA);
+            const bool win3_pipe_smqa = win3_pipe_base && (weights_.blocks[bi + 1].spec.mixer == MixerType::SPARSE_MQA) &&
+                                        (weights_.blocks[bi + 1].smqa.wkv_bf16.data == nullptr);
             const bool use_a8_win3 = env_tp2_wide_a8_mixer && (tp_.world() == 2) &&
                 (cfg.dim <= 6144) && ((cfg.dim & 127) == 0) && (next_r1_logit != nullptr) &&
                 (win3_pipe_gdp
@@ -6192,8 +6266,7 @@ void NemoChonkEngine::emit_trunk_dev_kernels(
                           scratch_.w_dequant, scratch_.w_dequant_bytes, total_rows, false, main_stream_);
             launch_layernorm(scratch_.idx_kw_raw, smqa.idx_k_norm_w, smqa.idx_k_norm_b,
                              scratch_.idx_k_norm, total_rows, 128, cfg.dsa_norm_eps, main_stream_, 132);
-            launch_linear(lt_handle_, scratch_.normed_a, smqa.wqkv, scratch_.smqa_qkv,
-                          scratch_.w_dequant, scratch_.w_dequant_bytes, total_rows, false, main_stream_);
+            run_smqa_qkv_proj(smqa, scratch_.normed_a, total_rows, /*is_prefill=*/false, main_stream_);
             if (long_ctx) {
                 launch_dsa_indexer_prep_and_cache_lanes_dev(
                     scratch_.idx_q_raw, scratch_.idx_k_norm, scratch_.idx_kw_raw + 128, 132,
@@ -6335,11 +6408,12 @@ void NemoChonkEngine::emit_trunk_dev_kernels_flash_tp(
     // Round 17: Band-interleaved L2 weight prefetch plans executed by extra CTAs during decode AllReduce waits!
     const int pf_ctas = use_ar_v2 ? pf_plan_ctas_ : 0;
     auto pf_add = [](RdmaPfPlan& pl, const LinearWeight& W) {
-        if (W.data == nullptr || pl.n_seg >= RdmaPfPlan::MAX_SEG) return;
+        const void* wptr = (W.data != nullptr) ? W.data : static_cast<const void*>(W.fitq_optc_shadow);
+        if (wptr == nullptr || pl.n_seg >= RdmaPfPlan::MAX_SEG) return;
         RdmaPfSegment& sg = pl.seg[pl.n_seg];
-        sg.ptr = static_cast<const uint8_t*>(W.data);
+        sg.ptr = static_cast<const uint8_t*>(wptr);
         const size_t bytes = W.data_bytes();
-        const int bands = (W.mode == WeightQuantMode::FITQ2) ? (W.N >> 4) : 1;
+        const int bands = (W.mode == WeightQuantMode::FITQ2 && W.data != nullptr) ? (W.N >> 4) : 1;
         if (bands <= 0 || (bytes / bands) % 128 != 0 || (reinterpret_cast<uintptr_t>(sg.ptr) & 127u) != 0) {
             sg.bands = 1; sg.band_lines = static_cast<uint32_t>(bytes >> 7);
         } else {
@@ -6439,8 +6513,7 @@ void NemoChonkEngine::emit_trunk_dev_kernels_flash_tp(
             launch_layernorm(scratch_.idx_kw_raw, smqa.idx_k_norm_w, smqa.idx_k_norm_b,
                              scratch_.idx_k_norm, total_rows, cfg.dsa_head_dim, cfg.dsa_norm_eps,
                              main_stream_, dsa_kw);
-            launch_linear(lt_handle_, scratch_.normed_a, smqa.wqkv, scratch_.smqa_qkv,
-                          scratch_.w_dequant, scratch_.w_dequant_bytes, total_rows, false, main_stream_);
+            run_smqa_qkv_proj(smqa, scratch_.normed_a, total_rows, /*is_prefill=*/false, main_stream_);
             if (long_ctx) {
                 launch_dsa_indexer_prep_and_cache_lanes_dev(
                     scratch_.idx_q_raw, scratch_.idx_k_norm, scratch_.idx_kw_raw + cfg.dsa_head_dim, dsa_kw,
@@ -6473,9 +6546,10 @@ void NemoChonkEngine::emit_trunk_dev_kernels_flash_tp(
         const void* pf_next_ptr = nullptr;
         uint32_t pf_next_bytes  = 0u;
         auto pick_pf = [&](const LinearWeight& W, const void*& p, uint32_t& b) {
-            if (rdma_l2pf_bytes_ == 0u || W.data == nullptr) { p = nullptr; b = 0u; return; }
+            const void* wptr = (W.data != nullptr) ? W.data : static_cast<const void*>(W.fitq_optc_shadow);
+            if (rdma_l2pf_bytes_ == 0u || wptr == nullptr) { p = nullptr; b = 0u; return; }
             size_t wb = W.data_bytes();
-            p = W.data;
+            p = wptr;
             b = static_cast<uint32_t>(std::min<size_t>(rdma_l2pf_bytes_, wb));
         };
         RdmaPfPlan pl_next = pf_new();
@@ -6544,8 +6618,8 @@ void NemoChonkEngine::emit_trunk_dev_kernels_flash_tp(
                 a8_dense.sign_in      = blk.dense_ffn.w1.fitq_sign_in;
                 a8_dense.a8_q         = main_a8_q;
                 a8_dense.a8_scale     = main_a8_sc;
-                a8_dense.a8_sum       = (blk.dense_ffn.w1.fitq_code == FitqCode::FQ5) ? main_a8_sum : nullptr;
-                a8_dense.zero_sum_out = (blk.dense_ffn.w2.fitq_code == FitqCode::FQ5) ? main_a8_sum2 : nullptr;
+                a8_dense.a8_sum       = fitq_needs_a8_sum(blk.dense_ffn.w1.fitq_code) ? main_a8_sum : nullptr;
+                a8_dense.zero_sum_out = fitq_needs_a8_sum(blk.dense_ffn.w2.fitq_code) ? main_a8_sum2 : nullptr;
             }
             launch_rdma_fused_allreduce_wide_residual(
                 rdma, scratch_.wide_streams, scratch_.mixer_out, nullptr, nullptr, 0,
@@ -6591,8 +6665,8 @@ void NemoChonkEngine::emit_trunk_dev_kernels_flash_tp(
                 a8_shared.sign_in      = blk.moe.shared_w1.fitq_sign_in;
                 a8_shared.a8_q         = main_a8_q;
                 a8_shared.a8_scale     = main_a8_sc;
-                a8_shared.a8_sum       = (blk.moe.shared_w1.fitq_code == FitqCode::FQ5) ? main_a8_sum : nullptr;
-                a8_shared.zero_sum_out = (blk.moe.shared_w2.fitq_code == FitqCode::FQ5) ? main_a8_sum2 : nullptr;
+                a8_shared.a8_sum       = fitq_needs_a8_sum(blk.moe.shared_w1.fitq_code) ? main_a8_sum : nullptr;
+                a8_shared.zero_sum_out = fitq_needs_a8_sum(blk.moe.shared_w2.fitq_code) ? main_a8_sum2 : nullptr;
             }
             RdmaPfPlan pl_zero{}; // non-null with ctas=0 -> v2 kernel with full A8 epilogue & 0 prefetch CTAs!
             NC_CUDA_CHECK(cudaStreamWaitEvent(main_stream_, dec_unpack_ev_, 0));
@@ -6658,8 +6732,8 @@ void NemoChonkEngine::emit_trunk_dev_kernels_flash_tp(
                 a8_shared.sign_in      = blk.moe.shared_w1.fitq_sign_in;
                 a8_shared.a8_q         = main_a8_q;
                 a8_shared.a8_scale     = main_a8_sc;
-                a8_shared.a8_sum       = (blk.moe.shared_w1.fitq_code == FitqCode::FQ5) ? main_a8_sum : nullptr;
-                a8_shared.zero_sum_out = (blk.moe.shared_w2.fitq_code == FitqCode::FQ5) ? main_a8_sum2 : nullptr;
+                a8_shared.a8_sum       = fitq_needs_a8_sum(blk.moe.shared_w1.fitq_code) ? main_a8_sum : nullptr;
+                a8_shared.zero_sum_out = fitq_needs_a8_sum(blk.moe.shared_w2.fitq_code) ? main_a8_sum2 : nullptr;
             }
             launch_rdma_fused_allreduce_wide_residual(
                 rdma, scratch_.wide_streams, scratch_.mixer_out, nullptr,
@@ -6786,8 +6860,7 @@ void NemoChonkEngine::emit_mtp_dev_kernels_flash_tp(
                   scratch_.w_dequant, scratch_.w_dequant_bytes, B_d, false, main_stream_);
     launch_layernorm(scratch_.idx_kw_raw, smqa.idx_k_norm_w, smqa.idx_k_norm_b,
                      scratch_.idx_k_norm, B_d, cfg.dsa_head_dim, cfg.dsa_norm_eps, main_stream_, dsa_kw);
-    launch_linear(lt_handle_, scratch_.normed_a, smqa.wqkv, scratch_.smqa_qkv,
-                  scratch_.w_dequant, scratch_.w_dequant_bytes, B_d, false, main_stream_);
+    run_smqa_qkv_proj(smqa, scratch_.normed_a, B_d, /*is_prefill=*/false, main_stream_);
     if (long_ctx) {
         launch_dsa_indexer_prep_and_cache_lanes_dev(
             scratch_.idx_q_raw, scratch_.idx_k_norm, scratch_.idx_kw_raw + cfg.dsa_head_dim, dsa_kw,
@@ -7614,7 +7687,7 @@ __device__ __forceinline__ float fused_spec_conf_mult(float q, float pm, bool fi
     return fminf(cap, fmaxf(0.20f, powf(qc, 0.35f) * powf(pc, 0.25f) / 0.78f));
 }
 
-__global__ void fused_spec_decide_d1_kernel(
+__global__ void fused_spec_decide_d1_kernel_cutlass(
     cudaGraphConditionalHandle h_if_d1,
     cudaGraphConditionalHandle h_sw_trunk,
     const DraftRowStats* __restrict__ d_stats,
@@ -7653,7 +7726,7 @@ __global__ void fused_spec_decide_d1_kernel(
     }
 }
 
-__global__ void fused_spec_decide_d2_kernel(
+__global__ void fused_spec_decide_d2_kernel_cutlass(
     cudaGraphConditionalHandle h_if_d2,
     cudaGraphConditionalHandle h_sw_trunk,
     const DraftRowStats* __restrict__ d_stats,
@@ -7690,7 +7763,7 @@ __global__ void fused_spec_decide_d2_kernel(
     }
 }
 
-__global__ void fused_spec_decide_d3_kernel(
+__global__ void fused_spec_decide_d3_kernel_cutlass(
     cudaGraphConditionalHandle h_if_d3,
     cudaGraphConditionalHandle h_sw_trunk,
     const DraftRowStats* __restrict__ d_stats,
@@ -7739,7 +7812,7 @@ __global__ void fused_spec_decide_d3_kernel(
     }
 }
 
-__global__ void fused_spec_finalize_k4_kernel(
+__global__ void fused_spec_finalize_k4_kernel_cutlass(
     cudaGraphConditionalHandle h_sw_trunk,
     const FusedSpecCondCfg* __restrict__ d_cfg,
     int32_t* __restrict__ d_chosen_k,
@@ -7751,7 +7824,7 @@ __global__ void fused_spec_finalize_k4_kernel(
     patch_fused_spec_for_k(4, h_sw_trunk, d_chosen_k, d_gdp_batch, d_smqa_trunk, d_pv_rows, d_pv_lanes, d_cfg->is_master);
 }
 
-__global__ void fused_spec_decide_d4_kernel(
+__global__ void fused_spec_decide_d4_kernel_cutlass(
     cudaGraphConditionalHandle h_if_d4,
     cudaGraphConditionalHandle h_sw_trunk,
     const DraftRowStats* __restrict__ d_stats,
@@ -7799,7 +7872,7 @@ __global__ void fused_spec_decide_d4_kernel(
     }
 }
 
-__global__ void fused_spec_finalize_k5_kernel(
+__global__ void fused_spec_finalize_k5_kernel_cutlass(
     cudaGraphConditionalHandle h_sw_trunk,
     const FusedSpecCondCfg* __restrict__ d_cfg,
     int32_t* __restrict__ d_chosen_k,
@@ -8150,7 +8223,7 @@ bool NemoChonkEngine::run_fused_spec_flash_graph(
         void* args_d1[] = {&h_if_d1, &h_sw_trunk, &p_stats, &p_cfg, &p_ck, &p_gb, &p_tsb, &p_rows, &p_lanes};
         cudaGraphNodeParams np_dec1{};
         np_dec1.type                = cudaGraphNodeTypeKernel;
-        np_dec1.kernel.func         = reinterpret_cast<void*>(fused_spec_decide_d1_kernel);
+        np_dec1.kernel.func         = reinterpret_cast<void*>(fused_spec_decide_d1_kernel_cutlass);
         np_dec1.kernel.gridDim      = dim3(1);
         np_dec1.kernel.blockDim     = dim3(1);
         np_dec1.kernel.kernelParams = args_d1;
@@ -8174,7 +8247,7 @@ bool NemoChonkEngine::run_fused_spec_flash_graph(
             void* args_d2[] = {&h_if_d2, &h_sw_trunk, &p_stats, &p_cfg, &p_ck, &p_gb, &p_tsb, &p_rows, &p_lanes};
             cudaGraphNodeParams np_dec2{};
             np_dec2.type                = cudaGraphNodeTypeKernel;
-            np_dec2.kernel.func         = reinterpret_cast<void*>(fused_spec_decide_d2_kernel);
+            np_dec2.kernel.func         = reinterpret_cast<void*>(fused_spec_decide_d2_kernel_cutlass);
             np_dec2.kernel.gridDim      = dim3(1);
             np_dec2.kernel.blockDim     = dim3(1);
             np_dec2.kernel.kernelParams = args_d2;
@@ -8199,7 +8272,7 @@ bool NemoChonkEngine::run_fused_spec_flash_graph(
             void* args_d3[] = {&h_if_d3, &h_sw_trunk, &p_stats, &p_cfg, &p_ck, &p_gb, &p_tsb, &p_rows, &p_lanes};
             cudaGraphNodeParams np_dec3{};
             np_dec3.type                = cudaGraphNodeTypeKernel;
-            np_dec3.kernel.func         = reinterpret_cast<void*>(fused_spec_decide_d3_kernel);
+            np_dec3.kernel.func         = reinterpret_cast<void*>(fused_spec_decide_d3_kernel_cutlass);
             np_dec3.kernel.gridDim      = dim3(1);
             np_dec3.kernel.blockDim     = dim3(1);
             np_dec3.kernel.kernelParams = args_d3;
@@ -8225,7 +8298,7 @@ bool NemoChonkEngine::run_fused_spec_flash_graph(
                 void* args_d4[] = {&h_if_d4, &h_sw_trunk, &p_stats, &p_cfg, &p_ck, &p_gb, &p_tsb, &p_rows, &p_lanes};
                 cudaGraphNodeParams np_dec4{};
                 np_dec4.type                = cudaGraphNodeTypeKernel;
-                np_dec4.kernel.func         = reinterpret_cast<void*>(fused_spec_decide_d4_kernel);
+                np_dec4.kernel.func         = reinterpret_cast<void*>(fused_spec_decide_d4_kernel_cutlass);
                 np_dec4.kernel.gridDim      = dim3(1);
                 np_dec4.kernel.blockDim     = dim3(1);
                 np_dec4.kernel.kernelParams = args_d4;
@@ -8235,7 +8308,7 @@ bool NemoChonkEngine::run_fused_spec_flash_graph(
                 void* args_f4[] = {&h_sw_trunk, &p_cfg, &p_ck, &p_gb, &p_tsb, &p_rows, &p_lanes};
                 cudaGraphNodeParams np_f4{};
                 np_f4.type                = cudaGraphNodeTypeKernel;
-                np_f4.kernel.func         = reinterpret_cast<void*>(fused_spec_finalize_k4_kernel);
+                np_f4.kernel.func         = reinterpret_cast<void*>(fused_spec_finalize_k4_kernel_cutlass);
                 np_f4.kernel.gridDim      = dim3(1);
                 np_f4.kernel.blockDim     = dim3(1);
                 np_f4.kernel.kernelParams = args_f4;
@@ -8263,7 +8336,7 @@ bool NemoChonkEngine::run_fused_spec_flash_graph(
                 void* args_f5[] = {&h_sw_trunk, &p_cfg, &p_ck, &p_gb, &p_tsb, &p_rows, &p_lanes};
                 cudaGraphNodeParams np_f5{};
                 np_f5.type                = cudaGraphNodeTypeKernel;
-                np_f5.kernel.func         = reinterpret_cast<void*>(fused_spec_finalize_k5_kernel);
+                np_f5.kernel.func         = reinterpret_cast<void*>(fused_spec_finalize_k5_kernel_cutlass);
                 np_f5.kernel.gridDim      = dim3(1);
                 np_f5.kernel.blockDim     = dim3(1);
                 np_f5.kernel.kernelParams = args_f5;
@@ -8337,7 +8410,7 @@ bool NemoChonkEngine::run_fused_spec_flash_graph(
 namespace {
 
 // Round 7 Bet C: Compact/restore BF16 hidden rows [active_idx[ai]] <-> [ai] inside multi-lane CUDA 13 conditional graph
-__global__ void gather_bf16_rows_kernel(
+__global__ void gather_bf16_rows_kernel_cutlass(
     const __nv_bfloat16* __restrict__ src,
     __nv_bfloat16* __restrict__ dst,
     const int32_t* __restrict__ idx_map,
@@ -8352,7 +8425,7 @@ __global__ void gather_bf16_rows_kernel(
     for (int v = threadIdx.x; v < vecs; v += blockDim.x) d4[v] = s4[v];
 }
 
-__global__ void scatter_bf16_rows_kernel(
+__global__ void scatter_bf16_rows_kernel_cutlass(
     const __nv_bfloat16* __restrict__ src,
     __nv_bfloat16* __restrict__ dst,
     const int32_t* __restrict__ idx_map,
@@ -8462,7 +8535,7 @@ __device__ __forceinline__ void finalize_multi_trunk_descriptors(
     }
 }
 
-__global__ void fused_multi_decide_d1_kernel(
+__global__ void fused_multi_decide_d1_kernel_cutlass(
     cudaGraphConditionalHandle h_sw_d1,
     cudaGraphConditionalHandle h_sw_d2,
     cudaGraphConditionalHandle h_sw_trunk,
@@ -8611,7 +8684,7 @@ __global__ void fused_multi_decide_d1_kernel(
     }
 }
 
-__global__ void fused_multi_decide_d2_kernel(
+__global__ void fused_multi_decide_d2_kernel_cutlass(
     cudaGraphConditionalHandle h_sw_d2,
     cudaGraphConditionalHandle h_sw_trunk,
     const DraftRowStats* __restrict__ d_stats,
@@ -8727,7 +8800,7 @@ __global__ void fused_multi_decide_d2_kernel(
 }
 
 // FITQ2 TP=2: within r_cap headroom, promote one hot GPU lane from K=3 to K=4.
-__global__ void fused_multi_decide_d3_kernel(
+__global__ void fused_multi_decide_d3_kernel_cutlass(
     cudaGraphConditionalHandle h_if_d3,
     cudaGraphConditionalHandle h_sw_trunk,
     const DraftRowStats* __restrict__ d_stats,
@@ -9180,7 +9253,7 @@ bool NemoChonkEngine::run_fused_multi_spec_flash_graph(
                 const int32_t* act_idx = (d_abs == 1) ? scratch_.d_multi_state->active_d1
                                        : ((d_abs == 2) ? scratch_.d_multi_state->active_d2
                                                        : scratch_.d_multi_state->active_d3);
-                gather_bf16_rows_kernel<<<m_act, 256, 0, main_stream_>>>(
+                gather_bf16_rows_kernel_cutlass<<<m_act, 256, 0, main_stream_>>>(
                     scratch_.mtp_prev_h, scratch_.mtp_hidden, act_idx, m_act, dim);
                 launch_gather_draft_tokens(
                     scratch_.d_verify_window, scratch_.d_idx_map + d_abs * stride_map,
@@ -9204,12 +9277,12 @@ bool NemoChonkEngine::run_fused_multi_spec_flash_graph(
                 scratch_.d_draft_stats);
             if (d_abs == 0) {
                 // Compact mtp_hidden[ai] -> logical mtp_prev_h[gpu_lanes[ai]] (never contiguous memcpy for mixed copy/GPU).
-                scatter_bf16_rows_kernel<<<m_act, 256, 0, main_stream_>>>(
+                scatter_bf16_rows_kernel_cutlass<<<m_act, 256, 0, main_stream_>>>(
                     scratch_.mtp_hidden, scratch_.mtp_prev_h, d_gpu_lanes, m_act, dim);
             } else if (scatter_after) {
                 const int32_t* sc_idx = (d_abs == 1) ? scratch_.d_multi_state->active_d1
                                                      : scratch_.d_multi_state->active_d2;
-                scatter_bf16_rows_kernel<<<m_act, 256, 0, main_stream_>>>(
+                scatter_bf16_rows_kernel_cutlass<<<m_act, 256, 0, main_stream_>>>(
                     scratch_.mtp_hidden, scratch_.mtp_prev_h, sc_idx, m_act, dim);
             }
             NC_CUDA_CHECK(cudaStreamEndCapture(main_stream_, &cap));
@@ -9259,7 +9332,7 @@ bool NemoChonkEngine::run_fused_multi_spec_flash_graph(
                            &p_map_d1, &p_dd_d1, &p_smqa_d1, &p_pmap, &p_gb, &p_tsb, &p_rows, &p_lanes};
         cudaGraphNodeParams np_dec1{};
         np_dec1.type                = cudaGraphNodeTypeKernel;
-        np_dec1.kernel.func         = reinterpret_cast<void*>(fused_multi_decide_d1_kernel);
+        np_dec1.kernel.func         = reinterpret_cast<void*>(fused_multi_decide_d1_kernel_cutlass);
         np_dec1.kernel.gridDim      = dim3(1);
         np_dec1.kernel.blockDim     = dim3(1);
         np_dec1.kernel.kernelParams = args_d1;
@@ -9284,7 +9357,7 @@ bool NemoChonkEngine::run_fused_multi_spec_flash_graph(
                                &p_map_d2, &p_dd_d2, &p_smqa_d2, &p_pmap, &p_gb, &p_tsb, &p_rows, &p_lanes};
             cudaGraphNodeParams np_dec2{};
             np_dec2.type                = cudaGraphNodeTypeKernel;
-            np_dec2.kernel.func         = reinterpret_cast<void*>(fused_multi_decide_d2_kernel);
+            np_dec2.kernel.func         = reinterpret_cast<void*>(fused_multi_decide_d2_kernel_cutlass);
             np_dec2.kernel.gridDim      = dim3(1);
             np_dec2.kernel.blockDim     = dim3(1);
             np_dec2.kernel.kernelParams = args_d2;
@@ -9311,7 +9384,7 @@ bool NemoChonkEngine::run_fused_multi_spec_flash_graph(
                                    &p_map_d3, &p_dd_d3, &p_smqa_d3, &p_pmap, &p_gb, &p_tsb, &p_rows, &p_lanes};
                 cudaGraphNodeParams np_dec3{};
                 np_dec3.type                = cudaGraphNodeTypeKernel;
-                np_dec3.kernel.func         = reinterpret_cast<void*>(fused_multi_decide_d3_kernel);
+                np_dec3.kernel.func         = reinterpret_cast<void*>(fused_multi_decide_d3_kernel_cutlass);
                 np_dec3.kernel.gridDim      = dim3(1);
                 np_dec3.kernel.blockDim     = dim3(1);
                 np_dec3.kernel.kernelParams = args_d3;
@@ -9536,8 +9609,7 @@ void NemoChonkEngine::emit_mtp_dev_kernels(
                   scratch_.w_dequant, scratch_.w_dequant_bytes, B_d, false, main_stream_);
     launch_layernorm(scratch_.idx_kw_raw, smqa.idx_k_norm_w, smqa.idx_k_norm_b,
                      scratch_.idx_k_norm, B_d, 128, cfg.dsa_norm_eps, main_stream_, 132);
-    launch_linear(lt_handle_, scratch_.normed_a, smqa.wqkv, scratch_.smqa_qkv,
-                  scratch_.w_dequant, scratch_.w_dequant_bytes, B_d, false, main_stream_);
+    run_smqa_qkv_proj(smqa, scratch_.normed_a, B_d, /*is_prefill=*/false, main_stream_);
     if (long_ctx) {
         launch_dsa_indexer_prep_and_cache_lanes_dev(
             scratch_.idx_q_raw, scratch_.idx_k_norm, scratch_.idx_kw_raw + 128, 132,
@@ -10231,6 +10303,9 @@ void NemoChonkEngine::forward_mtp_layer(
 
 namespace {
 inline LinearWeight slice_linear_rows(const LinearWeight& W, int row_start, int num_rows) {
+    if (W.mode == WeightQuantMode::FITQ2) {
+        return slice_fitq_linear_rows(W, row_start, num_rows);
+    }
     LinearWeight s = W;
     s.N = num_rows;
     if (W.mode == WeightQuantMode::BF16) {
@@ -12253,7 +12328,7 @@ void NemoChonkEngine::enqueue_request(ConcurrentRequest req) {
 
 // Apply to one target row before the ordinary greedy or stochastic sampler.
 // Passing a bounded sorted list by value avoids per-step device allocations.
-static __global__ void mask_tool_header(float* logits, int vocab, AllowedTokens allowed) {
+static __global__ void mask_tool_header_cutlass(float* logits, int vocab, AllowedTokens allowed) {
     int token = blockIdx.x * blockDim.x + threadIdx.x;
     if (token >= vocab) return;
     int lo = 0, hi = allowed.count;
@@ -12267,7 +12342,7 @@ static __global__ void mask_tool_header(float* logits, int vocab, AllowedTokens 
 
 static void constrain_header(const ToolHeader& header, float* row, int vocab, cudaStream_t stream) {
     if (!header.active()) return;
-    mask_tool_header<<<(vocab + 255) / 256, 256, 0, stream>>>(row, vocab, header.allowed());
+    mask_tool_header_cutlass<<<(vocab + 255) / 256, 256, 0, stream>>>(row, vocab, header.allowed());
     NC_CUDA_CHECK(cudaGetLastError());
 }
 
@@ -14074,8 +14149,8 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
         }();
         auto compute_pca_loc_k = [&](int b_cnt) -> int {
             if (is_fitq2_tp2_dec) {
-                const int kloc = (env_fitq2_pca_kloc_raw > 0) ? env_fitq2_pca_kloc_raw : 1024;
-                return (b_cnt <= 2 && env_pca_k >= 4096 && kloc >= 2048) ? 2048 : 1024;
+                if (env_fitq2_pca_kloc_raw > 0) return env_fitq2_pca_kloc_raw;
+                return 1024;
             }
             if (is_fitq2_tp4_dec_p) {
                 // TP=4: 512/rank x 4 ranks = 2048 global shortlist (halves rerank DRAM & AG traffic; exact target verify).

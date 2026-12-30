@@ -93,10 +93,13 @@ bool load_nccl_symbols(void*& dl_handle) {
 
 bool ring_transport_requested() {
     if (const char* rt = std::getenv("NC_RDMA_TOPO")) {
-        if (std::strcmp(rt, "ring") == 0) return true;
+        if (std::strcmp(rt, "ring") == 0 || std::strcmp(rt, "p2p") == 0) return true;
     }
     if (const char* rr = std::getenv("NC_RDMA_RING")) {
         if (std::atoi(rr) != 0) return true;
+    }
+    if (const char* lp = std::getenv("NC_LOCAL_P2P")) {
+        if (std::atoi(lp) != 0) return true;
     }
     return false;
 }
@@ -375,7 +378,7 @@ bool TpCommunicator::init(int tp_world, int tp_rank, const std::string& master_a
         // Smoke-verify NCCL AllReduce across all ranks before loading 241 GiB of weights!
         if (!run_probe("NCCL")) return false;
     } else {
-        std::printf("[tp] Rank %d/%d using switchless ring RDMA transport (NCCL disabled).\n",
+        std::printf("[tp] Rank %d/%d using direct non-NCCL collective transport (RDMA ring / local GPU P2P).\n",
                     tp_rank_, tp_world_);
         std::fflush(stdout);
     }

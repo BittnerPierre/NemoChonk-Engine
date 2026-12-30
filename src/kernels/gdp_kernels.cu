@@ -50,7 +50,7 @@ __device__ __forceinline__ void mma_m16n8k8_tf32(
 // conv_w     : [conv_dim, 4] (w[0] oldest .. w[3] current)
 // conv_state : [conv_dim, 3] (history of last 3 inputs: [t-3, t-2, t-1])
 // Updates conv_state in-place and optionally writes snapshots[t, conv_dim, 3] after each token t.
-__global__ void gdp_causal_conv1d_silu_kernel(
+__global__ void gdp_causal_conv1d_silu_kernel_cutlass(
     const __nv_bfloat16* __restrict__ qkv_in,
     int in_row_stride,
     const __nv_bfloat16* __restrict__ conv_w,
@@ -110,7 +110,7 @@ __global__ void gdp_causal_conv1d_silu_kernel(
 //
 // Zero global state reloads across all 3 Householder updates AND across all T tokens!
 // ============================================================================
-__global__ void gdp_householder3_recurrent_kernel(
+__global__ void gdp_householder3_recurrent_kernel_cutlass(
     const __nv_bfloat16* __restrict__ qkv_conv,   // [T, conv_dim] = [q | k | v]
     const __nv_bfloat16* __restrict__ decay_beta, // [T, n_heads * 4] = [decay | beta]
     const __nv_bfloat16* __restrict__ A_log,      // [n_heads]
@@ -238,15 +238,15 @@ __global__ void gdp_householder3_recurrent_kernel(
 // ============================================================================
 // P1.3 / P2: Exact Chunkwise Rank-3 Householder WY TF32 Tensor Core GDP Prefill!
 //   Chunk size B = 16 tokens -> M = 48 elementary rank-1 Householder updates.
-//   Stage 1 (gdp_wy_prep_chunk16_kernel): 100% parallel across (num_chunks x 24 heads)!
+//   Stage 1 (gdp_wy_prep_chunk16_kernel_cutlass): 100% parallel across (num_chunks x 24 heads)!
 //     Computes exact L2-normalized Q/K, decay prefix Gamma, strictly-lower L[48,48],
 //     exact T = (I + L)^-1, W = T * K_tilde, U_bar^T = (T * V_tilde)^T, K_end^T, Q_dec, M_attn.
-//   Stage 2 (gdp_wy_scan_chunk16_kernel): 96 CTAs (24 heads x 4 v-tiles), S[16,128] on-chip!
+//   Stage 2 (gdp_wy_scan_chunk16_kernel_cutlass): 96 CTAs (24 heads x 4 v-tiles), S[16,128] on-chip!
 //     16x fewer sequential steps + TF32 Tensor Core GEMMs for U, O, and S_next!
 // ============================================================================
 template <int INV_MODE, bool VEC_IO, bool UBAR_BLK>
 __launch_bounds__(128, 2)
-__global__ void gdp_wy_prep_chunk16_kernel(
+__global__ void gdp_wy_prep_chunk16_kernel_cutlass(
     const __nv_bfloat16* __restrict__ qkv_conv,   // [T_macro, 16896]
     const __nv_bfloat16* __restrict__ decay_beta, // [T_macro, 96]
     const __nv_bfloat16* __restrict__ A_log,      // [24]
@@ -680,7 +680,7 @@ __global__ void gdp_wy_prep_chunk16_kernel(
 // ============================================================================
 template <int N_HEADS = 24>
 __launch_bounds__(128, 2)
-__global__ void gdp_wy_prep_chunk16_fused_conv_kernel(
+__global__ void gdp_wy_prep_chunk16_fused_conv_kernel_cutlass(
     const __nv_bfloat16* __restrict__ qkv_in,     // [T_total, in_row_stride]
     int in_row_stride,
     const __nv_bfloat16* __restrict__ conv_w,     // [conv_dim, 4]
@@ -1104,7 +1104,7 @@ __global__ void gdp_wy_prep_chunk16_fused_conv_kernel(
 //   4. Prep-local TF32 bit pre-conversion in SMEM for Q, s_T, K_tilde, V_tilde (0-bit identical FP32 global outputs).
 template <int N_HEADS = 20>
 __launch_bounds__(256, 2)
-__global__ void gdp_wy_prep_chunk16_fused_conv_v2_kernel(
+__global__ void gdp_wy_prep_chunk16_fused_conv_v2_kernel_cutlass(
     const __nv_bfloat16* __restrict__ qkv_in,     // [T_total, in_row_stride]
     int in_row_stride,
     const __nv_bfloat16* __restrict__ conv_w,     // [conv_dim, 4]
@@ -1559,7 +1559,7 @@ __global__ void gdp_wy_prep_chunk16_fused_conv_v2_kernel(
 // Verified 0 bit diffs vs prep_v2 across dlb in {-20.0, -1e9} and T%16 in {0,1,7,8,9,15}; 91 regs, 0 spills, 44,032 B SMEM (2 CTAs/SM).
 template <int N_HEADS = 10>
 __launch_bounds__(256, 2)
-__global__ void gdp_wy_prep_chunk16_fused_conv_v2_opt_kernel(
+__global__ void gdp_wy_prep_chunk16_fused_conv_v2_opt_kernel_cutlass(
     const __nv_bfloat16* __restrict__ qkv_in,
     int in_row_stride,
     const __nv_bfloat16* __restrict__ conv_w,
@@ -2048,7 +2048,7 @@ __global__ void gdp_wy_prep_chunk16_fused_conv_v2_opt_kernel(
 }
 
 // 66-CTA epilogue writing final conv_state[:, 0..2] = qkv_in[T-3..T-1, :] after all WY macro-chunks finish!
-__global__ void gdp_update_conv_state_epilogue_kernel(
+__global__ void gdp_update_conv_state_epilogue_kernel_cutlass(
     const __nv_bfloat16* __restrict__ qkv_in,
     int in_row_stride,
     __nv_bfloat16* __restrict__ conv_state,
@@ -2062,7 +2062,7 @@ __global__ void gdp_update_conv_state_epilogue_kernel(
     st[2] = qkv_in[static_cast<int64_t>(T - 1) * in_row_stride + c];
 }
 
-__global__ void gdp_wy_scan_chunk16_kernel(
+__global__ void gdp_wy_scan_chunk16_kernel_cutlass(
     const float* __restrict__ d_W,        // [24 * num_chunks, 48, 128]
     const float* __restrict__ d_K_end_T,  // [24 * num_chunks, 128, 48]
     const float* __restrict__ d_U_bar_T,  // [24 * num_chunks, 64, 48]
@@ -2295,7 +2295,7 @@ __global__ void gdp_wy_scan_chunk16_kernel(
 // Bitwise-identical per-MMA accumulation order for BOTH BF16 output and persistent FP32 ssm_state!
 template <int UBAR_MODE, int N_HEADS = 24>
 __launch_bounds__(256, 2)
-__global__ void gdp_wy_scan_chunk16_8w_kernel(
+__global__ void gdp_wy_scan_chunk16_8w_kernel_cutlass(
     const float* __restrict__ d_W,        // [N_HEADS * num_chunks, 48, 128]
     const float* __restrict__ d_K_end_T,  // [N_HEADS * num_chunks, 128, 48]
     const float* __restrict__ d_U_bar_T,  // U0/U1: [N_HEADS*nc, 64, 48] | U2: [N_HEADS*nc, 4, 48, 16]
@@ -2548,7 +2548,7 @@ __global__ void gdp_wy_scan_chunk16_8w_kernel(
 //   z[d]   = x[d] * silu(gate[d])
 //   out[d] = (z[d] * rsqrt(mean(z^2) + eps)) * weight[d]
 // Each warp handles 1 value head (head_dim = 64 -> 2 elements per lane!).
-__global__ void gdp_gated_rmsnorm_kernel(
+__global__ void gdp_gated_rmsnorm_kernel_cutlass(
     const __nv_bfloat16* __restrict__ x,
     const __nv_bfloat16* __restrict__ gate,
     int gate_stride,
@@ -2605,7 +2605,7 @@ __device__ __forceinline__ size_t gdp_mxfp8_lt_offset(int r, int g, int K) {
 
 // Round 3 Bet 1B Producer Fusion #3: RMSNormGated -> exact BF16 round -> E4M3 + 128x4 UE8M0 scales!
 // Head dim = 64 -> lane 0..31 naturally spans block (h*2 + 0) and block (h*2 + 1)!
-__global__ void gdp_gated_rmsnorm_to_mxfp8_lt_kernel(
+__global__ void gdp_gated_rmsnorm_to_mxfp8_lt_kernel_cutlass(
     const __nv_bfloat16* __restrict__ x,
     const __nv_bfloat16* __restrict__ gate,
     int gate_stride,
@@ -2682,7 +2682,7 @@ void launch_gdp_causal_conv1d_silu(
     if (T <= 0) return;
     int threads = 256;
     int grid = (conv_dim + threads - 1) / threads;
-    gdp_causal_conv1d_silu_kernel<<<grid, threads, 0, stream>>>(
+    gdp_causal_conv1d_silu_kernel_cutlass<<<grid, threads, 0, stream>>>(
         qkv_in, in_row_stride, conv_w, conv_state, conv_snapshots, qkv_out, T, conv_dim);
 }
 
@@ -2730,26 +2730,26 @@ struct GdpWyWorkspaceV4 {
             d_Q_dec   = reinterpret_cast<float*>(slab + off); off += sz_Q;
             d_M_attn  = reinterpret_cast<float*>(slab + off); off += sz_M;
             d_g_end   = reinterpret_cast<float*>(slab + off); off += sz_g;
-            cudaFuncSetAttribute(gdp_wy_prep_chunk16_kernel<0, false, false>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-            cudaFuncSetAttribute(gdp_wy_prep_chunk16_kernel<1, false, false>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-            cudaFuncSetAttribute(gdp_wy_prep_chunk16_kernel<1, true,  false>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-            cudaFuncSetAttribute(gdp_wy_prep_chunk16_kernel<2, false, false>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-            cudaFuncSetAttribute(gdp_wy_prep_chunk16_kernel<2, true,  false>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-            cudaFuncSetAttribute(gdp_wy_prep_chunk16_fused_conv_kernel<24>,    cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-            cudaFuncSetAttribute(gdp_wy_prep_chunk16_fused_conv_kernel<10>,    cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-            cudaFuncSetAttribute(gdp_wy_prep_chunk16_fused_conv_kernel<20>,    cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-            cudaFuncSetAttribute(gdp_wy_prep_chunk16_fused_conv_kernel<12>,    cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-            cudaFuncSetAttribute(gdp_wy_prep_chunk16_fused_conv_v2_kernel<20>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-            cudaFuncSetAttribute(gdp_wy_prep_chunk16_fused_conv_v2_opt_kernel<20>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-            cudaFuncSetAttribute(gdp_wy_prep_chunk16_fused_conv_v2_kernel<10>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-            cudaFuncSetAttribute(gdp_wy_prep_chunk16_fused_conv_v2_opt_kernel<10>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-            cudaFuncSetAttribute(gdp_wy_prep_chunk16_fused_conv_v2_opt_kernel<12>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-            cudaFuncSetAttribute(gdp_wy_scan_chunk16_kernel,                  cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-            cudaFuncSetAttribute(gdp_wy_scan_chunk16_8w_kernel<0, 24>,        cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-            cudaFuncSetAttribute(gdp_wy_scan_chunk16_8w_kernel<1, 24>,        cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-            cudaFuncSetAttribute(gdp_wy_scan_chunk16_8w_kernel<1, 10>,        cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-            cudaFuncSetAttribute(gdp_wy_scan_chunk16_8w_kernel<1, 20>,        cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-            cudaFuncSetAttribute(gdp_wy_scan_chunk16_8w_kernel<1, 12>,        cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+            cudaFuncSetAttribute(gdp_wy_prep_chunk16_kernel_cutlass<0, false, false>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+            cudaFuncSetAttribute(gdp_wy_prep_chunk16_kernel_cutlass<1, false, false>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+            cudaFuncSetAttribute(gdp_wy_prep_chunk16_kernel_cutlass<1, true,  false>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+            cudaFuncSetAttribute(gdp_wy_prep_chunk16_kernel_cutlass<2, false, false>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+            cudaFuncSetAttribute(gdp_wy_prep_chunk16_kernel_cutlass<2, true,  false>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+            cudaFuncSetAttribute(gdp_wy_prep_chunk16_fused_conv_kernel_cutlass<24>,    cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+            cudaFuncSetAttribute(gdp_wy_prep_chunk16_fused_conv_kernel_cutlass<10>,    cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+            cudaFuncSetAttribute(gdp_wy_prep_chunk16_fused_conv_kernel_cutlass<20>,    cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+            cudaFuncSetAttribute(gdp_wy_prep_chunk16_fused_conv_kernel_cutlass<12>,    cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+            cudaFuncSetAttribute(gdp_wy_prep_chunk16_fused_conv_v2_kernel_cutlass<20>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+            cudaFuncSetAttribute(gdp_wy_prep_chunk16_fused_conv_v2_opt_kernel_cutlass<20>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+            cudaFuncSetAttribute(gdp_wy_prep_chunk16_fused_conv_v2_kernel_cutlass<10>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+            cudaFuncSetAttribute(gdp_wy_prep_chunk16_fused_conv_v2_opt_kernel_cutlass<10>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+            cudaFuncSetAttribute(gdp_wy_prep_chunk16_fused_conv_v2_opt_kernel_cutlass<12>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+            cudaFuncSetAttribute(gdp_wy_scan_chunk16_kernel_cutlass,                  cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+            cudaFuncSetAttribute(gdp_wy_scan_chunk16_8w_kernel_cutlass<0, 24>,        cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+            cudaFuncSetAttribute(gdp_wy_scan_chunk16_8w_kernel_cutlass<1, 24>,        cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+            cudaFuncSetAttribute(gdp_wy_scan_chunk16_8w_kernel_cutlass<1, 10>,        cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+            cudaFuncSetAttribute(gdp_wy_scan_chunk16_8w_kernel_cutlass<1, 20>,        cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+            cudaFuncSetAttribute(gdp_wy_scan_chunk16_8w_kernel_cutlass<1, 12>,        cudaFuncAttributePreferredSharedMemoryCarveout, 100);
         }
     }
 };
@@ -2911,20 +2911,20 @@ void launch_gdp_fused_conv_wy(
         if (n_heads == 10) {
             if (g_gdp_wy_prep_v2_h10) {
                 if (use_prep_v2_opt) {
-                    gdp_wy_prep_chunk16_fused_conv_v2_opt_kernel<10><<<dim3(n_chunks, 10), 256, 0, stream>>>(
+                    gdp_wy_prep_chunk16_fused_conv_v2_opt_kernel_cutlass<10><<<dim3(n_chunks, 10), 256, 0, stream>>>(
                         qkv_in, in_row_stride, conv_w, conv_state, t_off,
                         db_sub, A_log, dt_bias, p_W, p_K, p_U, p_Q, p_M, p_g, t_macro, n_chunks, decay_lower_bound);
                 } else {
-                    gdp_wy_prep_chunk16_fused_conv_v2_kernel<10><<<dim3(n_chunks, 10), 256, 0, stream>>>(
+                    gdp_wy_prep_chunk16_fused_conv_v2_kernel_cutlass<10><<<dim3(n_chunks, 10), 256, 0, stream>>>(
                         qkv_in, in_row_stride, conv_w, conv_state, t_off,
                         db_sub, A_log, dt_bias, p_W, p_K, p_U, p_Q, p_M, p_g, t_macro, n_chunks, decay_lower_bound);
                 }
             } else {
-                gdp_wy_prep_chunk16_fused_conv_kernel<10><<<dim3(n_chunks, 10), 128, 0, stream>>>(
+                gdp_wy_prep_chunk16_fused_conv_kernel_cutlass<10><<<dim3(n_chunks, 10), 128, 0, stream>>>(
                     qkv_in, in_row_stride, conv_w, conv_state, t_off,
                     db_sub, A_log, dt_bias, p_W, p_K, p_U, p_Q, p_M, p_g, t_macro, n_chunks, decay_lower_bound);
             }
-            gdp_wy_scan_chunk16_8w_kernel<1, 10><<<dim3(10, 4), 256, 0, stream>>>(
+            gdp_wy_scan_chunk16_8w_kernel_cutlass<1, 10><<<dim3(10, 4), 256, 0, stream>>>(
                 p_W, p_K, p_U, p_Q, p_M, p_g, ssm_state, out_sub, t_macro, n_chunks);
         } else if (n_heads == 20) {
             static const bool env_prep_v2 = []() {
@@ -2933,40 +2933,40 @@ void launch_gdp_fused_conv_wy(
             }();
             if (env_prep_v2) {
                 if (use_prep_v2_opt) {
-                    gdp_wy_prep_chunk16_fused_conv_v2_opt_kernel<20><<<dim3(n_chunks, 20), 256, 0, stream>>>(
+                    gdp_wy_prep_chunk16_fused_conv_v2_opt_kernel_cutlass<20><<<dim3(n_chunks, 20), 256, 0, stream>>>(
                         qkv_in, in_row_stride, conv_w, conv_state, t_off,
                         db_sub, A_log, dt_bias, p_W, p_K, p_U, p_Q, p_M, p_g, t_macro, n_chunks, decay_lower_bound);
                 } else {
-                    gdp_wy_prep_chunk16_fused_conv_v2_kernel<20><<<dim3(n_chunks, 20), 256, 0, stream>>>(
+                    gdp_wy_prep_chunk16_fused_conv_v2_kernel_cutlass<20><<<dim3(n_chunks, 20), 256, 0, stream>>>(
                         qkv_in, in_row_stride, conv_w, conv_state, t_off,
                         db_sub, A_log, dt_bias, p_W, p_K, p_U, p_Q, p_M, p_g, t_macro, n_chunks, decay_lower_bound);
                 }
             } else {
-                gdp_wy_prep_chunk16_fused_conv_kernel<20><<<dim3(n_chunks, 20), 128, 0, stream>>>(
+                gdp_wy_prep_chunk16_fused_conv_kernel_cutlass<20><<<dim3(n_chunks, 20), 128, 0, stream>>>(
                     qkv_in, in_row_stride, conv_w, conv_state, t_off,
                     db_sub, A_log, dt_bias, p_W, p_K, p_U, p_Q, p_M, p_g, t_macro, n_chunks, decay_lower_bound);
             }
-            gdp_wy_scan_chunk16_8w_kernel<1, 20><<<dim3(20, 4), 256, 0, stream>>>(
+            gdp_wy_scan_chunk16_8w_kernel_cutlass<1, 20><<<dim3(20, 4), 256, 0, stream>>>(
                 p_W, p_K, p_U, p_Q, p_M, p_g, ssm_state, out_sub, t_macro, n_chunks);
         } else if (n_heads == 12) {
             // Nano-95B TP=2: 12 local GDP heads (24/2). Same fused conv + WY + 8-warp scan as TP=1 (24 heads),
             // with the generic template instantiated for 12 heads (bit-exact vs the unfused conv+Householder fallback).
             if (use_prep_v2_opt) {
-                gdp_wy_prep_chunk16_fused_conv_v2_opt_kernel<12><<<dim3(n_chunks, 12), 256, 0, stream>>>(
+                gdp_wy_prep_chunk16_fused_conv_v2_opt_kernel_cutlass<12><<<dim3(n_chunks, 12), 256, 0, stream>>>(
                     qkv_in, in_row_stride, conv_w, conv_state, t_off,
                     db_sub, A_log, dt_bias, p_W, p_K, p_U, p_Q, p_M, p_g, t_macro, n_chunks, decay_lower_bound);
             } else {
-                gdp_wy_prep_chunk16_fused_conv_kernel<12><<<dim3(n_chunks, 12), 128, 0, stream>>>(
+                gdp_wy_prep_chunk16_fused_conv_kernel_cutlass<12><<<dim3(n_chunks, 12), 128, 0, stream>>>(
                     qkv_in, in_row_stride, conv_w, conv_state, t_off,
                     db_sub, A_log, dt_bias, p_W, p_K, p_U, p_Q, p_M, p_g, t_macro, n_chunks, decay_lower_bound);
             }
-            gdp_wy_scan_chunk16_8w_kernel<1, 12><<<dim3(12, 4), 256, 0, stream>>>(
+            gdp_wy_scan_chunk16_8w_kernel_cutlass<1, 12><<<dim3(12, 4), 256, 0, stream>>>(
                 p_W, p_K, p_U, p_Q, p_M, p_g, ssm_state, out_sub, t_macro, n_chunks);
         } else if (n_heads == 24) {
-            gdp_wy_prep_chunk16_fused_conv_kernel<24><<<dim3(n_chunks, 24), 128, 0, stream>>>(
+            gdp_wy_prep_chunk16_fused_conv_kernel_cutlass<24><<<dim3(n_chunks, 24), 128, 0, stream>>>(
                 qkv_in, in_row_stride, conv_w, conv_state, t_off,
                 db_sub, A_log, dt_bias, p_W, p_K, p_U, p_Q, p_M, p_g, t_macro, n_chunks, decay_lower_bound);
-            gdp_wy_scan_chunk16_8w_kernel<1, 24><<<dim3(24, 4), 256, 0, stream>>>(
+            gdp_wy_scan_chunk16_8w_kernel_cutlass<1, 24><<<dim3(24, 4), 256, 0, stream>>>(
                 p_W, p_K, p_U, p_Q, p_M, p_g, ssm_state, out_sub, t_macro, n_chunks);
         } else {
             std::fprintf(stderr, "[gdp] Fatal: launch_gdp_fused_conv_wy unsupported n_heads=%d\n", n_heads);
@@ -2975,7 +2975,7 @@ void launch_gdp_fused_conv_wy(
     }
 
     // Update persistent conv_state[:, 0..2] AFTER all macro-chunks have finished reading it (zero R/W hazard!)
-    gdp_update_conv_state_epilogue_kernel<<<(conv_dim + 255) / 256, 256, 0, stream>>>(
+    gdp_update_conv_state_epilogue_kernel_cutlass<<<(conv_dim + 255) / 256, 256, 0, stream>>>(
         qkv_in, in_row_stride, conv_state, T, conv_dim);
 
     if (set_persist) {
@@ -3062,33 +3062,33 @@ void dispatch_gdp_wy_impl(
 
         if (inv_mode == 2) {
             if (vec_io) {
-                gdp_wy_prep_chunk16_kernel<2, true, false><<<dim3(n_chunks, N_HEADS), 128, 0, stream>>>(
+                gdp_wy_prep_chunk16_kernel_cutlass<2, true, false><<<dim3(n_chunks, N_HEADS), 128, 0, stream>>>(
                     qkv_sub, db_sub, A_log, dt_bias, p_W, p_K, p_U, p_Q, p_M, p_g, t_macro, n_chunks);
             } else {
-                gdp_wy_prep_chunk16_kernel<2, false, false><<<dim3(n_chunks, N_HEADS), 128, 0, stream>>>(
+                gdp_wy_prep_chunk16_kernel_cutlass<2, false, false><<<dim3(n_chunks, N_HEADS), 128, 0, stream>>>(
                     qkv_sub, db_sub, A_log, dt_bias, p_W, p_K, p_U, p_Q, p_M, p_g, t_macro, n_chunks);
             }
         } else if (inv_mode == 1) {
             if (vec_io) {
-                gdp_wy_prep_chunk16_kernel<1, true, false><<<dim3(n_chunks, N_HEADS), 128, 0, stream>>>(
+                gdp_wy_prep_chunk16_kernel_cutlass<1, true, false><<<dim3(n_chunks, N_HEADS), 128, 0, stream>>>(
                     qkv_sub, db_sub, A_log, dt_bias, p_W, p_K, p_U, p_Q, p_M, p_g, t_macro, n_chunks);
             } else {
-                gdp_wy_prep_chunk16_kernel<1, false, false><<<dim3(n_chunks, N_HEADS), 128, 0, stream>>>(
+                gdp_wy_prep_chunk16_kernel_cutlass<1, false, false><<<dim3(n_chunks, N_HEADS), 128, 0, stream>>>(
                     qkv_sub, db_sub, A_log, dt_bias, p_W, p_K, p_U, p_Q, p_M, p_g, t_macro, n_chunks);
             }
         } else {
-            gdp_wy_prep_chunk16_kernel<0, false, false><<<dim3(n_chunks, N_HEADS), 128, 0, stream>>>(
+            gdp_wy_prep_chunk16_kernel_cutlass<0, false, false><<<dim3(n_chunks, N_HEADS), 128, 0, stream>>>(
                 qkv_sub, db_sub, A_log, dt_bias, p_W, p_K, p_U, p_Q, p_M, p_g, t_macro, n_chunks);
         }
 
         if (!use_8w_scan) {
-            gdp_wy_scan_chunk16_kernel<<<dim3(N_HEADS, 4), 128, 0, stream>>>(
+            gdp_wy_scan_chunk16_kernel_cutlass<<<dim3(N_HEADS, 4), 128, 0, stream>>>(
                 p_W, p_K, p_U, p_Q, p_M, p_g, ssm_state, out_sub, t_macro, n_chunks);
         } else if (eff_ubar == 1) {
-            gdp_wy_scan_chunk16_8w_kernel<1><<<dim3(N_HEADS, 4), 256, 0, stream>>>(
+            gdp_wy_scan_chunk16_8w_kernel_cutlass<1><<<dim3(N_HEADS, 4), 256, 0, stream>>>(
                 p_W, p_K, p_U, p_Q, p_M, p_g, ssm_state, out_sub, t_macro, n_chunks);
         } else {
-            gdp_wy_scan_chunk16_8w_kernel<0><<<dim3(N_HEADS, 4), 256, 0, stream>>>(
+            gdp_wy_scan_chunk16_8w_kernel_cutlass<0><<<dim3(N_HEADS, 4), 256, 0, stream>>>(
                 p_W, p_K, p_U, p_Q, p_M, p_g, ssm_state, out_sub, t_macro, n_chunks);
         }
     }
@@ -3176,7 +3176,7 @@ void launch_gdp_householder3_recurrent(
     }
 
     dim3 grid(n_heads, 4);
-    gdp_householder3_recurrent_kernel<<<grid, 256, 0, stream>>>(
+    gdp_householder3_recurrent_kernel_cutlass<<<grid, 256, 0, stream>>>(
         qkv_conv, decay_beta, A_log, dt_bias, ssm_state, ssm_snapshots, out, T, n_heads, decay_lower_bound);
 }
 
@@ -3239,7 +3239,7 @@ void launch_gdp_gated_rmsnorm(
     int total_groups = T * n_heads;
     int warps_per_blk = 4;
     int grid = (total_groups + warps_per_blk - 1) / warps_per_blk;
-    gdp_gated_rmsnorm_kernel<<<grid, warps_per_blk * 32, 0, stream>>>(
+    gdp_gated_rmsnorm_kernel_cutlass<<<grid, warps_per_blk * 32, 0, stream>>>(
         x, gate, gate_stride, weight, out, T, n_heads, head_dim, eps);
 }
 
@@ -3258,13 +3258,13 @@ void launch_gdp_gated_rmsnorm_to_mxfp8_lt(
     int total_groups = sf_rows * n_heads;
     int warps_per_blk = 4;
     int grid = (total_groups + warps_per_blk - 1) / warps_per_blk;
-    gdp_gated_rmsnorm_to_mxfp8_lt_kernel<<<grid, warps_per_blk * 32, 0, stream>>>(
+    gdp_gated_rmsnorm_to_mxfp8_lt_kernel_cutlass<<<grid, warps_per_blk * 32, 0, stream>>>(
         x, gate, gate_stride, weight, dst_fp8, dst_scale_lt, T, sf_rows, n_heads, head_dim, eps);
 }
 
 namespace {
 
-__global__ void gdp_commit_snapshot_kernel(
+__global__ void gdp_commit_snapshot_kernel_cutlass(
     uint8_t* __restrict__ conv_state,
     const uint8_t* __restrict__ conv_snaps,
     uint8_t* __restrict__ ssm_state,
@@ -3314,7 +3314,7 @@ void launch_gdp_commit_snapshot(
     if (num_layers <= 0) return;
     // 8 blocks per layer * 32 layers = 256 blocks (saturates all 48 SMs on GB10 & 188 SMs on Pro 6000!)
     dim3 grid(8, num_layers);
-    gdp_commit_snapshot_kernel<<<grid, 256, 0, stream>>>(
+    gdp_commit_snapshot_kernel_cutlass<<<grid, 256, 0, stream>>>(
         reinterpret_cast<uint8_t*>(conv_state),
         reinterpret_cast<const uint8_t*>(conv_snaps),
         reinterpret_cast<uint8_t*>(ssm_state),
@@ -3386,7 +3386,7 @@ __device__ __forceinline__ void gdp_causal_conv1d_silu_lanes_impl(
     }
 }
 
-__global__ void gdp_causal_conv1d_silu_lanes_kernel(
+__global__ void gdp_causal_conv1d_silu_lanes_kernel_cutlass(
     const __nv_bfloat16* __restrict__ qkv_in, int in_row_stride,
     const __nv_bfloat16* __restrict__ conv_w, GdpRingLaneBatch batch,
     int gdp_idx, __nv_bfloat16* __restrict__ qkv_out, int conv_dim)
@@ -3394,7 +3394,7 @@ __global__ void gdp_causal_conv1d_silu_lanes_kernel(
     gdp_causal_conv1d_silu_lanes_impl(qkv_in, in_row_stride, conv_w, batch, gdp_idx, qkv_out, conv_dim);
 }
 
-__global__ void gdp_causal_conv1d_silu_lanes_dev_kernel(
+__global__ void gdp_causal_conv1d_silu_lanes_dev_kernel_cutlass(
     const __nv_bfloat16* __restrict__ qkv_in, int in_row_stride,
     const __nv_bfloat16* __restrict__ conv_w, const GdpRingLaneBatch* __restrict__ d_batch,
     int gdp_idx, __nv_bfloat16* __restrict__ qkv_out, int conv_dim)
@@ -3598,7 +3598,7 @@ __device__ __forceinline__ void gdp_householder3_recurrent_lanes_impl(
 
 // All-layer canonical SSM flush kernel: folds pending_tau (1..6) B1 records into ssm_anchor
 // strictly before save_checkpoint() or any non-lanes forward_trunk() transition!
-__global__ void gdp_flush_pending_ssm_kernel(
+__global__ void gdp_flush_pending_ssm_kernel_cutlass(
     float* __restrict__ ssm_anchor,
     const float* __restrict__ ssm_replay,
     int read_bank,
@@ -3660,7 +3660,7 @@ __global__ void gdp_flush_pending_ssm_kernel(
     *s_ptr1 = st1;
 }
 
-__global__ void gdp_householder3_recurrent_lanes_kernel(
+__global__ void gdp_householder3_recurrent_lanes_kernel_cutlass(
     const __nv_bfloat16* __restrict__ qkv_conv, const __nv_bfloat16* __restrict__ decay_beta,
     const __nv_bfloat16* __restrict__ A_log, const __nv_bfloat16* __restrict__ dt_bias,
     GdpRingLaneBatch batch, int gdp_idx, __nv_bfloat16* __restrict__ out)
@@ -3668,7 +3668,7 @@ __global__ void gdp_householder3_recurrent_lanes_kernel(
     gdp_householder3_recurrent_lanes_impl(qkv_conv, decay_beta, A_log, dt_bias, batch, gdp_idx, out);
 }
 
-__global__ void gdp_householder3_recurrent_lanes_dev_kernel(
+__global__ void gdp_householder3_recurrent_lanes_dev_kernel_cutlass(
     const __nv_bfloat16* __restrict__ qkv_conv, const __nv_bfloat16* __restrict__ decay_beta,
     const __nv_bfloat16* __restrict__ A_log, const __nv_bfloat16* __restrict__ dt_bias,
     const GdpRingLaneBatch* __restrict__ d_batch, int gdp_idx, __nv_bfloat16* __restrict__ out)
@@ -3691,7 +3691,7 @@ void launch_gdp_causal_conv1d_silu_lanes(
     if (batch.num_lanes <= 0) return;
     int threads = 256;
     dim3 grid((conv_dim + threads - 1) / threads, batch.num_lanes);
-    gdp_causal_conv1d_silu_lanes_kernel<<<grid, threads, 0, stream>>>(
+    gdp_causal_conv1d_silu_lanes_kernel_cutlass<<<grid, threads, 0, stream>>>(
         qkv_in, in_row_stride, conv_w, batch, gdp_idx, qkv_out, conv_dim);
 }
 
@@ -3707,7 +3707,7 @@ void launch_gdp_householder3_recurrent_lanes(
 {
     if (batch.num_lanes <= 0) return;
     dim3 grid(batch.n_gdp_heads, 4, batch.num_lanes);
-    gdp_householder3_recurrent_lanes_kernel<<<grid, 256, 0, stream>>>(
+    gdp_householder3_recurrent_lanes_kernel_cutlass<<<grid, 256, 0, stream>>>(
         qkv_conv, decay_beta, A_log, dt_bias, batch, gdp_idx, out);
 }
 
@@ -3725,7 +3725,7 @@ void launch_gdp_causal_conv1d_silu_lanes_dev(
     if (num_lanes <= 0) return;
     int threads = 256;
     dim3 grid((conv_dim + threads - 1) / threads, num_lanes);
-    gdp_causal_conv1d_silu_lanes_dev_kernel<<<grid, threads, 0, stream>>>(
+    gdp_causal_conv1d_silu_lanes_dev_kernel_cutlass<<<grid, threads, 0, stream>>>(
         qkv_in, in_row_stride, conv_w, d_batch, gdp_idx, qkv_out, conv_dim);
 }
 
@@ -3743,7 +3743,7 @@ void launch_gdp_householder3_recurrent_lanes_dev(
 {
     if (num_lanes <= 0) return;
     dim3 grid(n_heads, 4, num_lanes);
-    gdp_householder3_recurrent_lanes_dev_kernel<<<grid, 256, 0, stream>>>(
+    gdp_householder3_recurrent_lanes_dev_kernel_cutlass<<<grid, 256, 0, stream>>>(
         qkv_conv, decay_beta, A_log, dt_bias, d_batch, gdp_idx, out);
 }
 
@@ -3758,7 +3758,7 @@ void launch_gdp_flush_pending_ssm(
 {
     if (pending_tau <= 0 || ssm_anchor == nullptr || ssm_replay == nullptr) return;
     dim3 grid(n_heads, 4, n_gdp_layers);
-    gdp_flush_pending_ssm_kernel<<<grid, 256, 0, stream>>>(
+    gdp_flush_pending_ssm_kernel_cutlass<<<grid, 256, 0, stream>>>(
         ssm_anchor, ssm_replay, read_bank, pending_tau, n_heads, n_gdp_layers);
 }
 

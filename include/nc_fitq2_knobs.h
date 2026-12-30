@@ -34,6 +34,28 @@ inline int choose_decode_n128_split_k(int N, int K, int M) {
     return std::min(target_sk, max_sk);
 }
 
+// SM-count-aware split-K decode dispatch selector.
+// Preserves the 48-SM Spark table when sm_count < 128; on high-SM discrete GPUs
+// (e.g., 188-SM RTX PRO 6000 SM120), scales split-K so dense GEMVs saturate the SMs
+// while clamping strictly to the 21.9 MiB sk_partial buffer (44928 / (n_blk * M)).
+inline int choose_decode_n128_split_k_sm(int N, int K, int M, int sm_count) {
+    if (sm_count < 128) return choose_decode_n128_split_k(N, K, M);
+    const int n_blk = N >> 7;
+    const int n_kb  = K >> 7;
+    if (n_blk <= 0 || n_blk > 512 || n_kb < 4) return 1;
+    int target_sk = 1;
+    if (n_blk <= 8)        target_sk = 8;
+    else if (n_blk <= 16)  target_sk = 6;
+    else if (n_blk <= 32)  target_sk = 4;
+    else if (n_blk <= 48)  target_sk = 4; // 44*4 = 176 CTAs on 188 SMs (~94% occupancy!)
+    else if (n_blk <= 96)  target_sk = 2;
+    else                   target_sk = 1;
+    const int max_sk_k   = std::max(1, n_kb / 2);
+    const int m_safe     = std::max(1, M);
+    const int max_sk_buf = std::max(1, 44928 / std::max(1, n_blk * m_safe));
+    return std::min(target_sk, std::min(max_sk_k, max_sk_buf));
+}
+
 // ---------------------------------------------------------------------------
 // TP2/TP4 CUDA-graph MoE node-priority policy.
 // World 4 keeps default-on (env `NC_FITQ2_GRAPH_NODE_PRIO=0` disables it).
@@ -66,8 +88,10 @@ inline int expected_low_moe_nodes_for_graph(int n_moe_layers) {
 // Deliberately does not match prefill/variant names that merely share a prefix.
 inline bool is_base_decode_moe_kernel_name(const char* name) {
     if (!name) return false;
-    return std::strstr(name, "fitq_moe_w1_a8_imma_kernel") != nullptr ||
-           std::strstr(name, "fitq_moe_w2_a8_imma_kernel") != nullptr;
+    return std::strstr(name, "fitq_moe_w1_a8_imma_kernel_cutlass") != nullptr ||
+           std::strstr(name, "fitq_moe_w2_a8_imma_kernel_cutlass") != nullptr ||
+           std::strstr(name, "fitq_moe_w1_ragged_decode_kernel_cutlass") != nullptr ||
+           std::strstr(name, "fitq_moe_w2_ragged_decode_kernel_cutlass") != nullptr;
 }
 
 inline bool node_prio_range_supported(int least_prio, int greatest_prio) {

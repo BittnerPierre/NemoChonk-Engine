@@ -474,6 +474,12 @@ void run_unix_socket_server(nc::NemoChonkEngine& engine, const std::string& sock
                        << ",\"mtp_drafted_total\":" << m.mtp_drafted_total
                        << ",\"mtp_accepted_total\":" << m.mtp_accepted_total
                        << ",\"copy_draft_accepted_total\":" << m.copy_draft_accepted
+                       << ",\"mtp_cycles_total\":" << m.mtp_cycles_total
+                       << ",\"copy_draft_proposed_total\":" << m.copy_draft_proposed
+                       << ",\"decode_steps_total\":" << m.decode_steps_total
+                       << ",\"decode_rows_total\":" << m.decode_rows_total
+                       << ",\"decode_gpu_us_total\":" << m.decode_gpu_us_total
+                       << ",\"decode_step_us_total\":" << m.decode_step_us_total
                        << "}\n";
                     send_all(cli, os.str());
                     close(cli);

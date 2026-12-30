@@ -59,7 +59,7 @@ __device__ __forceinline__ float warp_reduce_sum(float v) {
 }
 
 // 1. Extract non-overlapping 14x14 patches from [3, H, W] -> [H_p * W_p, 588] in (c, ph, pw) order
-__global__ void vision_extract_patches_kernel(
+__global__ void vision_extract_patches_kernel_cutlass(
     const float* __restrict__ rgb_chw,
     __nv_bfloat16* __restrict__ patches,
     int H, int W, int patch_size, int H_p, int W_p)
@@ -89,7 +89,7 @@ __global__ void vision_extract_patches_kernel(
 //   freqs[m] = 1 / theta^(2*m / head_dim) for m = 0..63
 //   pair j in [0..31]  (dims 0..63)   -> row * freqs[2*j]
 //   pair j in [32..63] (dims 64..127) -> col * freqs[2*(j-32) + 1]
-__global__ void vision_rope_2d_kernel(
+__global__ void vision_rope_2d_kernel_cutlass(
     __nv_bfloat16* __restrict__ qkv, // [N_p, 3 * n_heads * head_dim]
     int H_p, int W_p, int n_heads, int head_dim, float theta)
 {
@@ -138,7 +138,7 @@ __global__ void vision_rope_2d_kernel(
 
 // 3. Bidirectional Multi-Head Attention for Pixtral ViT (16 heads, head_dim=128)
 // Grid: (N_p, n_heads), Block: 4 warps = 128 threads (split-K across N_p keys with exact LSE merge!)
-__global__ void vision_bidir_attn_kernel(
+__global__ void vision_bidir_attn_kernel_cutlass(
     const __nv_bfloat16* __restrict__ qkv, // [N_p, 3 * D]
     __nv_bfloat16* __restrict__ out,       // [N_p, D]
     int N_p, int n_heads, int head_dim)
@@ -221,7 +221,7 @@ __global__ void vision_bidir_attn_kernel(
 }
 
 // 2b. Round 6 Frontier 5B: Precomputed-Table 2D RoPE (0 powf, 0 sincosf, vectorized bf16x2!)
-__global__ void vision_rope_2d_table_kernel(
+__global__ void vision_rope_2d_table_kernel_cutlass(
     __nv_bfloat16* __restrict__ qkv,      // [N_p, 3 * D]
     const float2* __restrict__ row_cs,    // [max_pos, 32] -> (cos, sin)
     const float2* __restrict__ col_cs,    // [max_pos, 32] -> (cos, sin)
@@ -270,7 +270,7 @@ __global__ void vision_rope_2d_table_kernel(
 //   - Register-resident FP32 online softmax (4-lane warp reduction) -> P feeds PV MMA with 0 SMEM!
 constexpr int VIS_TC_SMEM_BYTES = 64 * 128 * 2 + 2 * 32 * 128 * 2 + 2 * 32 * 128 * 2; // 49,152 B
 
-__global__ __launch_bounds__(128, 2) void vision_bidir_attn_tc_kernel(
+__global__ __launch_bounds__(128, 2) void vision_bidir_attn_tc_kernel_cutlass(
     const __nv_bfloat16* __restrict__ qkv, // [N_p, 3 * D]
     __nv_bfloat16* __restrict__ out,       // [N_p, D]
     int N_p, int n_heads)
@@ -648,7 +648,7 @@ void ensure_vision_arena(size_t rgb_elems, int N_p, int N_m, const VisionConfig&
 }
 
 // 4. SwiGLU: out[t, i] = silu(w13[t, i]) * w13[t, inter_dim + i]
-__global__ void vision_swiglu_kernel(
+__global__ void vision_swiglu_kernel_cutlass(
     const __nv_bfloat16* __restrict__ w13,
     __nv_bfloat16* __restrict__ out,
     int N_p, int inter_dim)
@@ -663,7 +663,7 @@ __global__ void vision_swiglu_kernel(
     out[idx] = __float2bfloat16(siluf_fast(g) * u);
 }
 
-__global__ void vision_residual_add_kernel(
+__global__ void vision_residual_add_kernel_cutlass(
     __nv_bfloat16* __restrict__ x,
     const __nv_bfloat16* __restrict__ r,
     int64_t numel)
@@ -675,7 +675,7 @@ __global__ void vision_residual_add_kernel(
 }
 
 // 5. Exact channel-major PatchMerger permute matching Pixtral `F.unfold`!
-__global__ void vision_patch_merge_permute_kernel(
+__global__ void vision_patch_merge_permute_kernel_cutlass(
     const __nv_bfloat16* __restrict__ in, // [H_p * W_p, D]
     __nv_bfloat16* __restrict__ out,      // [H_m * W_m, D * m^2]
     int H_p, int W_p, int D, int m)
@@ -703,7 +703,7 @@ __global__ void vision_patch_merge_permute_kernel(
 }
 
 // 6. Tanh-approximate GELU (matching projector_gelu_tanh_approximate = true)
-__global__ void vision_gelu_tanh_kernel(__nv_bfloat16* __restrict__ x, int64_t numel) {
+__global__ void vision_gelu_tanh_kernel_cutlass(__nv_bfloat16* __restrict__ x, int64_t numel) {
     int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (idx >= numel) return;
     constexpr float SQRT_2_OVER_PI = 0.7978845608028654f;
@@ -713,7 +713,7 @@ __global__ void vision_gelu_tanh_kernel(__nv_bfloat16* __restrict__ x, int64_t n
 }
 
 // 7. Multimodal wide-residual embedding initializer
-__global__ void embed_wide_init_mm_kernel(
+__global__ void embed_wide_init_mm_kernel_cutlass(
     const int* __restrict__ token_ids,
     const int* __restrict__ img_embed_idx,
     const __nv_bfloat16* __restrict__ tok_embeddings,
@@ -753,7 +753,7 @@ void launch_vision_extract_patches(
 {
     int H_p = H / patch_size;
     int W_p = W / patch_size;
-    vision_extract_patches_kernel<<<H_p * W_p, 256, 0, stream>>>(
+    vision_extract_patches_kernel_cutlass<<<H_p * W_p, 256, 0, stream>>>(
         d_rgb_chw, d_patches, H, W, patch_size, H_p, W_p);
 }
 
@@ -771,11 +771,11 @@ void launch_vision_rope_2d(
     if (!force_scalar && s_vis_tc && head_dim == 128) {
         int max_pos = (H_p > W_p) ? H_p : W_p;
         ensure_vision_rope_table(max_pos, head_dim, theta);
-        vision_rope_2d_table_kernel<<<H_p * W_p, 256, 0, stream>>>(
+        vision_rope_2d_table_kernel_cutlass<<<H_p * W_p, 256, 0, stream>>>(
             d_qkv, g_vis_arena.d_rope_row_cs, g_vis_arena.d_rope_col_cs, H_p, W_p, n_heads, head_dim);
         return;
     }
-    vision_rope_2d_kernel<<<H_p * W_p, 256, 0, stream>>>(
+    vision_rope_2d_kernel_cutlass<<<H_p * W_p, 256, 0, stream>>>(
         d_qkv, H_p, W_p, n_heads, head_dim, theta);
 }
 
@@ -793,19 +793,19 @@ void launch_vision_bidir_attn(
     }
     if (!force_scalar && s_vis_tc && head_dim == 128 && N_p >= 16) {
         if (!g_vis_arena.tc_attr_set) {
-            cudaFuncSetAttribute(vision_bidir_attn_tc_kernel,
+            cudaFuncSetAttribute(vision_bidir_attn_tc_kernel_cutlass,
                 cudaFuncAttributeMaxDynamicSharedMemorySize, VIS_TC_SMEM_BYTES);
-            cudaFuncSetAttribute(vision_bidir_attn_tc_kernel,
+            cudaFuncSetAttribute(vision_bidir_attn_tc_kernel_cutlass,
                 cudaFuncAttributePreferredSharedMemoryCarveout, 100);
             g_vis_arena.tc_attr_set = true;
         }
         dim3 grid((N_p + 63) / 64, n_heads);
-        vision_bidir_attn_tc_kernel<<<grid, 128, VIS_TC_SMEM_BYTES, stream>>>(
+        vision_bidir_attn_tc_kernel_cutlass<<<grid, 128, VIS_TC_SMEM_BYTES, stream>>>(
             d_qkv, d_out, N_p, n_heads);
         return;
     }
     dim3 grid(N_p, n_heads);
-    vision_bidir_attn_kernel<<<grid, 128, 0, stream>>>(d_qkv, d_out, N_p, n_heads, head_dim);
+    vision_bidir_attn_kernel_cutlass<<<grid, 128, 0, stream>>>(d_qkv, d_out, N_p, n_heads, head_dim);
 }
 
 void launch_vision_swiglu(
@@ -816,7 +816,7 @@ void launch_vision_swiglu(
 {
     int64_t total = static_cast<int64_t>(N_p) * inter_dim;
     int grid = static_cast<int>((total + 255) / 256);
-    vision_swiglu_kernel<<<grid, 256, 0, stream>>>(d_w13, d_out, N_p, inter_dim);
+    vision_swiglu_kernel_cutlass<<<grid, 256, 0, stream>>>(d_w13, d_out, N_p, inter_dim);
 }
 
 void launch_vision_residual_add(
@@ -826,7 +826,7 @@ void launch_vision_residual_add(
     cudaStream_t stream)
 {
     int grid = static_cast<int>((numel + 255) / 256);
-    vision_residual_add_kernel<<<grid, 256, 0, stream>>>(x, r, numel);
+    vision_residual_add_kernel_cutlass<<<grid, 256, 0, stream>>>(x, r, numel);
 }
 
 void launch_vision_patch_merge_permute(
@@ -836,13 +836,13 @@ void launch_vision_patch_merge_permute(
     cudaStream_t stream)
 {
     int blocks = (H_p / merge_size) * (W_p / merge_size);
-    vision_patch_merge_permute_kernel<<<blocks, 256, 0, stream>>>(
+    vision_patch_merge_permute_kernel_cutlass<<<blocks, 256, 0, stream>>>(
         d_in, d_out, H_p, W_p, D, merge_size);
 }
 
 void launch_vision_gelu_tanh(__nv_bfloat16* x, int64_t numel, cudaStream_t stream) {
     int grid = static_cast<int>((numel + 255) / 256);
-    vision_gelu_tanh_kernel<<<grid, 256, 0, stream>>>(x, numel);
+    vision_gelu_tanh_kernel_cutlass<<<grid, 256, 0, stream>>>(x, numel);
 }
 
 void launch_embed_wide_init_mm(
@@ -855,7 +855,7 @@ void launch_embed_wide_init_mm(
     cudaStream_t stream)
 {
     if (T <= 0) return;
-    embed_wide_init_mm_kernel<<<T, 256, 0, stream>>>(
+    embed_wide_init_mm_kernel_cutlass<<<T, 256, 0, stream>>>(
         token_ids, img_embed_idx, tok_embeddings, image_embeds, wide_streams, T, D, num_streams);
 }
 

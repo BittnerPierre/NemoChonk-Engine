@@ -64,6 +64,12 @@ struct EngineMetricsSnapshot {
     uint64_t mtp_drafted_total       = 0;
     uint64_t mtp_accepted_total      = 0;
     uint64_t copy_draft_accepted     = 0;
+    uint64_t mtp_cycles_total        = 0;
+    uint64_t copy_draft_proposed     = 0;
+    uint64_t decode_steps_total      = 0;
+    uint64_t decode_rows_total       = 0;
+    uint64_t decode_gpu_us_total     = 0;
+    uint64_t decode_step_us_total    = 0;
 };
 
 struct SpecLane {
@@ -235,7 +241,9 @@ private:
         int slot_idx,
         bool defer_allreduce = false,
         bool precomputed_qkv_db = false,
-        bool skip_wo = false);
+        bool skip_wo = false,
+        const uint8_t* opt_normed_fp8 = nullptr,
+        const uint8_t* opt_normed_sf_lt = nullptr);
 
     void run_gdp_layer_lanes(
         const GdpLayerWeights& gdp,
@@ -257,7 +265,9 @@ private:
         __nv_bfloat16* out,
         int slot_idx,
         bool defer_allreduce = false,
-        bool precomputed_qkv = false);
+        bool precomputed_qkv = false,
+        const uint8_t* opt_normed_fp8 = nullptr,
+        const uint8_t* opt_normed_sf_lt = nullptr);
 
     // Round 20 Bet 3: Query-Parallel 32-head SMQA on compact RDMA owner rows (ZERO normed_a AG / topk AG / wo RS!)
     void run_sparse_mqa_layer_qp(
@@ -414,6 +424,9 @@ private:
     void emit_mtp_cache_only_dev_kernels(int num_lanes, int max_rows, int total_rows,
                                          const SmqaLaneBatch* d_smqa_batch);
     void instantiate_fitq2_tp4_trunk_graph(cudaGraph_t graph, int total_rows, cudaGraphExec_t* out_exec);
+    void instantiate_nano_trunk_graph(cudaGraph_t graph, int total_rows, int prio_mode, cudaGraphExec_t* out_exec,
+                                      int w1_prio_hi = 0, int w2_prio_hi = 0,
+                                      int main_prio_ovr = 0, int moe_chain_hi = 0);
     void build_dsa_shared_plan(const SmqaLaneBatch& sb, const int* lane_slot_ids,
                                int topk, DsaSharedPlan& out) const;
 
@@ -469,6 +482,12 @@ private:
     std::atomic<uint64_t> mtp_drafted_total_{0};
     std::atomic<uint64_t> mtp_accepted_total_{0};
     std::atomic<uint64_t> copy_draft_accepted_total_{0};
+    std::atomic<uint64_t> mtp_cycles_total_{0};
+    std::atomic<uint64_t> copy_draft_proposed_total_{0};
+    std::atomic<uint64_t> decode_steps_total_{0};
+    std::atomic<uint64_t> decode_rows_total_{0};
+    std::atomic<uint64_t> decode_gpu_us_total_{0};
+    std::atomic<uint64_t> decode_step_us_total_{0};
 
     cudaStream_t main_stream_ = nullptr;
     cudaStream_t moe_stream_  = nullptr;
@@ -603,6 +622,8 @@ private:
         float* pca_approx            = nullptr; // [262144]
         int32_t* pca_short_ids       = nullptr; // [4096]
         float* pca_short_logits      = nullptr; // [4096]
+        uint32_t* dense_w2_mask      = nullptr; // [384] union-nz mask for sparse dense_w2
+        float* dense_w2_part         = nullptr; // [4 * 32 * 3072] FP32 partials for bit-exact sparse dense_w2
         int32_t* d_sampled_tok       = nullptr; // [max_logits_rows]
         int32_t* d_spec_accepted     = nullptr; // [max_logits_rows]
         float* d_sampled_prob        = nullptr; // [max_logits_rows]
@@ -644,6 +665,7 @@ private:
         int32_t* d_pv_accepted                = nullptr; // [max_slots]
         int32_t* d_pv_next_tok                = nullptr; // [max_slots]
         float*   d_pv_sw                      = nullptr; // [max_slots * 3] Round 3 zero-sync s_w[1..3]
+        float*   d_pv_sw_rb                   = nullptr; // [max_slots * 4] Round 7 exact Rao-Blackwellized E[w_{j+1}]=w_j-D_j
         DraftRowStats* d_draft_stats          = nullptr; // [max_slots * 3] Round 3 DraftRowStats
         FusedSpecCondCfg*    d_cond_cfg       = nullptr; // [1] Round 6 GPU conditional super-graph config
         int32_t*             d_chosen_k       = nullptr; // [MAX_LANES] Round 6/7 GPU-chosen K per lane
@@ -660,6 +682,7 @@ private:
         int32_t* h_pin_pv_accepted            = nullptr; // pinned [max_slots]
         int32_t* h_pin_pv_next_tok            = nullptr; // pinned [max_slots]
         float*   h_pin_pv_sw                  = nullptr; // pinned [max_slots * 3]
+        float*   h_pin_pv_sw_rb               = nullptr; // pinned [max_slots * 4] Round 7 exact w_j-D_j
         DraftRowStats* h_pin_draft_stats      = nullptr; // pinned [max_slots * 3]
         PvOracleStats* h_pin_pv_oracle        = nullptr; // pinned [max_slots]
         int32_t* h_pin_moe_uniq_sum           = nullptr; // pinned [1]

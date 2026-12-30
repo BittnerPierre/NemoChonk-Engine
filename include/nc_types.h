@@ -64,6 +64,14 @@ struct LinearWeight {
     __nv_bfloat16* bf16_shadow = nullptr; // Round 3 Bet 1A: optional VRAM-gated pre-dequant BF16 shadow (M > 16)
     uint8_t* scale_lt          = nullptr; // Round 3 Bet 1B: optional 128x4 cuBLASLt MXFP8 tiled scales (M > 16)
     bool mx8_rebase_ok         = false;   // Round 8 W1B: certified all UE8M0 scales in {0} U [10,142] & finite FP8
+    // Round 4: Lossless decode-only MXFP8 sidecars (prefill retains raw data/scale/scale_lt)
+    void*    mx8_sb_tiles      = nullptr; // SbTileK128 [N/32, K/128] (3584 B/tile) for K=3072, N%32==0
+    uint8_t* mx8_sb_meta       = nullptr; // [N, 128]: base, 2b deltas, n_exc (255=raw fallback), 68x12b pos
+    uint8_t* mx8_kmaj_data     = nullptr; // [K/32, 32, N] for reduction-preserving sparse dense_w2
+    uint8_t* mx8_kmaj_scale    = nullptr; // [K/32, N] for reduction-preserving sparse dense_w2
+    // Round 5: Lossless 12-bit BF16 SoA decode sidecars (prefill retains raw BF16)
+    void*    bf16_p12_tiles    = nullptr; // Bf16P12Tile [N/32, K/128] (6144 B/tile)
+    uint8_t* bf16_p12_meta     = nullptr; // Bf16P12Meta [N] (32 B/row, 0..6 exc, 255=raw fallback)
 
     // Native FITQ 2.0 fields (active iff mode == WeightQuantMode::FITQ2):
     //   data            : uint32_t* streams repacked to output_major [N/16, K/16, W]
@@ -107,6 +115,23 @@ struct alignas(128) W2StripeK32 {
 };
 static_assert(sizeof(W2StripeK32) == 4352, "W2StripeK32 must be exactly 4352 bytes (34 x 128B)");
 
+// Round 5: Lossless 12-bit BF16 SoA tile (32 rows x 128 cols: 8,192 B raw -> 6,144 B = -25.0%!).
+struct alignas(128) Bf16P12Tile {
+    uint8_t ms[32][128]; // bit 7 = sign, bits 6..0 = mantissa (100% 128B bursts)
+    uint8_t e4[32][64];  // packed 2x 4-bit exponent offset from row base_exp
+};
+static_assert(sizeof(Bf16P12Tile) == 6144, "Bf16P12Tile must be exactly 6144 bytes (48 x 128B)");
+
+struct alignas(32) Bf16P12Meta {
+    uint8_t  base_exp;       // exponent base in [0..239]
+    uint8_t  n_exc;          // 0..6 exceptions, or 255 = raw BF16 fallback
+    uint16_t pad;
+    uint32_t exc_tile_mask;  // bit (col >> 7) set iff an exception lies in tile ti
+    uint16_t exc_pos[6];     // column index 0..K-1
+    uint16_t exc_val[6];     // exact raw BF16 bit pattern
+};
+static_assert(sizeof(Bf16P12Meta) == 32, "Bf16P12Meta must be exactly 32 bytes");
+
 // Stacked MXFP4 routed expert weights for one MoE layer:
 //   w1_data   : [E, N=4096, K/2=384]   uint8 (packed 2x FP4 E2M1)
 //   w1_scale  : [E, N=4096, K/32=24]   uint8 (UE8M0)
@@ -122,6 +147,10 @@ struct MoeRoutedWeights {
     int hidden_dim         = 4096; // expert_hidden_dim (local per-layer H_local)
     int latent_dim         = 768;  // expert_latent_dim
     W2StripeK32* w2_kmajor = nullptr;
+    // Round 3: Lossless packed UE8M0 scale sidecars for decode (prefill keeps raw w1_scale / w2_kmajor.scale)
+    uint64_t* w1_sc2_u64   = nullptr; // [E, H_local]: bits[7:0]=base, bits[8+2*k+1:8+2*k]=s[k]-base (span<=3)
+    uint8_t*  w2_sc4_pk    = nullptr; // [E, L/256, H_local/32, 128]: contiguous 4-bit deltas per lean128 thread
+    uint32_t* w2_sc4_meta  = nullptr; // [E, L/256, H_local/32]: bits[7:0]=base (span<=15)
 
     // Native FITQ 2.0 routed MoE experts (fq3p5, output_major [E, N/16, K/16, 28]):
     bool      is_fitq2         = false;
@@ -175,6 +204,8 @@ struct MoeLayerWeights {
     __nv_bfloat16* shortcut_read_logit = nullptr; // [3] (main layers only; nullptr for MTP)
     __nv_bfloat16* shortcut_norm       = nullptr; // [3072]
     __nv_bfloat16* gate_weight         = nullptr; // [512, 3072] BF16 (compute in FP32)
+    void*          gate_p12_tiles      = nullptr; // Round 5: lossless 12-bit BF16 SoA for gate_weight
+    uint8_t*       gate_p12_meta       = nullptr;
     float* router_biases               = nullptr; // [512] FP32
     LinearWeight routed_down_proj;                // [768, 3072]
     __nv_bfloat16* routed_norm         = nullptr; // [768]

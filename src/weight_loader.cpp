@@ -3,6 +3,7 @@
 #include "nc_vision.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <cstring>
 #include <dirent.h>
@@ -852,6 +853,15 @@ bool load_linear_pieces(
             bf16_dst, has_ckpt_scales ? staging_qscale : nullptr,
             static_cast<uint8_t*>(out.data), out.scale, N, K, stream);
         launch_certify_mxfp8_rebase(out, stream);
+        static const bool env_r4_sidecars = []() {
+            const char* e = std::getenv("NC_ENABLE_R4_SIDECARS");
+            return e ? (std::atoi(e) != 0) : true;
+        }();
+        if (env_r4_sidecars && K == 3072 && (N % 32) == 0 && N >= 3072) {
+            out.mx8_sb_tiles = alloc_gpu(w, mx8_sb3072_tiles_bytes(N));
+            out.mx8_sb_meta  = static_cast<uint8_t*>(alloc_gpu(w, mx8_sb3072_meta_bytes(N)));
+            launch_build_mx8_sb3072(out, out.mx8_sb_tiles, out.mx8_sb_meta, stream);
+        }
     } else if (is_int4_quant(target_mode)) {
         launch_quantize_bf16_to_int4(
             bf16_dst, static_cast<uint8_t*>(out.data), out.scale,
@@ -1321,11 +1331,23 @@ bool load_moe_layer(
     const size_t W2K_ELEMS_PER_EXPERT = static_cast<size_t>(H_local / 32) * static_cast<size_t>(L / 256);
     const size_t W2K_BYTES = W2K_ELEMS_PER_EXPERT * sizeof(W2StripeK32);
 
+    // Round 3: Exact lossless packed UE8M0 scale sidecars for decode (prefill keeps raw scales!)
+    const bool pack_w1_sc2 = (L == 768) && ((L / 32) == 24);
+    const bool pack_w2_sc4 = use_w2_kmajor && ((H_local % 32) == 0) && ((L % 256) == 0);
+    const size_t W1_SC2_ELEMS = static_cast<size_t>(H_local);
+    const int    W2_NS = L / 256;
+    const int    W2_NBK = H_local / 32;
+    const size_t W2_SC4_PK_BYTES = static_cast<size_t>(W2_NS) * W2_NBK * 128ULL;
+    const size_t W2_SC4_META_ELEMS = static_cast<size_t>(W2_NS) * W2_NBK;
+
     moe.experts.num_experts = E;
     moe.experts.hidden_dim  = H_local;
     moe.experts.latent_dim  = L;
     moe.experts.w1_data  = static_cast<uint8_t*>(alloc_gpu(w, static_cast<size_t>(E) * W1_BYTES));
     moe.experts.w1_scale = static_cast<uint8_t*>(alloc_gpu(w, static_cast<size_t>(E) * S1_BYTES));
+    moe.experts.w1_sc2_u64 = nullptr;
+    moe.experts.w2_sc4_pk = nullptr;
+    moe.experts.w2_sc4_meta = nullptr;
     if (use_w2_kmajor) {
         moe.experts.w2_data   = nullptr;
         moe.experts.w2_scale  = nullptr;
@@ -1356,9 +1378,21 @@ bool load_moe_layer(
     constexpr int SLAB = 64; // Keeps transient host buffer <= 256 MiB even for Flash-422B!
     std::vector<uint8_t> h_w1(SLAB * W1_BYTES);
     std::vector<uint8_t> h_s1(SLAB * S1_BYTES);
+    std::vector<uint64_t> h_s1_2(pack_w1_sc2 ? (SLAB * W1_SC2_ELEMS) : 0);
     std::vector<uint8_t> h_w2;
     std::vector<uint8_t> h_s2;
     std::vector<W2StripeK32> h_w2k;
+    std::vector<uint8_t> h_w2_sc4_pk(pack_w2_sc4 ? (SLAB * W2_SC4_PK_BYTES) : 0);
+    std::vector<uint32_t> h_w2_sc4_meta(pack_w2_sc4 ? (SLAB * W2_SC4_META_ELEMS) : 0);
+    std::atomic<bool> w1_sc2_ok{pack_w1_sc2};
+    std::atomic<bool> w2_sc4_ok{pack_w2_sc4};
+    if (pack_w1_sc2) {
+        moe.experts.w1_sc2_u64 = static_cast<uint64_t*>(alloc_gpu(w, static_cast<size_t>(E) * W1_SC2_ELEMS * sizeof(uint64_t)));
+    }
+    if (pack_w2_sc4) {
+        moe.experts.w2_sc4_pk   = static_cast<uint8_t*>(alloc_gpu(w, static_cast<size_t>(E) * W2_SC4_PK_BYTES));
+        moe.experts.w2_sc4_meta = static_cast<uint32_t*>(alloc_gpu(w, static_cast<size_t>(E) * W2_SC4_META_ELEMS * sizeof(uint32_t)));
+    }
     if (use_w2_kmajor) {
         h_w2k.resize(SLAB * W2K_ELEMS_PER_EXPERT);
     } else {
@@ -1380,8 +1414,29 @@ bool load_moe_layer(
                 }
                 for (int i = ti; i < eb; i += n_threads) {
                     int e = e0 + i;
+                    const uint8_t* s1_src = h_s1.data() + static_cast<size_t>(i) * S1_BYTES;
                     std::memcpy(h_w1.data() + static_cast<size_t>(i) * W1_BYTES, w1_ptrs[e] + W1_ROW_OFF, W1_BYTES);
                     std::memcpy(h_s1.data() + static_cast<size_t>(i) * S1_BYTES, s1_ptrs[e] + S1_ROW_OFF, S1_BYTES);
+                    if (w1_sc2_ok.load(std::memory_order_relaxed)) {
+                        uint64_t* dst_s1_2 = h_s1_2.data() + static_cast<size_t>(i) * W1_SC2_ELEMS;
+                        for (int r = 0; r < H_local; ++r) {
+                            const uint8_t* sr = s1_src + static_cast<size_t>(r) * 24ULL;
+                            uint8_t mn = sr[0], mx = sr[0];
+                            for (int k = 1; k < 24; ++k) {
+                                if (sr[k] < mn) mn = sr[k];
+                                if (sr[k] > mx) mx = sr[k];
+                            }
+                            if (static_cast<int>(mx) - static_cast<int>(mn) > 3) {
+                                w1_sc2_ok.store(false, std::memory_order_relaxed);
+                                break;
+                            }
+                            uint64_t pk = static_cast<uint64_t>(mn);
+                            for (int k = 0; k < 24; ++k) {
+                                pk |= (static_cast<uint64_t>(sr[k] - mn) << (8 + 2 * k));
+                            }
+                            dst_s1_2[r] = pk;
+                        }
+                    }
                     if (use_w2_kmajor) {
                         const uint8_t* w2_use = w2_ptrs[e];
                         const uint8_t* s2_use = s2_ptrs[e];
@@ -1397,10 +1452,35 @@ bool load_moe_layer(
                             w2_use = tmp_w2.data();
                             s2_use = tmp_s2.data();
                         }
-                        repack_w2_to_kmajor_host(
-                            w2_use, s2_use,
-                            h_w2k.data() + static_cast<size_t>(i) * W2K_ELEMS_PER_EXPERT,
-                            H_local, L);
+                        W2StripeK32* w2k_dst = h_w2k.data() + static_cast<size_t>(i) * W2K_ELEMS_PER_EXPERT;
+                        repack_w2_to_kmajor_host(w2_use, s2_use, w2k_dst, H_local, L);
+                        if (w2_sc4_ok.load(std::memory_order_relaxed)) {
+                            uint8_t*  pk_dst = h_w2_sc4_pk.data() + static_cast<size_t>(i) * W2_SC4_PK_BYTES;
+                            uint32_t* mt_dst = h_w2_sc4_meta.data() + static_cast<size_t>(i) * W2_SC4_META_ELEMS;
+                            for (int ns = 0; ns < W2_NS; ++ns) {
+                                for (int kb = 0; kb < W2_NBK; ++kb) {
+                                    const uint8_t* sc = w2k_dst[kb * W2_NS + ns].scale;
+                                    uint8_t mn = sc[0], mx = sc[0];
+                                    for (int nl = 1; nl < 256; ++nl) {
+                                        if (sc[nl] < mn) mn = sc[nl];
+                                        if (sc[nl] > mx) mx = sc[nl];
+                                    }
+                                    if (static_cast<int>(mx) - static_cast<int>(mn) > 15) {
+                                        w2_sc4_ok.store(false, std::memory_order_relaxed);
+                                        break;
+                                    }
+                                    size_t idx = static_cast<size_t>(ns) * W2_NBK + kb;
+                                    mt_dst[idx] = static_cast<uint32_t>(mn);
+                                    uint8_t* dst128 = pk_dst + idx * 128ULL;
+                                    for (int t = 0; t < 128; ++t) {
+                                        int nlo = ((t >> 3) << 4) | (t & 7);
+                                        int nhi = nlo + 8;
+                                        dst128[t] = static_cast<uint8_t>((sc[nlo] - mn) | ((sc[nhi] - mn) << 4));
+                                    }
+                                }
+                                if (!w2_sc4_ok.load(std::memory_order_relaxed)) break;
+                            }
+                        }
                     } else {
                         uint8_t* dst_w2 = h_w2.data() + static_cast<size_t>(i) * W2_BYTES;
                         uint8_t* dst_s2 = h_s2.data() + static_cast<size_t>(i) * S2_BYTES;
@@ -1425,13 +1505,55 @@ bool load_moe_layer(
 
         NC_CUDA_CHECK(cudaMemcpy(moe.experts.w1_data  + static_cast<size_t>(e0) * W1_BYTES, h_w1.data(), static_cast<size_t>(eb) * W1_BYTES, cudaMemcpyHostToDevice));
         NC_CUDA_CHECK(cudaMemcpy(moe.experts.w1_scale + static_cast<size_t>(e0) * S1_BYTES, h_s1.data(), static_cast<size_t>(eb) * S1_BYTES, cudaMemcpyHostToDevice));
+        if (moe.experts.w1_sc2_u64 && w1_sc2_ok.load(std::memory_order_relaxed)) {
+            NC_CUDA_CHECK(cudaMemcpy(moe.experts.w1_sc2_u64 + static_cast<size_t>(e0) * W1_SC2_ELEMS,
+                                     h_s1_2.data(), static_cast<size_t>(eb) * W1_SC2_ELEMS * sizeof(uint64_t), cudaMemcpyHostToDevice));
+        }
         if (use_w2_kmajor) {
             NC_CUDA_CHECK(cudaMemcpy(moe.experts.w2_kmajor + static_cast<size_t>(e0) * W2K_ELEMS_PER_EXPERT,
                                      h_w2k.data(), static_cast<size_t>(eb) * W2K_BYTES, cudaMemcpyHostToDevice));
+            if (moe.experts.w2_sc4_pk && w2_sc4_ok.load(std::memory_order_relaxed)) {
+                NC_CUDA_CHECK(cudaMemcpy(moe.experts.w2_sc4_pk + static_cast<size_t>(e0) * W2_SC4_PK_BYTES,
+                                         h_w2_sc4_pk.data(), static_cast<size_t>(eb) * W2_SC4_PK_BYTES, cudaMemcpyHostToDevice));
+                NC_CUDA_CHECK(cudaMemcpy(moe.experts.w2_sc4_meta + static_cast<size_t>(e0) * W2_SC4_META_ELEMS,
+                                         h_w2_sc4_meta.data(), static_cast<size_t>(eb) * W2_SC4_META_ELEMS * sizeof(uint32_t), cudaMemcpyHostToDevice));
+            }
         } else {
             NC_CUDA_CHECK(cudaMemcpy(moe.experts.w2_data  + static_cast<size_t>(e0) * W2_BYTES, h_w2.data(), static_cast<size_t>(eb) * W2_BYTES, cudaMemcpyHostToDevice));
             NC_CUDA_CHECK(cudaMemcpy(moe.experts.w2_scale + static_cast<size_t>(e0) * S2_BYTES, h_s2.data(), static_cast<size_t>(eb) * S2_BYTES, cudaMemcpyHostToDevice));
         }
+    }
+    if (moe.experts.w1_sc2_u64 && !w1_sc2_ok.load()) {
+        std::fprintf(stderr, "[loader] %s: W1 scale span>3 detected; disabling w1_sc2_u64 fallback to raw.\n", pfx.c_str());
+        moe.experts.w1_sc2_u64 = nullptr;
+    }
+    if (moe.experts.w2_sc4_pk && !w2_sc4_ok.load()) {
+        std::fprintf(stderr, "[loader] %s: W2 scale span>15 detected; disabling w2_sc4 fallback to raw.\n", pfx.c_str());
+        moe.experts.w2_sc4_pk = nullptr;
+        moe.experts.w2_sc4_meta = nullptr;
+    }
+
+    // Round 5 (Opus #3): Lossless 12-bit BF16 SoA decode sidecars for Nano gate/down/up (~9.6 MiB/layer, ~278 MiB total)
+    static const bool env_r5_sidecars = []() {
+        const char* e = std::getenv("NC_ENABLE_R5_SIDECARS");
+        return e ? (std::atoi(e) != 0) : true;
+    }();
+    if (env_r5_sidecars && tp == 1 && D == 3072 && L == 768 && E == 512 &&
+        rt.latent_quant == WeightQuantMode::BF16) {
+        moe.gate_p12_tiles = alloc_gpu(w, bf16_p12_tiles_bytes(E, D));
+        moe.gate_p12_meta  = static_cast<uint8_t*>(alloc_gpu(w, bf16_p12_meta_bytes(E)));
+        launch_build_bf16_p12(moe.gate_weight, moe.gate_p12_tiles, moe.gate_p12_meta, E, D, stream);
+
+        moe.routed_down_proj.bf16_p12_tiles = alloc_gpu(w, bf16_p12_tiles_bytes(L, D));
+        moe.routed_down_proj.bf16_p12_meta  = static_cast<uint8_t*>(alloc_gpu(w, bf16_p12_meta_bytes(L)));
+        launch_build_bf16_p12(static_cast<const __nv_bfloat16*>(moe.routed_down_proj.data),
+                              moe.routed_down_proj.bf16_p12_tiles, moe.routed_down_proj.bf16_p12_meta, L, D, stream);
+
+        moe.routed_up_proj.bf16_p12_tiles = alloc_gpu(w, bf16_p12_tiles_bytes(D, L));
+        moe.routed_up_proj.bf16_p12_meta  = static_cast<uint8_t*>(alloc_gpu(w, bf16_p12_meta_bytes(D)));
+        launch_build_bf16_p12(static_cast<const __nv_bfloat16*>(moe.routed_up_proj.data),
+                              moe.routed_up_proj.bf16_p12_tiles, moe.routed_up_proj.bf16_p12_meta, D, L, stream);
+        NC_CUDA_CHECK(cudaStreamSynchronize(stream));
     }
     return true;
 }
@@ -1768,6 +1890,16 @@ bool load_nemochonk_weights(const RuntimeConfig& rt, ModelWeights& w, cudaStream
         }
         if (rt.lm_head_quant == WeightQuantMode::MXFP8) {
             launch_certify_mxfp8_rebase(w.lm_head, stream);
+            static const bool env_r4_sidecars = []() {
+                const char* e = std::getenv("NC_ENABLE_R4_SIDECARS");
+                return e ? (std::atoi(e) != 0) : true;
+            }();
+            if (env_r4_sidecars && D == 3072 && (vocab_local % 32) == 0) {
+                w.lm_head.mx8_sb_tiles = alloc_gpu(w, mx8_sb3072_tiles_bytes(vocab_local));
+                w.lm_head.mx8_sb_meta  = static_cast<uint8_t*>(alloc_gpu(w, mx8_sb3072_meta_bytes(vocab_local)));
+                launch_build_mx8_sb3072(w.lm_head, w.lm_head.mx8_sb_tiles, w.lm_head.mx8_sb_meta, stream);
+                NC_CUDA_CHECK(cudaStreamSynchronize(stream));
+            }
         }
         if (rank == 0 && build_mxfp4_draft_head) {
             std::printf("[loader] Built %s MXFP4 MTP draft LM head (%.1f MiB/rank, %d rows/rank).\n",
@@ -1955,6 +2087,17 @@ bool load_nemochonk_weights(const RuntimeConfig& rt, ModelWeights& w, cudaStream
                             {{fpfx + ".ffn.ffn.w2.weight", fpfx + ".ffn.ffn.w2.qscale_weight", 0, D, rank * dense_h_loc, dense_h_loc}},
                             D, dense_h_loc, rt.trunk_quant, blk.dense_ffn.w2, staging_bf16, staging_qscale, stream)) {
                         cleanup_staging(); return false;
+                    }
+                    static const bool env_r4_sidecars = []() {
+                        const char* e = std::getenv("NC_ENABLE_R4_SIDECARS");
+                        return e ? (std::atoi(e) != 0) : true;
+                    }();
+                    if (env_r4_sidecars && tp == 1 && rt.trunk_quant == WeightQuantMode::MXFP8 &&
+                        D == 3072 && dense_h_loc == 12288) {
+                        blk.dense_ffn.w2.mx8_kmaj_data  = static_cast<uint8_t*>(alloc_gpu(w, blk.dense_ffn.w2.data_bytes()));
+                        blk.dense_ffn.w2.mx8_kmaj_scale = static_cast<uint8_t*>(alloc_gpu(w, blk.dense_ffn.w2.scale_bytes()));
+                        launch_build_mx8_kmajor_w2(blk.dense_ffn.w2, blk.dense_ffn.w2.mx8_kmaj_data, blk.dense_ffn.w2.mx8_kmaj_scale, stream);
+                        NC_CUDA_CHECK(cudaStreamSynchronize(stream));
                     }
                 }
             } else {

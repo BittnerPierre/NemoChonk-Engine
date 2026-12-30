@@ -33,6 +33,9 @@ void launch_wide_read_rmsnorm(
 // Fused wide-residual write (with optional extra_update for routed+shared)
 // + simultaneous read of 1 or 2 targets (e.g., next mixer + next shortcut_moe) + RMSNorm!
 void set_wide_residual_vec4_opt(bool enable);
+void set_wide_residual_vec4_nano_override(int mode); // -1=env(default on), 0=scalar, 1=vec4 for D=3072
+void set_w1_nano_fast_override(int mode);            // -1=env(default on), 0=legacy, 1=M4 swizzled LB5
+void set_w2_wc_override(int mode);                   // -1=env(default on), 0=serial+L2::256B, 1=warp-ballot+L2::128B
 void set_rdma_wide_vec4_opt(bool enable);
 
 void launch_wide_write_dual_read_rmsnorm(
@@ -97,6 +100,13 @@ void launch_clamped_relu2(
     float clamp_scale,
     cudaStream_t stream);
 
+// Round 3 Opus #1 diagnostic: count live union columns after clamped_relu2 across T rows of width K
+void launch_count_relu2_union_nz(
+    const __nv_bfloat16* x,
+    int T, int K,
+    unsigned long long* d_stats4, // [live_union_sum, total_cols_sum, per_row_nz_sum, calls]
+    cudaStream_t stream);
+
 // Round 3 Bet 1B Producer Fusion:
 // Fused ClampedReLU2 -> exact BF16 round -> E4M3 + 128x4 cuBLASLt UE8M0 scales (zero-fills padded rows!)
 void launch_clamped_relu2_to_mxfp8_lt(
@@ -124,7 +134,30 @@ void launch_wide_write_read_rmsnorm_to_mxfp8_lt(
     const __nv_bfloat16* norm2_weight,
     __nv_bfloat16* out2_normed,
     int T, int D, int num_streams, float eps,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    bool defer_write = false);
+
+// Round 5: Apply deferred mixer wide-residual write followed by FFN write (exact BF16 rounding!) + read(s)
+void launch_wide_write_deferred_mixer_ffn_dual_read_rmsnorm(
+    __nv_bfloat16* wide_streams,
+    const __nv_bfloat16* mixer_update,
+    const __nv_bfloat16* mixer_write_logit,
+    const __nv_bfloat16* mixer_retention_logit,
+    const __nv_bfloat16* ffn_update,
+    const __nv_bfloat16* ffn_extra_update,
+    const __nv_bfloat16* ffn_write_logit,
+    const __nv_bfloat16* ffn_retention_logit,
+    float max_forget,
+    const __nv_bfloat16* read1_logit,
+    const __nv_bfloat16* norm1_weight,
+    __nv_bfloat16* out1_normed,
+    const __nv_bfloat16* read2_logit,
+    const __nv_bfloat16* norm2_weight,
+    __nv_bfloat16* out2_normed,
+    int T, int D, int num_streams, float eps,
+    cudaStream_t stream,
+    uint8_t* out1_fp8 = nullptr,
+    uint8_t* out1_scale_lt = nullptr);
 
 // ============================================================================
 // 2. Quantization & Linear Projections (src/kernels/quant_gemm.cu)
@@ -725,6 +758,11 @@ void launch_gdp_householder3_recurrent_lanes_dev(
 void set_smqa_fitq2_r13_opt(bool enable);
 void set_gdp_wy_prep_v2_h10(bool enable);
 void set_gdp_wy_prep_v2_opt_override(int mode); // Round 21 Bet 2a: -1=env(default on), 0=off, 1=on
+void set_gdp_wy_r2_override(int tf32_mode, int overlap_mode); // Round 2: -1=env(default on), 0=off, 1=on
+void set_gdp_wy_scan_2vt_override(int mode); // Round 3 Astra #5: 512T 2-V-tile shared-B WY scan (-1=env/default on, 0=off, 1=on)
+void set_gdp_wy_scan_pipe_override(int mode); // Round 6 Astra #5: 89.9KB cp.async phase-pipelined scan (-1=env/default on)
+void set_gdp_wy_macro_override(int nc);       // Round 6: override GDP WY macro_chunks (0=auto)
+void set_smqa_h16_v2_default(int mode);       // Round 6: default NC_SMQA_H16_V2 for Nano TP=1 (-1=legacy, 2=H4)
 void set_fitq_moe_m64(bool enable);
 void set_fitq_moe_m64_l2_mode(int mode);
 void set_fitq_moe_og10(bool enable); // Round 24 Bet 3: planar pre-WHT 10-bit o_grouped (FITQ2 TP=4)
@@ -987,7 +1025,7 @@ void launch_sparse_mqa_fp8_attn_lanes_dev(
 // ============================================================================
 
 // Exact sigmoid + score-space bias + top-10 renormalization * routed_scale (3.16)
-void warmup_moe_prefill_workspace();
+void warmup_moe_prefill_workspace(int max_batch_tokens = 4096);
 
 void launch_sigmoid_bias_topk(
     const float* logits,       // [T, 512] FP32
@@ -1044,6 +1082,102 @@ int launch_test_w2_kmajor_impulse(cudaStream_t stream);
 
 // Round 4 Step 0: Optional GPU-side counter hook accumulating num_uniq across small-batch decode MoE layers
 void set_moe_small_uniq_counter(int32_t* d_counter);
+
+// Round 2: W2 lean128 paired-output + live-row queue + ca.L2::128B override (-1=env/default on, 0=legacy, 1=on)
+void set_moe_w2_lean128_override(int mode);
+// Round 2: Track B QMMA W2 contiguous n_live==128 fast path override (-1=env/default on, 0=legacy, 1=on)
+void set_moe_w2_qmma_ctg_override(int mode);
+// Round 2: Optional 6-element uint64 GPU telemetry [nu, t4, cnt_le4, slots, nrows, calls]
+void set_moe_decode_stats_ptr(unsigned long long* d_stats6);
+// Round 2: Bitwise per-split parity test for W2 lean128 (returns mismatch count; 0 = exact)
+int launch_test_w2_lean128_parity(cudaStream_t stream);
+// Round 3: Packed UE8M0 scale + bounded W1 grid-stride overrides (-1=env/default, 0=off, 1=on)
+void set_moe_w1_sc2_override(int mode);
+void set_moe_w1_grid_y_override(int grid_y); // <=0 = full (total_slots), >0 = min(grid_y, total_slots)
+void set_moe_w2_sc4_override(int mode);
+// Round 3: Bitwise parity tests for W2 sc4, W1 sc2+bounded, and GDP 512T 2-V-tile scan
+int launch_test_r3_w2_sc4_parity(cudaStream_t stream);
+int launch_test_r3_w1_sc2_parity(cudaStream_t stream);
+int launch_test_r3_gdp_scan2vt_parity(cudaStream_t stream);
+// Round 4: Overrides, sidecar builders, sparse dense W2, and Suite 65 parity tests
+void set_moe_w1_pair_pref_override(int mode); // -1=env/default(1=pair+pref), 0=base, 1=pair+pref, 2=pref, 3=pair
+void set_pca_swz_xgrp_override(int mode);     // -1=env/default(1=swz+xgrp), 0=base, 1=swz+xgrp, 2=swz_only
+void set_mx8_sb_override(int mode);           // -1=env/default(1=on), 0=off, 1=on
+void set_dense_w2_sp_override(int mode);      // -1=env/default(1=on), 0=off, 1=on
+void set_gdp_wy_scan_regs_override(int mode); // -1=env/default(1=regS), 0=base, 1=regS
+size_t mx8_sb3072_tiles_bytes(int N);
+size_t mx8_sb3072_meta_bytes(int N);
+void launch_build_mx8_sb3072(const LinearWeight& W, void* d_tiles, uint8_t* d_meta, cudaStream_t stream);
+void launch_build_mx8_kmajor_w2(const LinearWeight& W, uint8_t* d_w_kmaj, uint8_t* d_s_kmaj, cudaStream_t stream);
+void launch_sparse_dense_w2_mxfp8(
+    const __nv_bfloat16* X, const LinearWeight& W, __nv_bfloat16* Y,
+    int M, uint32_t* d_mask, float* d_part, cudaStream_t stream);
+int launch_test_r4_w1_pair_pref_parity(cudaStream_t stream);
+int launch_test_r4_pca_swz_xgrp_parity(cudaStream_t stream);
+int launch_test_r4_mx8_sb_parity(cudaStream_t stream);
+int launch_test_r4_dense_w2_sp_parity(cudaStream_t stream);
+int launch_test_r4_gdp_scan_regs_parity(cudaStream_t stream);
+// Round 5: W2 SMEM-staged inter_in, lossless 12-bit BF16 SoA (+ fused gate+down), deferred wide write
+void set_moe_w2_sx_override(int mode);   // -1=env/default(1=on), 0=off, 1=on
+void set_bf16_p12_override(int mode);    // -1=env/default(2=dual), 0=raw, 1=p12_sep, 2=p12_dual
+size_t bf16_p12_tiles_bytes(int N, int K);
+size_t bf16_p12_meta_bytes(int N);
+void launch_build_bf16_p12(
+    const __nv_bfloat16* W_bf16, void* d_tiles, uint8_t* d_meta, int N, int K, cudaStream_t stream);
+bool launch_linear_bf16_p12_f32_out(
+    const __nv_bfloat16* X, const void* W_tiles, const uint8_t* W_meta,
+    const __nv_bfloat16* W_raw_fb, float* Y_f32, int M, int N, int K, cudaStream_t stream);
+bool launch_linear_bf16_p12_dual(
+    const __nv_bfloat16* X,
+    const void* Wg_tiles, const uint8_t* Wg_meta, const __nv_bfloat16* Wg_raw_fb, float* Yg_f32, int Ng,
+    const void* Wd_tiles, const uint8_t* Wd_meta, const __nv_bfloat16* Wd_raw_fb, __nv_bfloat16* Yd_bf16, int Nd,
+    int M, int K, cudaStream_t stream);
+int launch_test_r5_w2_sx_parity(cudaStream_t stream);
+int launch_test_r5_bf16_p12_parity(cudaStream_t stream);
+int launch_test_r5_wide_defer_parity(cudaStream_t stream);
+int launch_test_r5_mx8_sb_slice_parity(cudaStream_t stream);
+
+// Round 6 Nano Optimizations: Stage B lane-native no-s_W + fused ReLU2, W1 2np, QMMA indirect A, GDP cp.async pipe
+void set_mx8_sb_ln_override(int mode);     // -1=env/default(1=lane-native no-s_W), 0=legacy R4 SbTileK128
+void set_mx8_sb_m24_tc_override(int mode); // -1=default(1=TC for M=2..4 BF16), 0=scalar
+void set_lm_m5_tc_override(int mode);      // -1=default(1=TC for M=5 F32), 0=scalar
+void set_bf16_p12_up_override(int mode);   // -1=default(1=p12 on 3072x768), 0=raw BF16 on routed_up_proj
+bool launch_linear_mx8_sb_relu2(
+    const __nv_bfloat16* X, const LinearWeight& W, __nv_bfloat16* Y,
+    int M, float clamp_scale, cudaStream_t stream);
+void set_moe_w1_npw_override(int npw);     // -1=env/default(2=2 neurons/warp), 1=legacy 1n
+void set_moe_w1_ind_a_override(int mode);  // -1=env/default(1=indirect A gather), 0=explicit gather kernel
+void set_mx8_sb_sc4_override(int mode);    // -1=env/default(1=s_sc[32][96]+sc4+!any_fb), 0=legacy n_fb loop
+void set_moe_w2_qmma_bn_override(int bn);  // 0=env/default(128 on sm<=96), 64, 128
+void set_moe_w1_2x4_override(int mode);    // -1=env/default(1=2x4_int on BM=96), 0=legacy 1x8
+void set_dsa_dense_fast_override(int mode);// -1=default, 0=compact+certify, 1=dense+3-pass reg radix
+// Round 9 hot-reloadable overrides & parity tests:
+void set_moe_pf_pingpong_override(int mode);      // 0=serial (default), 1=two-stream ping-pong
+void set_moe_pf_cohort_rows_override(int rows);   // 0=auto/arg, >0=override cohort rows
+void set_moe_pf_fast_glue_override(int mode);     // -1=default(1=par bucket + vec8 combine), 0=legacy
+void set_moe_pf_r10_fast_override(int mode);      // -1=default(1=R10 trans_sc + W2 fast128 + gy48), 0=R9
+void set_dsa_target_surv_override(int surv);      // 0=default(5120), >0=override (e.g. 3584)
+void set_dsa_r9_fast_override(int mode);          // -1=default(1=512t dense radix + 512t certify_reg), 0=legacy
+void set_gdp_inv3_override(int mode);             // -1=default(1=3-col interleaved inv), 0=legacy 1-col
+void set_gdp_trim_tri_override(int mode);         // -1=default(1=skip upper-tri zeros in wy_prep), 0=full 6xks
+void set_mx8_sb_exc4_override(int mode);          // 0=legacy s_exc (default), 1=lane-packed s_exc4+sc4_t
+int launch_test_r6_mx8_sb_ln_parity(cudaStream_t stream);
+int launch_test_r8_w1_2np_parity(cudaStream_t stream);
+int launch_test_r8_w1_2x4_parity(cudaStream_t stream);
+int launch_test_r8_dsa_dense_parity(cudaStream_t stream);
+int launch_test_r8_wide_mx8_parity(cudaStream_t stream);
+int launch_test_r9_moe_glue_parity(cudaStream_t stream);
+int launch_test_r9_w2_det_oracle(cudaStream_t stream);
+int launch_test_r10_moe_pf_fast_parity(cudaStream_t stream);
+int launch_test_r9_dsa_radix_parity(cudaStream_t stream);
+int launch_test_r9_gdp_inv3_parity(cudaStream_t stream);
+int launch_test_r10_gdp_trim_tri_parity(cudaStream_t stream);
+int launch_test_r9_sb_exc4_parity(cudaStream_t stream);
+int launch_test_r6_w1_2np_parity(cudaStream_t stream);
+int launch_test_r6_qmma_ind_a_parity(cudaStream_t stream);
+int launch_test_r6_gdp_scan_pipe_parity(cudaStream_t stream);
+int launch_test_r7_mx8_sb_254_parity(cudaStream_t stream);
+int launch_test_r7_w2_bn128_parity(cudaStream_t stream);
 
 // Round 7 Wave 2 Policy A: control persisting L2 pinning during mixed serving (prefill + active decode)
 void set_moe_prefill_allow_persist_l2(bool allow);
@@ -1306,7 +1440,8 @@ void launch_parallel_block_verify(
     cudaStream_t stream,
     float* out_sw = nullptr,                  // optional [B * sw_stride] exact s_w[1..sw_stride] (-1.0f if unattempted)
     PvOracleStats* out_oracle = nullptr,      // optional [B] Round 4 Step 0 counterfactual oracle stats
-    int sw_stride = 3);
+    int sw_stride = 3,
+    float* out_sw_rb = nullptr);              // optional [B * sw_stride] exact Rao-Blackwellized E[w_{j+1}]=w_j-D_j (-1.0f if unavailable)
 
 // Standalone fast parallel single-row sampler (for prefill first token & k=0 decode, replaces 1-SM sample_token)
 void launch_parallel_sample_one(

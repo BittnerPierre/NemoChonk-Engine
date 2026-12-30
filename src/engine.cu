@@ -10991,7 +10991,7 @@ GenerationStats NemoChonkEngine::generate(
     for (int pos = 0; pos < prompt_len; pos += chunk_sz) {
         int cur_len = std::min(chunk_sz, prompt_len - pos);
         last_chunk_len = cur_len;
-        if (!ensure_slot_kv_pages(SLOT, pos + cur_len + 4, main_stream_)) {
+        if (!ensure_slot_kv_pages(SLOT, std::min(pos + cur_len + 4, st.max_seq_len), main_stream_)) {
             std::fprintf(stderr, "[error] KV page pool exhausted during generate() prefill at pos=%d\n", pos);
             break;
         }
@@ -13394,7 +13394,7 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                 if (packed_rows + rem > eff_packed_max_rows) continue;
                 int64_t lane_pairs = static_cast<int64_t>(rem) * pos + (static_cast<int64_t>(rem) * (rem + 1)) / 2;
                 if (causal_pairs + lane_pairs > env_packed_max_pairs) continue;
-                if (!ensure_slot_kv_pages(s, pos + rem + 2, main_stream_)) continue;
+                if (!ensure_slot_kv_pages(s, nc::prefill_kv_tokens(pos, rem, slots_[s].max_seq_len), main_stream_)) continue;
                 packed_slots.push_back(s);
                 packed_rows += rem;
                 causal_pairs += lane_pairs;
@@ -13820,7 +13820,7 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                     if (use_cursor_now && cur_len > 256) {
                         static constexpr int kFbLens[4] = {2048, 1024, 512, 256};
                         for (int fb : kFbLens) {
-                            if (fb < cur_len && ensure_slot_kv_pages(pf_slot, pos + fb + 2, main_stream_)) {
+                            if (fb < cur_len && ensure_slot_kv_pages(pf_slot, nc::prefill_kv_tokens(pos, fb, slots_[pf_slot].max_seq_len), main_stream_)) {
                                 fb_len = fb;
                                 break;
                             }

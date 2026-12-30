@@ -481,9 +481,19 @@ void NemoChonkEngine::allocate_scratchpads() {
         const size_t gdp_db_full = static_cast<size_t>(cfg.gdp_n_v_heads) * static_cast<size_t>(1 + cfg.gdp_num_householder);
         scratch_.gdp_dec_beta_owned     = static_cast<__nv_bfloat16*>(alloc(max_owned * gdp_db_full * 2));
     }
-    const bool tp2_wide_cap = fitq2_tp2_scr_opt && env_fitq2_wide_ffn_alloc && env_fitq2_moe_m64_alloc && (D <= 6144) && ((D & 127) == 0);
-    // p2b_base_ok requires T >= 1024 on TP=2 (2 * 512 rows/pair); T in [513, 1023] falls back to scratch_.normed_ffn!
-    // Allocate 1024 rows (11.0 MiB, +5.5 MiB vs 512) — fits all T < 1024 safely with zero overflow.
+    const bool env_prefill_p2b_pipe_alloc = []() {
+        const char* e = std::getenv("NC_PREFILL_P2B_PIPE");
+        return e ? (std::atoi(e) != 0) : true;
+    }();
+    // Shrinking normed_ffn / ffn_inter below B is only safe when T >= 1024 chunks are guaranteed
+    // to take the P2B pipelined path (which requires NC_PREFILL_P2B_PIPE=1, active RDMA mesh,
+    // rdma_stream_, and D == 5632). Otherwise fallback prefill writes up to B rows.
+    const bool tp2_wide_cap =
+        fitq2_tp2_scr_opt && env_fitq2_wide_ffn_alloc && env_fitq2_moe_m64_alloc &&
+        env_prefill_p2b_pipe_alloc && tp_.active() && tp_.rdma_active() &&
+        (rdma_stream_ != nullptr) && (D == 5632);
+    // p2b_base_ok requires T >= 1024 on TP=2 (2 * 512 rows/pair); T in [513, 1023] falls back to
+    // scratch_.normed_ffn and scratch_.ffn_inter, so both must hold at least 1024 rows when capped.
     const int tp2_normed_ffn_rows = tp2_wide_cap ? std::min(B, 1024) : B;
     scratch_.normed_ffn     = static_cast<__nv_bfloat16*>(alloc(static_cast<size_t>(tp2_normed_ffn_rows) * D * 2));
     scratch_.mixer_out      = static_cast<__nv_bfloat16*>(alloc(static_cast<size_t>(B) * D * 2));
@@ -608,7 +618,7 @@ void NemoChonkEngine::allocate_scratchpads() {
     scratch_.moe_o_grouped     = static_cast<__nv_bfloat16*>(alloc(moe_og_bytes));
     scratch_.moe_gather_idx    = static_cast<int32_t*>(alloc(static_cast<size_t>(B) * cfg.moe_top_k * sizeof(int32_t)));
     scratch_.moe_gather_wt     = static_cast<float*>(alloc(static_cast<size_t>(B) * cfg.moe_top_k * sizeof(float)));
-    scratch_.ffn_inter_rows    = fitq2_tp4_seq_qp ? fitq2_own_cap : (tp2_wide_cap ? std::min(B, 512) : B);
+    scratch_.ffn_inter_rows    = fitq2_tp4_seq_qp ? fitq2_own_cap : (tp2_wide_cap ? std::min(B, 1024) : B);
     scratch_.ffn_inter         = static_cast<__nv_bfloat16*>(alloc(static_cast<size_t>(scratch_.ffn_inter_rows) * max_ffn_d * 2));
 
     scratch_.w_dequant_bytes   = 128ULL * 1024 * 1024;

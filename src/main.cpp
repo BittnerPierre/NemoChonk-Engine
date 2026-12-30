@@ -1,5 +1,6 @@
 #include "nc_config.h"
 #include "nc_engine.h"
+#include "nc_line_reader.h"
 #include "nc_shm_ring.h"
 #include "nc_weights.h"
 
@@ -438,13 +439,7 @@ void run_unix_socket_server(nc::NemoChonkEngine& engine, const std::string& sock
             // Spawn lightweight reader thread so large prompt uploads never block accept() or /health!
             std::thread([&, cli]() {
                 std::string req;
-                char buf[8192];
-                while (true) {
-                    ssize_t n = read(cli, buf, sizeof(buf));
-                    if (n <= 0) break;
-                    req.append(buf, static_cast<size_t>(n));
-                    if (req.find('\n') != std::string::npos) break;
-                }
+                nc::read_request_line([cli](char* p, size_t n) { return read(cli, p, n); }, req);
 
                 if (req.empty()) {
                     close(cli);

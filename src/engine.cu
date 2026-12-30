@@ -791,6 +791,7 @@ void NemoChonkEngine::free_scratchpads() {
 }
 
 bool NemoChonkEngine::init(const RuntimeConfig& rt) {
+    model_dir_ = rt.model_dir;
     device_ = detect_device(0);
     NC_CUDA_CHECK(cudaSetDevice(device_.device_id));
     std::printf("[engine] Target GPU: %s (SM %d.%d, %d SMs, %.1f GiB) -> Profile: %s\n",
@@ -12988,6 +12989,43 @@ static void constrain_header(const ToolHeader& header, float* row, int vocab, cu
     NC_CUDA_CHECK(cudaGetLastError());
 }
 
+static __global__ void mask_allowed_bitset_cutlass(float* logits, int vocab, const uint32_t* __restrict__ bits) {
+    int token = blockIdx.x * blockDim.x + threadIdx.x;
+    if (token >= vocab) return;
+    if (((bits[token >> 5] >> (token & 31)) & 1u) == 0u) {
+        logits[token] = -CUDART_INF_F;
+    }
+}
+
+bool NemoChonkEngine::ensure_json_vocab() {
+    if (json_vocab_.loaded) return true;
+    if (model_dir_.empty()) return false;
+    const std::string tpath = model_dir_ + "/tekken.json";
+    if (!json_vocab_.load_tekken_json(tpath, weights_.cfg.vocab_size)) {
+        std::fprintf(stderr, "[json] Failed to load Tekken vocab from %s\n", tpath.c_str());
+        return false;
+    }
+    const size_t words = (static_cast<size_t>(json_vocab_.vocab_size) + 31) / 32;
+    if (!d_json_mask_ || d_json_mask_words_ < words) {
+        if (d_json_mask_) cudaFree(d_json_mask_);
+        NC_CUDA_CHECK(cudaMalloc(&d_json_mask_, words * sizeof(uint32_t)));
+        d_json_mask_words_ = words;
+    }
+    std::printf("[json] Loaded Tekken vocab for response_format constraints (%d tokens, %zu B bitmask).\n",
+                json_vocab_.vocab_size, words * sizeof(uint32_t));
+    return true;
+}
+
+void NemoChonkEngine::constrain_json_row(const JsonConstraint& jc, float* row, int vocab) {
+    if (!jc.constraining()) return;
+    if (!ensure_json_vocab()) return;
+    jc.fill_allowed_bitset(json_vocab_, h_json_mask_);
+    const size_t bytes = std::min(h_json_mask_.size(), d_json_mask_words_) * sizeof(uint32_t);
+    upload_ring_.upload(d_json_mask_, h_json_mask_.data(), bytes, main_stream_);
+    mask_allowed_bitset_cutlass<<<(vocab + 255) / 256, 256, 0, main_stream_>>>(row, vocab, d_json_mask_);
+    NC_CUDA_CHECK(cudaGetLastError());
+}
+
 void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
     auto t_chain = std::chrono::steady_clock::now();
     struct ActiveSession {
@@ -13034,6 +13072,7 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
         int total_new_img_tokens        = 0;
         int vision_cached_boundary      = 0;
         bool vision_pending             = false;
+        const JsonVocab* json_vocab     = nullptr;
 
         ~ActiveSession() {
             if (owns_img_embeds && d_all_img_embeds) cudaFree(d_all_img_embeds);
@@ -13043,6 +13082,9 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
         // Callers count tok in stats.generated_tokens first.
         bool emit(int tok) {
             if (!req.tool_header.advance(tok)) return false;
+            if (req.json_constraint.enabled() && json_vocab != nullptr) {
+                if (!req.json_constraint.advance(*json_vocab, tok)) return false;
+            }
             if (req.think_budget.reached(tok, stats.generated_tokens, req.params.max_tokens)) close_think_next = true;
             return !req.on_token || req.on_token(tok);
         }
@@ -13050,6 +13092,7 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
         bool is_stop(int tok) const {
             // The opening marker is also the stop token for a second call.
             if (req.tool_header.active()) return false;
+            if (req.json_constraint.constraining()) return tok == 2;
             if (tok == 2) return true;
             for (int s : req.params.stop_token_ids) {
                 if (tok == s) return true;
@@ -14008,12 +14051,21 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                 }
 
                 const bool pf_greedy = sess.req.params.greedy || (sess.req.params.temperature <= 1e-6f);
-                if (pf_greedy && !sess.req.tool_header.active() &&
+                if (sess.req.json_constraint.enabled()) {
+                    if (!ensure_json_vocab()) {
+                        sess.stats.error = "failed to load tekken.json for json constraint";
+                        finish_session(pf_slot);
+                        return;
+                    }
+                    sess.json_vocab = &json_vocab_;
+                }
+                if (pf_greedy && !sess.req.tool_header.active() && !sess.req.json_constraint.constraining() &&
                     run_lm_head_argmax(last_h, 1, false, 2, 0, scratch_.d_sampled_tok)) {
                     sess.rng_step++;
                 } else {
                     run_lm_head_logits(last_h, 1, false, 2, 0);
                     constrain_header(sess.req.tool_header, scratch_.logits_f32, weights_.cfg.vocab_size, main_stream_);
+                    constrain_json_row(sess.req.json_constraint, scratch_.logits_f32, weights_.cfg.vocab_size);
                     launch_parallel_sample_one(
                         scratch_.logits_f32, weights_.cfg.vocab_size,
                         sess.req.params.temperature, sess.req.params.min_p, sess.req.params.greedy,
@@ -14306,8 +14358,13 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                 run_lm_head_logits(scratch_.mtp_hidden, B_pf, false, 2, 0);
                 for (int l = 0; l < B_pf; ++l) {
                     auto& sess = *active[packed_slots[l]];
+                    if (sess.req.json_constraint.enabled() && ensure_json_vocab()) {
+                        sess.json_vocab = &json_vocab_;
+                    }
                     constrain_header(sess.req.tool_header, scratch_.logits_f32 + static_cast<size_t>(l) * V_pf,
                                      V_pf, main_stream_);
+                    constrain_json_row(sess.req.json_constraint, scratch_.logits_f32 + static_cast<size_t>(l) * V_pf,
+                                       V_pf);
                     launch_parallel_sample_one(
                         scratch_.logits_f32 + static_cast<size_t>(l) * V_pf, V_pf,
                         sess.req.params.temperature, sess.req.params.min_p, sess.req.params.greedy,
@@ -15032,7 +15089,8 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
         int fused_r_min_host = 0;
         int fused_r_max_host = 0;
         for (int b = 0; b < B; ++b) {
-            const bool th_active = active[dec_slots[b]]->req.tool_header.active();
+            const bool th_active = active[dec_slots[b]]->req.tool_header.active() ||
+                                   active[dec_slots[b]]->req.json_constraint.enabled();
             if (th_active) any_tool_header_step = true;
             if (th_active || active[dec_slots[b]]->close_think_next) {
                 used_k[b] = 0;
@@ -16682,7 +16740,8 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
             }
             bool any_tool_header = false;
             for (int l = 0; l < B; ++l) {
-                if (active[dec_slots[l]]->req.tool_header.active()) {
+                if (active[dec_slots[l]]->req.tool_header.active() ||
+                    active[dec_slots[l]]->req.json_constraint.constraining()) {
                     any_tool_header = true;
                     break;
                 }
@@ -16712,6 +16771,7 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                         for (int l = 0; l < B; ++l) {
                             float* row = scratch_.logits_f32 + static_cast<size_t>(verify_lanes[l].row0) * V;
                             constrain_header(active[dec_slots[l]]->req.tool_header, row, V, main_stream_);
+                            constrain_json_row(active[dec_slots[l]]->req.json_constraint, row, V);
                         }
                     }
 

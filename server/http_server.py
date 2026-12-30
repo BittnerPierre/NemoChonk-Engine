@@ -408,6 +408,19 @@ def _thinking_disabled(body: dict[str, Any], effort: Any) -> tuple[bool, str]:
     return False, ""
 
 
+def _extract_response_format_schema(body: dict[str, Any]) -> str | None:
+    """Return canonical JSON schema string for json_object / json_schema, or None for text/omitted."""
+    rf = body.get("response_format")
+    if rf is None or (isinstance(rf, dict) and rf.get("type") == "text"):
+        return None
+    if rf.get("type") == "json_object":
+        return '{"type":"object"}'
+    if rf.get("type") == "json_schema":
+        js = rf["json_schema"]
+        return json.dumps(js["schema"], separators=(",", ":"))
+    return None
+
+
 def _validate_chat_constraints(body: dict[str, Any]) -> tuple[str, str] | None:
     """Validate chat options before encoding the tool constraints."""
     kwargs = body.get("chat_template_kwargs")
@@ -421,14 +434,30 @@ def _validate_chat_constraints(body: dict[str, Any]) -> tuple[str, str] | None:
         if not isinstance(rf, dict):
             return (
                 "response_format",
-                f"Invalid response_format={rf!r}: expected an object with type='text' or omitted.",
+                f"Invalid response_format={rf!r}: expected an object with type='text', 'json_object', or 'json_schema'.",
             )
         rf_type = rf.get("type")
-        if rf_type != "text":
+        if rf_type in ("text", "json_object"):
+            pass
+        elif rf_type == "json_schema":
+            js = rf.get("json_schema")
+            if not isinstance(js, dict) or not isinstance(js.get("schema"), dict):
+                return (
+                    "response_format",
+                    "Invalid response_format.json_schema: expected an object containing a dict 'schema'.",
+                )
+            schema_obj = js["schema"]
+            try:
+                import jsonschema  # type: ignore
+                jsonschema.Draft202012Validator.check_schema(schema_obj)
+            except ImportError:
+                pass
+            except Exception as exc:
+                return "response_format", f"Invalid JSON Schema: {exc}"
+        else:
             return (
                 "response_format",
-                f"Unsupported response_format type={rf_type!r}: this server does not enforce "
-                "structured output or JSON constraints (only omitted or {'type': 'text'} is supported).",
+                f"Unsupported response_format type={rf_type!r}: expected 'text', 'json_object', or 'json_schema'.",
             )
 
     return None
@@ -1216,6 +1245,9 @@ def make_handler(
                 if forced:
                     req["tool_header_ids"] = forced.wire_ids()
                     req["stop_ids"].append(forced.start_id)
+                rf_schema = _extract_response_format_schema(body)
+                if rf_schema is not None:
+                    req["json_schema"] = rf_schema
                 # tool_choice "none": the tools stay in the prompt, since Tekken puts them right after the system
                 # prompt and dropping them would re-prefill the whole history, and a call ends the reply. The engine
                 # stops on the token inside the reasoning too, so such a reply keeps only its reasoning
@@ -1722,6 +1754,9 @@ def make_handler(
                 if forced:
                     req["tool_header_ids"] = forced.wire_ids()
                     req["stop_ids"].append(forced.start_id)
+                rf_schema = _extract_response_format_schema(body)
+                if rf_schema is not None:
+                    req["json_schema"] = rf_schema
                 no_call = tokenizer.special_id("[TOOL_CALLS]") if oai.get("tool_choice") == "none" else None
                 one_call = oai.get("parallel_tool_calls") is False
                 if no_call is not None:

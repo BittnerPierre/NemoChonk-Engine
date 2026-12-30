@@ -15,6 +15,7 @@
 #include "nc_think_budget.h"
 #include "nc_time_accounting.h"
 #include "nc_tool_choice.h"
+#include "nc_json_constraint.h"
 #include "nc_tp.h"
 #include "nc_types.h"
 #include "nc_prefill_chunk.h"
@@ -92,6 +93,7 @@ struct SpecLane {
 struct ConcurrentRequest {
     ToolHeader tool_header;
     ThinkBudget think_budget;
+    JsonConstraint json_constraint;
     std::vector<int> prompt_ids;
     std::vector<int> prediction_ids; // Optional OpenAI "prediction" tokens for instant copy-drafting!
     std::vector<ImageInput> images;
@@ -519,6 +521,13 @@ private:
     cudaStream_t moe_stream_  = nullptr;
     cudaStream_t rdma_stream_ = nullptr;
     PinnedUploadRing upload_ring_;
+    JsonVocab json_vocab_;
+    std::string model_dir_;
+    uint32_t* d_json_mask_ = nullptr;
+    size_t d_json_mask_words_ = 0;
+    std::vector<uint32_t> h_json_mask_;
+    bool ensure_json_vocab();
+    void constrain_json_row(const JsonConstraint& jc, float* row, int vocab);
     cudaEvent_t shortcut_ready_ev_    = nullptr;
     cudaEvent_t moe_done_ev_          = nullptr;
     cudaEvent_t ffn_local_ready_ev_   = nullptr;

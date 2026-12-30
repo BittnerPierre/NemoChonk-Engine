@@ -60,6 +60,30 @@ std::string extract_json_str(const std::string& line, const std::string& key) {
     return line.substr(p + 1, e - p - 1);
 }
 
+// Parse a JSON string value with full escape decoding (e.g. embedded JSON schema).
+bool extract_json_escaped_str(const std::string& line, const std::string& key, std::string& out) {
+    std::string pat = "\"" + key + "\"";
+    auto p = line.find(pat);
+    if (p == std::string::npos) return false;
+    p = line.find(':', p + pat.size());
+    if (p == std::string::npos) return false;
+    p = line.find('"', p + 1);
+    if (p == std::string::npos) return false;
+    size_t e = p + 1;
+    while (e < line.size()) {
+        if (line[e] == '\\') { e += 2; continue; }
+        if (line[e] == '"') break;
+        ++e;
+    }
+    if (e >= line.size()) return false;
+    nc::JVal v;
+    if (!nc::JParser::parse(std::string_view(line.data() + p, e - p + 1), v) || v.kind != nc::JVal::JStr) {
+        return false;
+    }
+    out = std::move(v.s);
+    return true;
+}
+
 double extract_json_num(const std::string& line, const std::string& key, double def) {
     std::string pat = "\"" + key + "\"";
     auto p = line.find(pat);
@@ -530,9 +554,20 @@ void run_unix_socket_server(nc::NemoChonkEngine& engine, const std::string& sock
                 creq.params.greedy      = (creq.params.temperature <= 1e-6f);
                 creq.params.stop_token_ids = extract_json_int_array(req, "stop_ids");
                 const std::vector<int> think_ids = extract_json_int_array(req, "think_ids");
+                const bool in_think_req = extract_json_num(req, "in_think", 0) != 0;
                 if (think_ids.size() == 2) {
                     creq.think_budget.init(static_cast<int>(extract_json_num(req, "thinking_budget", 0)),
-                                           think_ids[0], think_ids[1], extract_json_num(req, "in_think", 0) != 0);
+                                           think_ids[0], think_ids[1], in_think_req);
+                }
+                if (req.find("\"json_schema\"") != std::string::npos) {
+                    std::string schema_str;
+                    const int think_close_id = (think_ids.size() == 2) ? think_ids[1] : -1;
+                    if (!extract_json_escaped_str(req, "json_schema", schema_str) ||
+                        !creq.json_constraint.init(schema_str, in_think_req && think_close_id >= 0, think_close_id, 2)) {
+                        send_all(cli, "{\"error\":\"invalid or unsupported json_schema\"}\n");
+                        close(cli);
+                        return;
+                    }
                 }
 
                 if (use_async) {

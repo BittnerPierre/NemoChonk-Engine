@@ -117,14 +117,18 @@ int main() {
                nc::node_prio_count_ok(0, nc::expected_low_moe_nodes_for_graph(dense_moe_blocks)), false);
 
     expect_str("name w1 base", nc::is_base_decode_moe_kernel_name(
-                    "_Z28fitq_moe_w1_a8_imma_kernelILi1EEvPKjS2_S2_S2_S2_S2_S2_PjPfffif"), true);
+                    "_Z36fitq_moe_w1_a8_imma_kernel_cutlassILi1EEvPKjS2_S2_S2_S2_S2_S2_PjPfffif"), true);
     expect_str("name w2 base", nc::is_base_decode_moe_kernel_name(
-                    "void nc::fitq_moe_w2_a8_imma_kernel<1>(...)"), true);
+                    "void nc::fitq_moe_w2_a8_imma_kernel_cutlass<1>(...)"), true);
+    expect_str("name w1 ragged", nc::is_base_decode_moe_kernel_name(
+                    "void nc::fitq_moe_w1_ragged_decode_kernel_cutlass<1>(...)"), true);
+    expect_str("name w2 ragged", nc::is_base_decode_moe_kernel_name(
+                    "void nc::fitq_moe_w2_ragged_decode_kernel_cutlass<1, true>(...)"), true);
     expect_str("name w1 prefill reject", nc::is_base_decode_moe_kernel_name(
-                    "fitq_moe_w1_a8_imma_prefill_m64_1x8_ldsm_kernel"), false);
+                    "fitq_moe_w1_a8_imma_prefill_m64_1x8_ldsm_kernel_cutlass"), false);
     expect_str("name w2 prefill reject", nc::is_base_decode_moe_kernel_name(
-                    "fitq_moe_w2_a8_imma_prefill_m64_kernel"), false);
-    expect_str("name unrelated", nc::is_base_decode_moe_kernel_name("fitq_a8_imma_splitk_kernel"), false);
+                    "fitq_moe_w2_a8_imma_prefill_m64_kernel_cutlass"), false);
+    expect_str("name unrelated", nc::is_base_decode_moe_kernel_name("fitq_a8_imma_splitk_kernel_cutlass"), false);
     expect_str("name null", nc::is_base_decode_moe_kernel_name(nullptr), false);
 
     expect_str("prio range 0/-5", nc::node_prio_range_supported(0, -5), true);

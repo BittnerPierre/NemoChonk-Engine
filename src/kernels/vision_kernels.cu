@@ -1,5 +1,6 @@
 #include "nc_vision.h"
 #include "nc_kernels.cuh"
+#include <cuda_fp16.h>
 
 #include <cmath>
 #include <cstdlib>
@@ -9,6 +10,9 @@
 #include <vector>
 
 namespace nc {
+
+extern const uint8_t*  g_int8row_emb_u8;
+extern const uint16_t* g_int8row_emb_scale;
 
 namespace {
 
@@ -713,6 +717,97 @@ __global__ void vision_gelu_tanh_kernel_cutlass(__nv_bfloat16* __restrict__ x, i
 }
 
 // 7. Multimodal wide-residual embedding initializer
+__global__ void embed_wide_init_mm_int8row_kernel_cutlass(
+    const int* __restrict__ token_ids,
+    const int* __restrict__ img_embed_idx,
+    const uint8_t* __restrict__ emb_u8,
+    const uint16_t* __restrict__ emb_scale_f16,
+    const __nv_bfloat16* __restrict__ image_embeds,
+    __nv_bfloat16* __restrict__ wide_streams,
+    int T, int D, int num_streams)
+{
+    int t = blockIdx.x;
+    if (t >= T) return;
+
+    int img_i = (img_embed_idx != nullptr) ? img_embed_idx[t] : -1;
+    __nv_bfloat16* dst_base = wide_streams + static_cast<int64_t>(t) * num_streams * D;
+    int d_vec = D / 8;
+    if (img_i >= 0 && image_embeds != nullptr) {
+        const uint4* src_v = reinterpret_cast<const uint4*>(image_embeds + static_cast<int64_t>(img_i) * D);
+        for (int i = threadIdx.x; i < d_vec; i += blockDim.x) {
+            uint4 v = src_v[i];
+            #pragma unroll
+            for (int s = 0; s < 3; ++s) {
+                if (s < num_streams) reinterpret_cast<uint4*>(dst_base + static_cast<int64_t>(s) * D)[i] = v;
+            }
+        }
+    } else {
+        int tok = token_ids[t];
+        const uint2* src_v = reinterpret_cast<const uint2*>(emb_u8 + static_cast<int64_t>(tok) * D);
+        __half hs;
+        uint16_t raw_h = emb_scale_f16[tok];
+        memcpy(&hs, &raw_h, sizeof(hs));
+        float sc = __half2float(hs);
+        for (int i = threadIdx.x; i < d_vec; i += blockDim.x) {
+            uint2 u = src_v[i];
+            uint4 out_v;
+            __nv_bfloat162* bp = reinterpret_cast<__nv_bfloat162*>(&out_v);
+            uint32_t w0 = u.x, w1 = u.y;
+            bp[0] = __floats2bfloat162_rn(sc * static_cast<float>(static_cast<int>(w0 & 0xFFu) - 128),
+                                          sc * static_cast<float>(static_cast<int>((w0 >> 8) & 0xFFu) - 128));
+            bp[1] = __floats2bfloat162_rn(sc * static_cast<float>(static_cast<int>((w0 >> 16) & 0xFFu) - 128),
+                                          sc * static_cast<float>(static_cast<int>((w0 >> 24) & 0xFFu) - 128));
+            bp[2] = __floats2bfloat162_rn(sc * static_cast<float>(static_cast<int>(w1 & 0xFFu) - 128),
+                                          sc * static_cast<float>(static_cast<int>((w1 >> 8) & 0xFFu) - 128));
+            bp[3] = __floats2bfloat162_rn(sc * static_cast<float>(static_cast<int>((w1 >> 16) & 0xFFu) - 128),
+                                          sc * static_cast<float>(static_cast<int>((w1 >> 24) & 0xFFu) - 128));
+            #pragma unroll
+            for (int s = 0; s < 3; ++s) {
+                if (s < num_streams) reinterpret_cast<uint4*>(dst_base + static_cast<int64_t>(s) * D)[i] = out_v;
+            }
+        }
+    }
+}
+
+__global__ void vision_pack_3way_kernel_cutlass(
+    const __nv_bfloat16* __restrict__ a,
+    const __nv_bfloat16* __restrict__ b,
+    const __nv_bfloat16* __restrict__ c,
+    __nv_bfloat16* __restrict__ dst,
+    int N_p, int D)
+{
+    int p = blockIdx.x;
+    if (p >= N_p) return;
+    int dv = D >> 3;
+    const uint4* sa = reinterpret_cast<const uint4*>(a + static_cast<int64_t>(p) * D);
+    const uint4* sb = reinterpret_cast<const uint4*>(b + static_cast<int64_t>(p) * D);
+    const uint4* sc = reinterpret_cast<const uint4*>(c + static_cast<int64_t>(p) * D);
+    uint4* d_row = reinterpret_cast<uint4*>(dst + static_cast<int64_t>(p) * (3 * D));
+    for (int i = threadIdx.x; i < dv; i += blockDim.x) {
+        d_row[i]          = sa[i];
+        d_row[dv + i]     = sb[i];
+        d_row[2 * dv + i] = sc[i];
+    }
+}
+
+__global__ void vision_pack_2way_kernel_cutlass(
+    const __nv_bfloat16* __restrict__ a,
+    const __nv_bfloat16* __restrict__ b,
+    __nv_bfloat16* __restrict__ dst,
+    int N_p, int FF)
+{
+    int p = blockIdx.x;
+    if (p >= N_p) return;
+    int fv = FF >> 3;
+    const uint4* sa = reinterpret_cast<const uint4*>(a + static_cast<int64_t>(p) * FF);
+    const uint4* sb = reinterpret_cast<const uint4*>(b + static_cast<int64_t>(p) * FF);
+    uint4* d_row = reinterpret_cast<uint4*>(dst + static_cast<int64_t>(p) * (2 * FF));
+    for (int i = threadIdx.x; i < fv; i += blockDim.x) {
+        d_row[i]      = sa[i];
+        d_row[fv + i] = sb[i];
+    }
+}
+
 __global__ void embed_wide_init_mm_kernel_cutlass(
     const int* __restrict__ token_ids,
     const int* __restrict__ img_embed_idx,
@@ -855,6 +950,12 @@ void launch_embed_wide_init_mm(
     cudaStream_t stream)
 {
     if (T <= 0) return;
+    if (tok_embeddings == nullptr && g_int8row_emb_u8 != nullptr && g_int8row_emb_scale != nullptr) {
+        embed_wide_init_mm_int8row_kernel_cutlass<<<T, 256, 0, stream>>>(
+            token_ids, img_embed_idx, g_int8row_emb_u8, g_int8row_emb_scale,
+            image_embeds, wide_streams, T, D, num_streams);
+        return;
+    }
     embed_wide_init_mm_kernel_cutlass<<<T, 256, 0, stream>>>(
         token_ids, img_embed_idx, tok_embeddings, image_embeds, wide_streams, T, D, num_streams);
 }
@@ -923,7 +1024,18 @@ bool step_pixtral_vision_encode(
         // Stage 1: Self-Attention (attn_norm + wqkv + 2D RoPE + tiled FlashAttention) (~25 ms @ 1540px)
         const auto& layer = vw.layers[cur.layer_idx];
         launch_rmsnorm(d_x, layer.attn_norm, d_norm, N_p, D, vc.norm_eps, stream);
-        launch_linear(lt_handle, d_norm, layer.wqkv, d_qkv, nullptr, 0, N_p, false, stream);
+        if (layer.wq.data != nullptr) {
+            // Separate FITQ2 projections (distinct sign_in per wq/wk/wv); reuse d_w13 (12288*N_p >= 3*2048*N_p) as scratch!
+            __nv_bfloat16* tmp_q = d_w13;
+            __nv_bfloat16* tmp_k = d_w13 + static_cast<size_t>(N_p) * D;
+            __nv_bfloat16* tmp_v = d_w13 + static_cast<size_t>(N_p) * (2 * D);
+            launch_linear(lt_handle, d_norm, layer.wq, tmp_q, nullptr, 0, N_p, false, stream);
+            launch_linear(lt_handle, d_norm, layer.wk, tmp_k, nullptr, 0, N_p, false, stream);
+            launch_linear(lt_handle, d_norm, layer.wv, tmp_v, nullptr, 0, N_p, false, stream);
+            vision_pack_3way_kernel_cutlass<<<N_p, 256, 0, stream>>>(tmp_q, tmp_k, tmp_v, d_qkv, N_p, D);
+        } else {
+            launch_linear(lt_handle, d_norm, layer.wqkv, d_qkv, nullptr, 0, N_p, false, stream);
+        }
         launch_vision_rope_2d(d_qkv, H_p, W_p, vc.num_heads, vc.head_dim, vc.rope_theta, stream);
         launch_vision_bidir_attn(d_qkv, d_attn_o, N_p, vc.num_heads, vc.head_dim, stream);
         cur.sub_stage = 2;
@@ -937,7 +1049,14 @@ bool step_pixtral_vision_encode(
         launch_vision_residual_add(d_x, d_r, static_cast<int64_t>(N_p) * D, stream);
         launch_rmsnorm(d_x, layer.ffn_norm, d_norm, N_p, D, vc.norm_eps, stream);
 
-        launch_linear(lt_handle, d_norm, layer.w13, d_w13, nullptr, 0, mid_p, false, stream);
+        if (layer.w1.data != nullptr) {
+            // Separate FITQ2 w1/w3 (distinct sign_in); reuse d_qkv (6144*N_p) and d_ff (6144*N_p) as scratch
+            launch_linear(lt_handle, d_norm, layer.w1, d_qkv, nullptr, 0, mid_p, false, stream);
+            launch_linear(lt_handle, d_norm, layer.w3, d_ff,  nullptr, 0, mid_p, false, stream);
+            vision_pack_2way_kernel_cutlass<<<mid_p, 256, 0, stream>>>(d_qkv, d_ff, d_w13, mid_p, FF);
+        } else {
+            launch_linear(lt_handle, d_norm, layer.w13, d_w13, nullptr, 0, mid_p, false, stream);
+        }
         launch_vision_swiglu(d_w13, d_ff, mid_p, FF, stream);
         launch_linear(lt_handle, d_ff, layer.w2, d_r, nullptr, 0, mid_p, false, stream);
         launch_vision_residual_add(d_x, d_r, static_cast<int64_t>(mid_p) * D, stream);
@@ -958,7 +1077,13 @@ bool step_pixtral_vision_encode(
         const size_t off_d   = static_cast<size_t>(mid_p) * D;
         const size_t off_w13 = static_cast<size_t>(mid_p) * (2 * FF);
         const size_t off_ff  = static_cast<size_t>(mid_p) * FF;
-        launch_linear(lt_handle, d_norm + off_d, layer.w13, d_w13 + off_w13, nullptr, 0, rem_p, false, stream);
+        if (layer.w1.data != nullptr) {
+            launch_linear(lt_handle, d_norm + off_d, layer.w1, d_qkv, nullptr, 0, rem_p, false, stream);
+            launch_linear(lt_handle, d_norm + off_d, layer.w3, d_ff + off_ff, nullptr, 0, rem_p, false, stream);
+            vision_pack_2way_kernel_cutlass<<<rem_p, 256, 0, stream>>>(d_qkv, d_ff + off_ff, d_w13 + off_w13, rem_p, FF);
+        } else {
+            launch_linear(lt_handle, d_norm + off_d, layer.w13, d_w13 + off_w13, nullptr, 0, rem_p, false, stream);
+        }
         launch_vision_swiglu(d_w13 + off_w13, d_ff + off_ff, rem_p, FF, stream);
         launch_linear(lt_handle, d_ff + off_ff, layer.w2, d_r + off_d, nullptr, 0, rem_p, false, stream);
         launch_vision_residual_add(d_x + off_d, d_r + off_d, static_cast<int64_t>(rem_p) * D, stream);

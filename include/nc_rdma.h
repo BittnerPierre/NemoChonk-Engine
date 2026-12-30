@@ -34,6 +34,7 @@ static constexpr int      RDMA_MAX_RANKS         = 4;
 static constexpr int      RDMA_MAX_RAILS         = 2;
 static constexpr int      RDMA_SLOTS             = 4;
 static constexpr size_t   RDMA_SLOT_CAP          = 2ULL * 1024ULL * 1024ULL; // 2 MiB per rank per slot
+static constexpr uint32_t RDMA_P2P_PUSH_CAP      = 262144u;                  // 256 KiB/slot direct P2P push staging
 static constexpr uint32_t RDMA_DUAL_RAIL_BYTES   = 32768u;                   // >= 32 KiB stripes across both CX7 rails (env NC_RDMA_DUAL_RAIL_BYTES)
 
 static constexpr uint32_t RDMA_OP_MASK           = 0xFFu;
@@ -61,12 +62,16 @@ struct RdmaDevChannel {
     int rank      = 0;
     int world     = 1;
     int num_rails = 0;
+    uint8_t p2p_direct = 0;                                     // 1 = direct GPU->GPU VRAM signaling (zero CPU proxy)
     uint32_t cap  = 0;
     uint32_t dual_rail_bytes = RDMA_DUAL_RAIL_BYTES;
     uint8_t*  src[RDMA_SLOTS][RDMA_MAX_RANKS];                  // [slot][rank] data staging
     uint8_t*  rs_tx[2][RDMA_MAX_RANKS];                         // [s&1][peer] Reduce-Scatter TX staging
     uint64_t* rs_tx_done[2];                                    // [s&1] HOST_NUMA TX verbs completion seq per RS bank
     RdmaFlag* wait[RDMA_SLOTS][RDMA_MAX_RANKS][RDMA_MAX_RAILS]; // [slot][peer_rank][rail] arrival flags
+    RdmaFlag* peer_wait[RDMA_SLOTS][RDMA_MAX_RANKS];            // [slot][peer_rank] remote wait[slot][my_rank][0] in peer VRAM
+    uint8_t*  p2p_rx[RDMA_SLOTS];                               // [slot] local VRAM buffer where peer pushes <= 256 KiB ARs
+    uint8_t*  p2p_peer_rx[RDMA_SLOTS];                          // [slot] peer VRAM buffer where I push <= 256 KiB ARs (world==2)
     RdmaFlag* post[RDMA_SLOTS];                                 // [slot] GPU -> CPU proxy doorbell
     unsigned long long* seq    = nullptr;                       // device mem: last completed collective seq
     unsigned long long* ready  = nullptr;                       // device mem: last arrived collective seq
@@ -128,7 +133,7 @@ void launch_rdma_allreduce_bf16_rs_ag(
 //     inside `wide_streams [T, 3, D]`, cutting WideResidual DRAM traffic by 75% and eliminating 100%
 //     of intermediate update buffer writes/reads!
 //   - Preserves bit-exact FP32 rank-order 0..3 RS reduction, BF16 update rounding, 3-stream FMA rounding,
-//     and 256-thread `d = tid + 256*j` RMS reduction tree matching `wide_write_dual_read_rmsnorm_kernel`.
+//     and 256-thread `d = tid + 256*j` RMS reduction tree matching `wide_write_dual_read_rmsnorm_kernel_cutlass`.
 //   - Optional `out2_owned` writes contiguous `[N_owned_padded, D]` shortcut-normed rows for P7B!
 void launch_rdma_allreduce_bf16_rs_ag_wide(
     const RdmaDevChannel& ch,

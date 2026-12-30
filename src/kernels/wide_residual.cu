@@ -2,10 +2,19 @@
 
 #include <cmath>
 #include <cuda_bf16.h>
+#include <cuda_fp16.h>
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
 
 namespace nc {
+
+const uint8_t*  g_int8row_emb_u8    = nullptr;
+const uint16_t* g_int8row_emb_scale = nullptr;
+
+void set_int8row_embeddings(const uint8_t* u8_data, const uint16_t* f16_scales) {
+    g_int8row_emb_u8    = u8_data;
+    g_int8row_emb_scale = f16_scales;
+}
 
 namespace {
 
@@ -38,6 +47,69 @@ __device__ __forceinline__ float block_reduce_sum(float val, float* smem) {
     float res = smem[0];
     __syncthreads(); // Prevent WAR race when block_reduce_sum is called back-to-back!
     return res;
+}
+
+__global__ void embed_wide_init_int8row_kernel_cutlass(
+    const int* __restrict__ token_ids,
+    const uint8_t* __restrict__ emb_u8,
+    const uint16_t* __restrict__ emb_scale_f16,
+    __nv_bfloat16* __restrict__ wide_streams,
+    int T, int D, int num_streams)
+{
+    int t = blockIdx.x;
+    if (t >= T) return;
+    int tok = token_ids[t];
+    const uint8_t* src = emb_u8 + static_cast<int64_t>(tok) * D;
+    __half hs;
+    uint16_t raw_h = emb_scale_f16[tok];
+    memcpy(&hs, &raw_h, sizeof(hs));
+    float sc = __half2float(hs);
+    __nv_bfloat16* dst_base = wide_streams + static_cast<int64_t>(t) * num_streams * D;
+
+    int d_vec = D / 8;
+    const uint2* src_v = reinterpret_cast<const uint2*>(src);
+    for (int i = threadIdx.x; i < d_vec; i += blockDim.x) {
+        uint2 u = src_v[i];
+        uint4 out_v;
+        __nv_bfloat162* bp = reinterpret_cast<__nv_bfloat162*>(&out_v);
+        uint32_t w0 = u.x, w1 = u.y;
+        bp[0] = __floats2bfloat162_rn(sc * static_cast<float>(static_cast<int>(w0 & 0xFFu) - 128),
+                                      sc * static_cast<float>(static_cast<int>((w0 >> 8) & 0xFFu) - 128));
+        bp[1] = __floats2bfloat162_rn(sc * static_cast<float>(static_cast<int>((w0 >> 16) & 0xFFu) - 128),
+                                      sc * static_cast<float>(static_cast<int>((w0 >> 24) & 0xFFu) - 128));
+        bp[2] = __floats2bfloat162_rn(sc * static_cast<float>(static_cast<int>(w1 & 0xFFu) - 128),
+                                      sc * static_cast<float>(static_cast<int>((w1 >> 8) & 0xFFu) - 128));
+        bp[3] = __floats2bfloat162_rn(sc * static_cast<float>(static_cast<int>((w1 >> 16) & 0xFFu) - 128),
+                                      sc * static_cast<float>(static_cast<int>((w1 >> 24) & 0xFFu) - 128));
+        #pragma unroll
+        for (int s = 0; s < 3; ++s) {
+            if (s < num_streams) {
+                reinterpret_cast<uint4*>(dst_base + static_cast<int64_t>(s) * D)[i] = out_v;
+            }
+        }
+    }
+}
+
+__global__ void pack_q_kv_rows_kernel_cutlass(
+    const __nv_bfloat16* __restrict__ q_buf,
+    const __nv_bfloat16* __restrict__ kv_buf,
+    __nv_bfloat16* __restrict__ qkv_out,
+    int T, int q_local, int kv_dim)
+{
+    int t = blockIdx.x;
+    if (t >= T) return;
+    int qkv_stride = q_local + kv_dim;
+    const uint4* q_src  = reinterpret_cast<const uint4*>(q_buf   + static_cast<int64_t>(t) * q_local);
+    const uint4* kv_src = reinterpret_cast<const uint4*>(kv_buf  + static_cast<int64_t>(t) * kv_dim);
+    uint4*       dst    = reinterpret_cast<uint4*>(qkv_out + static_cast<int64_t>(t) * qkv_stride);
+    int q_vec  = q_local >> 3;
+    int kv_vec = kv_dim >> 3;
+    for (int i = threadIdx.x; i < q_vec; i += blockDim.x) {
+        dst[i] = q_src[i];
+    }
+    for (int i = threadIdx.x; i < kv_vec; i += blockDim.x) {
+        dst[q_vec + i] = kv_src[i];
+    }
 }
 
 __global__ void embed_wide_init_kernel_cutlass(
@@ -1031,6 +1103,17 @@ __global__ void wide_write_deferred_mixer_ffn_dual_read_rmsnorm_vec4_kernel_cutl
 
 } // namespace
 
+void launch_pack_q_kv_rows(
+    const __nv_bfloat16* q_buf,
+    const __nv_bfloat16* kv_buf,
+    __nv_bfloat16* qkv_out,
+    int T, int q_local, int kv_dim,
+    cudaStream_t stream)
+{
+    if (T <= 0) return;
+    pack_q_kv_rows_kernel_cutlass<<<T, 256, 0, stream>>>(q_buf, kv_buf, qkv_out, T, q_local, kv_dim);
+}
+
 void launch_embed_wide_init(
     const int* token_ids,
     const __nv_bfloat16* tok_embeddings,
@@ -1039,6 +1122,11 @@ void launch_embed_wide_init(
     cudaStream_t stream)
 {
     if (T <= 0) return;
+    if (tok_embeddings == nullptr && g_int8row_emb_u8 != nullptr && g_int8row_emb_scale != nullptr) {
+        embed_wide_init_int8row_kernel_cutlass<<<T, 256, 0, stream>>>(
+            token_ids, g_int8row_emb_u8, g_int8row_emb_scale, wide_streams, T, D, num_streams);
+        return;
+    }
     embed_wide_init_kernel_cutlass<<<T, 256, 0, stream>>>(
         token_ids, tok_embeddings, wide_streams, T, D, num_streams);
 }

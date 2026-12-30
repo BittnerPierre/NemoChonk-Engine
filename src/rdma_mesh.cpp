@@ -10,10 +10,13 @@
 #include <cstring>
 #include <cuda.h>
 #include <cuda_runtime.h>
+#include <fcntl.h>
 #include <pthread.h>
 #include <sched.h>
 #include <string>
+#include <sys/mman.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <thread>
 #include <unistd.h>
 #include <vector>
@@ -93,6 +96,7 @@ struct HostNumaSlab {
     CUmemGenericAllocationHandle handle = 0;
 };
 
+#ifdef NC_HAVE_IBVERBS
 bool alloc_host_numa_slab(size_t bytes, HostNumaSlab& out) {
     CUmemAllocationProp prop{};
     prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
@@ -147,6 +151,7 @@ bool alloc_host_numa_slab(size_t bytes, HostNumaSlab& out) {
     std::memset(out.ptr, 0, out.size);
     return true;
 }
+#endif
 
 void free_host_numa_slab(HostNumaSlab& s) {
     if (!s.ptr) return;
@@ -327,6 +332,30 @@ std::vector<std::string> parse_hca_list_env() {
 
 } // namespace
 
+struct alignas(4096) P2pRankFlags {
+    RdmaFlag post[RDMA_SLOTS];
+    RdmaFlag wait[RDMA_SLOTS][RDMA_MAX_RANKS][RDMA_MAX_RAILS];
+    uint64_t rs_tx_done[2];
+};
+
+struct P2pHostProbe {
+    uint64_t host_hash = 0;
+    int32_t  dev_id    = -1;
+    int32_t  want_p2p  = 0;
+    char     shm_name[64]{};
+};
+
+uint64_t local_host_hash() {
+    char buf[256]{};
+    gethostname(buf, sizeof(buf) - 1);
+    uint64_t h = 14695981039346656037ULL;
+    for (size_t i = 0; buf[i] != '\0'; ++i) {
+        h ^= static_cast<uint8_t>(buf[i]);
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
 struct RdmaMesh::Impl {
     bool active    = false;
     int  world     = 1;
@@ -339,6 +368,375 @@ struct RdmaMesh::Impl {
 
     std::atomic<bool> stop{false};
     std::thread       proxy_thread;
+
+    // Single-host multi-GPU CUDA P2P IPC transport (RTX PRO 6000 / multi-GPU workstations)
+    bool         p2p_mode        = false;
+    bool         p2p_push        = false;
+    bool         p2p_direct      = false;
+    int          p2p_dev_id      = 0;
+    uint8_t*     p2p_vram[RDMA_MAX_RANKS]{};
+    size_t       p2p_vram_bytes  = 0;
+    cudaStream_t p2p_copy_stream = nullptr;
+    void*        p2p_shm_ptr     = nullptr;
+    size_t       p2p_shm_bytes   = 0;
+
+    void close_p2p() {
+        if (p2p_copy_stream) {
+            cudaStreamDestroy(p2p_copy_stream);
+            p2p_copy_stream = nullptr;
+        }
+        for (int p = 0; p < RDMA_MAX_RANKS; ++p) {
+            if (!p2p_vram[p]) continue;
+            if (p == rank) {
+                cudaFree(p2p_vram[p]);
+            } else {
+                cudaIpcCloseMemHandle(p2p_vram[p]);
+            }
+            p2p_vram[p] = nullptr;
+        }
+        if (p2p_shm_ptr) {
+            cudaHostUnregister(p2p_shm_ptr);
+            munmap(p2p_shm_ptr, p2p_shm_bytes);
+            p2p_shm_ptr = nullptr;
+            p2p_shm_bytes = 0;
+        }
+        p2p_mode = false;
+    }
+
+    bool init_local_p2p(int w, int r, const std::vector<int>& worker_fds, int master_fd) {
+        world = w;
+        rank  = r;
+        int dev_id = 0;
+        if (cudaGetDevice(&dev_id) != cudaSuccess) return false;
+        p2p_dev_id = dev_id;
+
+        bool want_p2p = (w == 2 || w == 4);
+        if (const char* e = std::getenv("NC_LOCAL_P2P")) {
+            want_p2p = want_p2p && (std::atoi(e) != 0);
+        } else if (const char* rt = std::getenv("NC_RDMA_TOPO")) {
+            if (std::strcmp(rt, "p2p") == 0) want_p2p = (w == 2 || w == 4);
+            else if (std::strcmp(rt, "ring") == 0 || std::strcmp(rt, "mesh") == 0) want_p2p = false;
+        } else {
+#ifdef NC_HAVE_IBVERBS
+            // When ibverbs is compiled in, only auto-select P2P if multiple GPUs exist locally.
+            int nd = 0;
+            if (cudaGetDeviceCount(&nd) != cudaSuccess || nd < w) want_p2p = false;
+#endif
+        }
+
+        P2pHostProbe my_probe{};
+        my_probe.host_hash = local_host_hash();
+        my_probe.dev_id    = dev_id;
+        my_probe.want_p2p  = want_p2p ? 1 : 0;
+        int shm_fd = -1;
+        std::string created_shm_name;
+        if (want_p2p && rank == 0) {
+            auto ns = std::chrono::steady_clock::now().time_since_epoch().count();
+            std::snprintf(my_probe.shm_name, sizeof(my_probe.shm_name),
+                          "/nc_p2p_%d_%llx", static_cast<int>(getpid()),
+                          static_cast<unsigned long long>(ns & 0xFFFFFFFFULL));
+            created_shm_name = my_probe.shm_name;
+            shm_fd = shm_open(my_probe.shm_name, O_CREAT | O_RDWR | O_EXCL, 0600);
+            if (shm_fd >= 0) {
+                size_t sz = static_cast<size_t>(world) * sizeof(P2pRankFlags);
+                if (ftruncate(shm_fd, static_cast<off_t>(sz)) != 0) {
+                    close(shm_fd);
+                    shm_fd = -1;
+                    shm_unlink(my_probe.shm_name);
+                    my_probe.want_p2p = 0;
+                }
+            } else {
+                my_probe.want_p2p = 0;
+            }
+        }
+
+        std::vector<P2pHostProbe> all_probes;
+        if (!tcp_allgather(world, rank, worker_fds, master_fd, my_probe, all_probes)) {
+            if (shm_fd >= 0) close(shm_fd);
+            if (!created_shm_name.empty()) shm_unlink(created_shm_name.c_str());
+            return false;
+        }
+
+        bool eligible = true;
+        for (int p = 0; p < world; ++p) {
+            if (!all_probes[p].want_p2p || all_probes[p].host_hash != all_probes[0].host_hash) {
+                eligible = false;
+                break;
+            }
+            for (int q = p + 1; q < world; ++q) {
+                if (all_probes[p].dev_id == all_probes[q].dev_id) eligible = false;
+            }
+        }
+        if (eligible) {
+            for (int p = 0; p < world; ++p) {
+                if (p == rank) continue;
+                int can = 0;
+                if (cudaDeviceCanAccessPeer(&can, dev_id, all_probes[p].dev_id) != cudaSuccess || !can) {
+                    eligible = false;
+                    break;
+                }
+            }
+        }
+        if (!tcp_unanimous_ok(world, rank, worker_fds, master_fd, eligible)) {
+            if (shm_fd >= 0) close(shm_fd);
+            if (!created_shm_name.empty()) shm_unlink(created_shm_name.c_str());
+            return false;
+        }
+
+        // Open and map shared flag memory across all local ranks
+        bool map_ok = true;
+        size_t shm_sz = static_cast<size_t>(world) * sizeof(P2pRankFlags);
+        if (rank != 0) {
+            shm_fd = shm_open(all_probes[0].shm_name, O_RDWR, 0);
+            if (shm_fd < 0) map_ok = false;
+        }
+        if (map_ok) {
+            void* p = mmap(nullptr, shm_sz, PROT_READ | PROT_WRITE, MAP_SHARED, shm_fd, 0);
+            close(shm_fd);
+            shm_fd = -1;
+            if (p == MAP_FAILED) {
+                map_ok = false;
+            } else {
+                p2p_shm_ptr   = p;
+                p2p_shm_bytes = shm_sz;
+                if (rank == 0) std::memset(p2p_shm_ptr, 0, p2p_shm_bytes);
+                if (cudaHostRegister(p2p_shm_ptr, p2p_shm_bytes,
+                                     cudaHostRegisterMapped | cudaHostRegisterPortable) != cudaSuccess) {
+                    munmap(p2p_shm_ptr, p2p_shm_bytes);
+                    p2p_shm_ptr = nullptr;
+                    p2p_shm_bytes = 0;
+                    map_ok = false;
+                }
+            }
+        } else if (shm_fd >= 0) {
+            close(shm_fd);
+            shm_fd = -1;
+        }
+
+        bool shm_all_ok = tcp_unanimous_ok(world, rank, worker_fds, master_fd, map_ok);
+        if (rank == 0 && !created_shm_name.empty()) {
+            shm_unlink(created_shm_name.c_str());
+        }
+        if (!shm_all_ok) {
+            close_p2p();
+            return false;
+        }
+
+        // Enable CUDA P2P access and exchange GPU VRAM data slabs via CUDA IPC
+        bool ipc_ok = true;
+        for (int p = 0; p < world && ipc_ok; ++p) {
+            if (p == rank) continue;
+            cudaError_t ce = cudaDeviceEnablePeerAccess(all_probes[p].dev_id, 0);
+            if (ce != cudaSuccess && ce != cudaErrorPeerAccessAlreadyEnabled) {
+                ipc_ok = false;
+            } else if (ce == cudaErrorPeerAccessAlreadyEnabled) {
+                cudaGetLastError();
+            }
+        }
+        const size_t p2p_flags_off = (layout.total + 4095ULL) & ~4095ULL;
+        const size_t p2p_flags_sz  = (sizeof(P2pRankFlags) + 4095ULL) & ~4095ULL;
+        const size_t p2p_push_off  = p2p_flags_off + p2p_flags_sz;
+        const size_t p2p_push_sz   = static_cast<size_t>(RDMA_SLOTS) * static_cast<size_t>(RDMA_P2P_PUSH_CAP);
+        p2p_vram_bytes = p2p_push_off + p2p_push_sz;
+        cudaIpcMemHandle_t my_handle{};
+        if (ipc_ok) {
+            if (cudaMalloc(&p2p_vram[rank], p2p_vram_bytes) != cudaSuccess ||
+                cudaMemset(p2p_vram[rank], 0, p2p_vram_bytes) != cudaSuccess ||
+                cudaIpcGetMemHandle(&my_handle, p2p_vram[rank]) != cudaSuccess) {
+                ipc_ok = false;
+            }
+        }
+        if (!tcp_unanimous_ok(world, rank, worker_fds, master_fd, ipc_ok)) {
+            close_p2p();
+            return false;
+        }
+
+        std::vector<cudaIpcMemHandle_t> all_handles;
+        if (!tcp_allgather(world, rank, worker_fds, master_fd, my_handle, all_handles)) {
+            close_p2p();
+            return false;
+        }
+        for (int p = 0; p < world && ipc_ok; ++p) {
+            if (p == rank) continue;
+            void* remote_ptr = nullptr;
+            if (cudaIpcOpenMemHandle(&remote_ptr, all_handles[p], cudaIpcMemLazyEnablePeerAccess) != cudaSuccess) {
+                ipc_ok = false;
+            } else {
+                p2p_vram[p] = static_cast<uint8_t*>(remote_ptr);
+            }
+        }
+        if (ipc_ok) {
+            if (cudaStreamCreateWithFlags(&p2p_copy_stream, cudaStreamNonBlocking) != cudaSuccess ||
+                cudaMalloc(&dev.seq,    sizeof(unsigned long long)) != cudaSuccess ||
+                cudaMalloc(&dev.ready,  sizeof(unsigned long long)) != cudaSuccess ||
+                cudaMalloc(&dev.arrive, sizeof(unsigned int))       != cudaSuccess ||
+                cudaMalloc(&dev.depart, sizeof(unsigned int))       != cudaSuccess ||
+                cudaMemset(dev.seq,    0, sizeof(unsigned long long)) != cudaSuccess ||
+                cudaMemset(dev.ready,  0, sizeof(unsigned long long)) != cudaSuccess ||
+                cudaMemset(dev.arrive, 0, sizeof(unsigned int))       != cudaSuccess ||
+                cudaMemset(dev.depart, 0, sizeof(unsigned int))       != cudaSuccess ||
+                cudaDeviceSynchronize() != cudaSuccess) {
+                ipc_ok = false;
+            }
+        }
+        if (!tcp_unanimous_ok(world, rank, worker_fds, master_fd, ipc_ok)) {
+            close_p2p();
+            return false;
+        }
+
+        // Direct GPU-to-GPU VRAM P2P signaling + posted P2P push for <=256 KiB ARs (world==2)
+        p2p_direct = true;
+        if (const char* e = std::getenv("NC_P2P_DIRECT")) {
+            p2p_direct = (std::atoi(e) != 0);
+        }
+        p2p_push = p2p_direct && (world == 2);
+        if (const char* e = std::getenv("NC_P2P_PUSH")) {
+            p2p_push = p2p_push && (std::atoi(e) != 0);
+        }
+
+        P2pRankFlags* my_flags = nullptr;
+        if (p2p_direct) {
+            my_flags = reinterpret_cast<P2pRankFlags*>(p2p_vram[rank] + p2p_flags_off);
+        } else {
+            void* shm_dev_ptr = nullptr;
+            if (cudaHostGetDevicePointer(&shm_dev_ptr, p2p_shm_ptr, 0) != cudaSuccess) {
+                close_p2p();
+                return false;
+            }
+            auto* flags_dev = reinterpret_cast<P2pRankFlags*>(shm_dev_ptr);
+            my_flags = &flags_dev[rank];
+        }
+
+        dev.rank            = rank;
+        dev.world           = world;
+        dev.num_rails       = 1;
+        dev.p2p_direct      = p2p_direct ? 1 : 0;
+        dev.cap             = static_cast<uint32_t>(layout.cap);
+        dev.dual_rail_bytes = 0x7FFFFFFFu; // single logical rail in P2P mode
+        const int other_rank = (world == 2) ? (1 - rank) : rank;
+        for (int s = 0; s < RDMA_SLOTS; ++s) {
+            dev.post[s] = &my_flags->post[s];
+            const size_t slot_push_off = p2p_push_off + static_cast<size_t>(s) * static_cast<size_t>(RDMA_P2P_PUSH_CAP);
+            dev.p2p_rx[s]      = p2p_push ? (p2p_vram[rank]       + slot_push_off) : nullptr;
+            dev.p2p_peer_rx[s] = p2p_push ? (p2p_vram[other_rank] + slot_push_off) : nullptr;
+            for (int p = 0; p < RDMA_MAX_RANKS; ++p) {
+                if (p < world) {
+                    dev.src[s][p] = p2p_vram[p] + layout.data_off(s, p);
+                    auto* peer_flags = reinterpret_cast<P2pRankFlags*>(p2p_vram[p] + p2p_flags_off);
+                    dev.peer_wait[s][p] = p2p_direct ? &peer_flags->wait[s][rank][0] : nullptr;
+                } else {
+                    dev.src[s][p] = p2p_vram[rank] + layout.data_off(s, p);
+                    dev.peer_wait[s][p] = nullptr;
+                }
+                for (int rl = 0; rl < RDMA_MAX_RAILS; ++rl) {
+                    dev.wait[s][p][rl] = &my_flags->wait[s][p][rl];
+                }
+            }
+        }
+        for (int b = 0; b < 2; ++b) {
+            dev.rs_tx_done[b] = &my_flags->rs_tx_done[b];
+            for (int p = 0; p < RDMA_MAX_RANKS; ++p) {
+                dev.rs_tx[b][p] = p2p_vram[rank] + layout.rs_tx_off(b, p);
+            }
+        }
+
+        num_rails = 1;
+        p2p_mode  = true;
+        if (std::getenv("NC_P2P_DEBUG")) {
+            std::fprintf(stderr, "[p2p-dbg] rank %d starting p2p (direct=%d, push=%d)\n",
+                         rank, p2p_direct ? 1 : 0, p2p_push ? 1 : 0);
+        }
+        stop.store(false, std::memory_order_release);
+        if (!p2p_direct) {
+            proxy_thread = std::thread([this]() { proxy_loop_p2p(); });
+        }
+        return tcp_unanimous_ok(world, rank, worker_fds, master_fd, true);
+    }
+
+    void proxy_loop_p2p() {
+        const bool dbg = (std::getenv("NC_P2P_DEBUG") != nullptr);
+        cudaSetDevice(p2p_dev_id);
+        int pin_cpu = 4 + rank;
+        if (const char* e = std::getenv("NC_RDMA_PROXY_CPU")) {
+            int base = std::atoi(e);
+            pin_cpu = (base >= 0) ? (base + rank) : -1;
+        }
+        if (pin_cpu >= 0) {
+            cpu_set_t set;
+            CPU_ZERO(&set);
+            CPU_SET(pin_cpu, &set);
+            pthread_setaffinity_np(pthread_self(), sizeof(set), &set);
+        }
+
+        auto* all_flags = reinterpret_cast<P2pRankFlags*>(p2p_shm_ptr);
+        auto* my_flags  = &all_flags[rank];
+        uint64_t next_seq = 1;
+        auto last_active = std::chrono::steady_clock::now();
+        uint32_t poll_ticks = 0;
+        uint32_t idle_polls = 0;
+
+        auto notify_peer = [&](int peer, int slot, uint64_t s) {
+            __atomic_store_n(&all_flags[peer].wait[slot][rank][0].seq, s, __ATOMIC_RELEASE);
+        };
+
+        while (!stop.load(std::memory_order_relaxed)) {
+            const int slot = static_cast<int>(next_seq % RDMA_SLOTS);
+            RdmaFlag* pf = &my_flags->post[slot];
+            uint64_t seen = __atomic_load_n(&pf->seq, __ATOMIC_ACQUIRE);
+            if (seen != next_seq) {
+                if ((++poll_ticks & 1023u) == 0u) {
+                    if (++idle_polls == 1u) {
+                        last_active = std::chrono::steady_clock::now();
+                    } else if (idle_polls >= 64u) {
+                        auto now = std::chrono::steady_clock::now();
+                        if (std::chrono::duration_cast<std::chrono::milliseconds>(now - last_active).count() > 500) {
+                            usleep(50);
+                        }
+                    }
+                }
+                continue;
+            }
+            idle_polls = 0u;
+
+            uint32_t raw_op = __atomic_load_n(&pf->op, __ATOMIC_RELAXED);
+            uint32_t op     = raw_op & RDMA_OP_MASK;
+            bool signal_tx  = (raw_op & RDMA_FLAG_SIGNAL_TX) != 0u;
+            if (dbg && next_seq <= 30) {
+                uint32_t nbytes = __atomic_load_n(&pf->nbytes, __ATOMIC_RELAXED);
+                std::fprintf(stderr, "[p2p-dbg] rank %d seq=%llu slot=%d op=%u nbytes=%u sig=%d\n",
+                             rank, static_cast<unsigned long long>(next_seq), slot, op, nbytes, signal_tx ? 1 : 0);
+            }
+
+            if (op == RDMA_OP_GATHER_ROOT) {
+                if (rank != 0) notify_peer(0, slot, next_seq);
+            } else if (op == RDMA_OP_GATHER_ACK) {
+                if (rank == 0) {
+                    for (int peer = 1; peer < world; ++peer) notify_peer(peer, slot, next_seq);
+                }
+            } else if (op == RDMA_OP_BCAST) {
+                if (rank == 0) {
+                    for (int peer = 1; peer < world; ++peer) notify_peer(peer, slot, next_seq);
+                }
+            } else if (op == RDMA_OP_BCAST_ACK) {
+                if (rank != 0) notify_peer(0, slot, next_seq);
+            } else if (op == RDMA_OP_RS) {
+                const int tx_bank = static_cast<int>(next_seq & 1ULL);
+                for (int off = 1; off < world; ++off) {
+                    int peer = (rank + off) % world;
+                    notify_peer(peer, slot, next_seq);
+                }
+                if (signal_tx) {
+                    __atomic_store_n(&my_flags->rs_tx_done[tx_bank], next_seq, __ATOMIC_RELEASE);
+                }
+            } else {
+                for (int off = 1; off < world; ++off) {
+                    int peer = (rank + off) % world;
+                    notify_peer(peer, slot, next_seq);
+                }
+            }
+            ++next_seq;
+        }
+    }
 
 #ifdef NC_HAVE_IBVERBS
     RailState rails[RDMA_MAX_RAILS]{};
@@ -1456,6 +1854,7 @@ void RdmaMesh::shutdown() {
     if (impl_->ring_mode) impl_->close_ring_links();
     else impl_->close_rails();
 #endif
+    if (impl_->p2p_mode) impl_->close_p2p();
     if (impl_->dev.seq)    { cudaFree(impl_->dev.seq);    impl_->dev.seq = nullptr; }
     if (impl_->dev.ready)  { cudaFree(impl_->dev.ready);  impl_->dev.ready = nullptr; }
     if (impl_->dev.arrive) { cudaFree(impl_->dev.arrive); impl_->dev.arrive = nullptr; }
@@ -1465,7 +1864,19 @@ void RdmaMesh::shutdown() {
 }
 
 bool RdmaMesh::init(int world, int rank, const std::vector<int>& worker_fds, int master_fd) {
-    // State 0: Unanimous capability & env vote across ALL ranks (prevents rank-local early-return deadlocks!)
+    // State 0a: Try single-host multi-GPU CUDA P2P IPC transport first when eligible
+    int common_rails = 0;
+    (void)common_rails;
+    bool using_p2p = false;
+    if (world == 2 || world == 4) {
+        if (impl_->init_local_p2p(world, rank, worker_fds, master_fd)) {
+            using_p2p    = true;
+            common_rails = 1;
+        }
+    }
+
+    if (!using_p2p) {
+    // State 0b: Unanimous capability & env vote across ALL ranks for ConnectX-7 RDMA
     bool local_want = (world == 2 || world == 4);
 #ifndef NC_HAVE_IBVERBS
     local_want = false;
@@ -1507,7 +1918,6 @@ bool RdmaMesh::init(int world, int rank, const std::vector<int>& worker_fds, int
     int pref_gid = 3;
     if (const char* ge = std::getenv("NC_RDMA_GID_INDEX")) pref_gid = std::atoi(ge);
     else if (const char* gec = std::getenv("NCCL_IB_GID_INDEX")) pref_gid = std::atoi(gec);
-    int common_rails = 0;
     bool connect_ok = true;
     if (ring_requested) {
         if (!impl_->ring_init_transport(worker_fds, master_fd, pref_gid)) {
@@ -1807,6 +2217,8 @@ bool RdmaMesh::init(int world, int rank, const std::vector<int>& worker_fds, int
         shutdown();
         return false;
     }
+#endif // NC_HAVE_IBVERBS
+    } // end if (!using_p2p)
 
     // State 6: Exhaustive Self-Tests across ALL paths:
     //   (a) Single-rail BF16 AllReduce (11 KiB = 5632 elems, Flash decode shape)
@@ -2409,7 +2821,16 @@ bool RdmaMesh::init(int world, int rank, const std::vector<int>& worker_fds, int
     cudaStreamDestroy(st);
 
     impl_->active = true;
-    if (impl_->ring_mode) {
+    if (impl_->p2p_mode) {
+        std::printf("[p2p] Rank %d/%d Local GPU-P2P IPC Transport ACTIVE (dev=%d, mode=%s, slab=%.1f MiB VRAM) | "
+                    "11 KiB AR = %.1f us, 44 KiB AR = %.1f us, 128 KiB AR = %.1f us, 46 MiB RS+AG = %.1f GB/s (128r=%.1f GB/s) algbw (all verified)\n",
+                    rank, world, impl_->p2p_dev_id,
+                    impl_->p2p_direct ? (impl_->p2p_push ? "direct-vram-push" : "direct-vram-pull") : "proxy-pull",
+                    static_cast<double>(impl_->p2p_vram_bytes) / (1024.0 * 1024.0),
+                    us_11k, us_44k, us_128k, rsag_gbps, rsag_row128_gbps);
+    }
+#ifdef NC_HAVE_IBVERBS
+    else if (impl_->ring_mode) {
         auto ring_devs = [&](int dir) {
             std::string s;
             for (int r = 0; r < impl_->ring_rails; ++r) {
@@ -2440,9 +2861,9 @@ bool RdmaMesh::init(int world, int rank, const std::vector<int>& worker_fds, int
                     static_cast<double>(impl_->slab.size) / (1024.0 * 1024.0),
                     us_11k, us_44k, us_128k, rsag_gbps, rsag_row128_gbps);
     }
+#endif
     std::fflush(stdout);
     return true;
-#endif
 }
 
 } // namespace nc

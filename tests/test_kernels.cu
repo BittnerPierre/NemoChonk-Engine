@@ -7949,7 +7949,7 @@ void test_flash_r5_seq_prefill_parity(cublasLtHandle_t lt, cudaStream_t stream) 
         check_pass("Flash R5 39A: P7A/P7B owned_to_global_row bijection across world={2,4} & T in {256..16384}", bij_ok, 0.0, "err");
     }
 
-    // 39B. Bit-exact parity & standalone latency microbench of rdma_pipe_reduce_wide_post_ag_kernel vs wide_write_dual_read_rmsnorm!
+    // 39B. Bit-exact parity & standalone latency microbench of rdma_pipe_reduce_wide_post_ag_kernel_cutlass vs wide_write_dual_read_rmsnorm!
     {
         constexpr int Q_ROWS = 128;
         constexpr int T = 512; // 1 full macro
@@ -8029,7 +8029,7 @@ void test_flash_r5_seq_prefill_parity(cublasLtHandle_t lt, cudaStream_t stream) 
             d_r1, d_n1, d_o1_ref, d_r2, d_n2, d_o2_ref,
             T, D, S, 1e-5f, stream);
 
-        // Test: rdma_pipe_reduce_wide_post_ag_kernel for RANK's owned quarter [RANK*128 .. (RANK+1)*128)
+        // Test: rdma_pipe_reduce_wide_post_ag_kernel_cutlass for RANK's owned quarter [RANK*128 .. (RANK+1)*128)
         RdmaDevChannel ch{};
         ch.rank = RANK; ch.world = WORLD; ch.num_rails = 2; ch.cap = RDMA_SLOT_CAP;
         ch.seq = d_seq; ch.arrive = d_arr;
@@ -12148,7 +12148,7 @@ void test_fitq2_round22_kernels(cudaStream_t stream) {
     }
     RdmaFlag* satisfied_flag = static_cast<RdmaFlag*>(ch_alloc(sizeof(RdmaFlag)));
     RdmaFlag h_sat{};
-    h_sat.seq = 1ULL; // rdma_pipe_wait_all_1warp_kernel checks == s (which is 1 after resetting ch[r].seq = 0)
+    h_sat.seq = 1ULL; // rdma_pipe_wait_all_1warp_kernel_cutlass checks == s (which is 1 after resetting ch[r].seq = 0)
     NC_CUDA_CHECK(cudaMemcpy(satisfied_flag, &h_sat, sizeof(RdmaFlag), cudaMemcpyHostToDevice));
 
     for (int r = 0; r < 4; ++r) {
@@ -12267,7 +12267,7 @@ void test_fitq2_round22_kernels(cudaStream_t stream) {
 }
 
 void test_fitq2_round23_kernels(cudaStream_t stream) {
-    std::printf("\n--- Suite 57: Round 23 Bet 1 (Flat 512-thr rdma_wait_unpack_moe_proj_flat_kernel Parity) ---\n");
+    std::printf("\n--- Suite 57: Round 23 Bet 1 (Flat 512-thr rdma_wait_unpack_moe_proj_flat_kernel_cutlass Parity) ---\n");
     std::mt19937 rng(2323u);
 
     RdmaDevChannel ch[4]{};
@@ -13380,7 +13380,7 @@ static void test_fitq2_round26_kernels(cudaStream_t stream) {
             NC_CUDA_CHECK(cudaMemcpy(d_part, hi.data(), static_cast<size_t>(Tm) * D * 2, cudaMemcpyHostToDevice));
             NC_CUDA_CHECK(cudaMemset(d_sin, 0xA5, (D >> 5) * 4));
 
-            // 3a) rdma_pipe_reduce_wide_post_ag_vec4_kernel vs scalar (4-rank RS!)
+            // 3a) rdma_pipe_reduce_wide_post_ag_vec4_kernel_cutlass vs scalar (4-rank RS!)
             ch.src[3][1] = d_ag_r;
             NC_CUDA_CHECK(cudaMemcpy(dw_ref, hw.data(), static_cast<size_t>(Tm) * S * D * 2, cudaMemcpyHostToDevice));
             set_rdma_wide_vec4_opt(false);

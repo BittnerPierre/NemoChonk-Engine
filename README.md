@@ -25,6 +25,7 @@ All modes share a single dynamic **paged FP8 KV + planar FP8 DSA Lightning Index
 | **`NemoChonk-Flash-422B`** *(TP=4 default)* | **Lossless** (MXFP8/MXFP4) | 4× Spark (TP=4) | `./start-flash-tp4.sh` | **`16`** | **`1,048,576`** (`1M`) | **`14,080`** | **`3,604,480`** (`3.60M`) | **`28.80 GiB`** | Rank 1 (`spark2`) | **`2`** | `7 GiB` |
 | **`NemoChonk-Flash-422B`** | **FITQ-2 3.5 bpw** | 4× Spark (TP=4) | `./start-flash-fitq-tp4.sh` | **`16`** | **`1,048,576`** (`1M`) | **`23,296`** | **`5,963,776`** (`5.96M`) | **`47.66 GiB`** | Rank 1 (`spark2`) | **`2`** | `7 GiB` |
 | **`NemoChonk-Flash-422B`** | **FITQ-2 3.5 bpw** | 2× Spark (TP=2) | `./start-flash-fitq-tp2.sh` | **`4`** | **`1,048,576`** (`1M`) | **`6,400`** | **`1,638,400`** (`1.64M`) | **`13.09 GiB`** | Rank 1 (`spark2`) | **`2`** | `5 GiB` |
+| **`NemoChonk-Flash-422B`** | **FITQ-2 3.4 bpw** (`no-zeros`) | 2× RTX PRO 6000 (TP=2) | `./start-2x-r6k.sh` | **`4`** | **`1,048,576`** (`1M`) | **`4,534`** | **`1,160,704`** (`1.16M`) | **`9.28 GiB`** | GPU 0 | **`2`** | `2.55 GiB` |
 
 > **Shared KV Pool math (Nano-95B TP=2):** Sparse MQA uses `attn_n_kv_heads=1` across **9 layers** (`8` trunk + `1` MTP): **`528 B/tok/layer`** FP8 KV + **`132 B/tok/layer`** FP8 DSA indexer = **`5,940 B/tok`** = **`1.4502 MiB` per 256-token page**, replicated on both TP ranks. `40,960` pages = **`10,485,760` pooled tokens** (`10 × 1M` worst case) = **`58.01 GiB` per rank**; copy-on-write prefix sharing makes additional shorter sessions fit without extra pages.
 >
@@ -215,6 +216,37 @@ Measured on DGX Spark (`SM121`, GB10) connected via dual-rail ConnectX-7 RoCE v2
 | **`64k`** | **`3,095.4 tok/s`** | `21.40 s` | `65,571` |
 | **`128k`** | **`3,085.5 tok/s`** | `42.71 s` | `131,106` |
 | **`256k`** | **`3,053.0 tok/s`** | `86.10 s` | `262,177` |
+
+---
+
+## Verified NemoChonk-Flash-422B 2× RTX PRO 6000 Blackwell (`SM120`) Performance
+
+Measured on single-host **2× NVIDIA RTX PRO 6000 Blackwell Workstation Edition (`SM120`, 2× 96 GiB VRAM)** over PCIe Gen5 Direct-VRAM P2P (`./start-2x-r6k.sh`, `TP=2`, `NC_FITQ2_RAGGED_M128=1`, `MTP=3`, `vision=True`, `1M` max context / `1.16M` paged FP8 KV pool).
+
+### TP=2 — `NemoChonk-Flash-422B-A24B-Derisked-FITQ2-3.4bpw-no-zeros`
+
+Quant used: **`NemoChonk-Flash-422B-A24B-Derisked-FITQ2-3.4bpw-no-zeros`** — FITQ 2.0 `3.4 bpw` ragged-expert (`--clean-dead zero`) quant built from [`Blackfrost-Research/NemoChonk-Flash-422B-A24B-Derisked`](https://huggingface.co/Blackfrost-Research/NemoChonk-Flash-422B-A24B-Derisked) matching [`wrldsuksgo2mars/NemoChonk-Flash-422B-A24B-Preview-FITQ2-3.4bpw-no-zeros`](https://huggingface.co/wrldsuksgo2mars/NemoChonk-Flash-422B-A24B-Preview-FITQ2-3.4bpw-no-zeros) (`147.93 GiB` text GPU weights, `157.35 GiB` total with vision + MTP).
+
+**Decode** (Prose, `temperature=1`, thinking on):
+
+| Concurrency | Aggregate | Per-stream | TTFT |
+|---|---:|---:|---:|
+| **`×1`** | **`193.2 tok/s`** | `193.2 tok/s` | `60 ms` |
+| **`×2`** | **`290.9 tok/s`** | `146.6 tok/s` | `81 ms` |
+| **`×3`** | **`358.1 tok/s`** | `122.1 tok/s` | `88 ms` |
+| **`×4`** | **`408.9 tok/s`** | `103.3 tok/s` | `103 ms` |
+
+**Prefill**:
+
+| Context | Throughput | TTFT | Prompt tokens |
+|---|---:|---:|---:|
+| **`4k`** | **`7,112.3 tok/s`** | `646 ms` | `4,127` |
+| **`8k`** | **`7,002.1 tok/s`** | `1.24 s` | `8,224` |
+| **`16k`** | **`6,946.0 tok/s`** | `2.43 s` | `16,413` |
+| **`32k`** | **`6,875.7 tok/s`** | `4.84 s` | `32,801` |
+| **`64k`** | **`6,775.6 tok/s`** | `9.74 s` | `65,568` |
+| **`128k`** | **`6,595.7 tok/s`** | `19.94 s` | `131,107` |
+| **`256k`** | **`6,408.7 tok/s`** | `40.98 s` | `262,179` |
 
 ---
 

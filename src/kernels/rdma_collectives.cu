@@ -104,6 +104,13 @@ __device__ __forceinline__ int rdma_slot(uint64_t s) {
     return static_cast<int>(s % RDMA_SLOTS);
 }
 
+__device__ __forceinline__ uint8_t* rdma_rs_tx_dst(const RdmaDevChannel& ch, uint64_t s, int peer) {
+    if (ch.world == 2 && ch.dual_rail_bytes == 0x7FFFFFFFu && peer != ch.rank) {
+        return ch.src[rdma_slot(s)][ch.rank];
+    }
+    return ch.rs_tx[static_cast<int>(s & 1ULL)][peer];
+}
+
 // Producer barrier: EVERY CTA fences its HOST_NUMA writes to system scope before counting in,
 // and the last arriving CTA rings the CPU proxy doorbell with st.release.sys.
 __device__ __forceinline__ void rdma_post_grid(
@@ -123,10 +130,37 @@ __device__ __forceinline__ void rdma_post_grid(
             }
         }
         if (last) {
-            RdmaFlag* f = ch.post[rdma_slot(s)];
-            rdma_st_relaxed_sys_u32(&f->nbytes, nbytes);
-            rdma_st_relaxed_sys_u32(&f->op, op);
-            rdma_st_release_sys(&f->seq, s);
+            const int slot = rdma_slot(s);
+            if (ch.p2p_direct) {
+                asm volatile("fence.acq_rel.sys;" ::: "memory");
+                rdma_st_release_sys(&ch.post[slot]->seq, s);
+                const uint32_t base_op = op & RDMA_OP_MASK;
+                if (base_op == RDMA_OP_GATHER_ROOT || base_op == RDMA_OP_BCAST_ACK) {
+                    if (ch.rank != 0) rdma_st_release_sys(&ch.peer_wait[slot][0]->seq, s);
+                } else if (base_op == RDMA_OP_GATHER_ACK || base_op == RDMA_OP_BCAST) {
+                    if (ch.rank == 0) {
+                        #pragma unroll
+                        for (int p = 1; p < RDMA_MAX_RANKS; ++p) {
+                            if (p < ch.world) rdma_st_release_sys(&ch.peer_wait[slot][p]->seq, s);
+                        }
+                    }
+                } else {
+                    #pragma unroll
+                    for (int p = 0; p < RDMA_MAX_RANKS; ++p) {
+                        if (p < ch.world && p != ch.rank) {
+                            rdma_st_release_sys(&ch.peer_wait[slot][p]->seq, s);
+                        }
+                    }
+                    if (base_op == RDMA_OP_RS && (op & RDMA_FLAG_SIGNAL_TX)) {
+                        rdma_st_release_sys(ch.rs_tx_done[static_cast<int>(s & 1ULL)], s);
+                    }
+                }
+            } else {
+                RdmaFlag* f = ch.post[slot];
+                rdma_st_relaxed_sys_u32(&f->nbytes, nbytes);
+                rdma_st_relaxed_sys_u32(&f->op, op);
+                rdma_st_release_sys(&f->seq, s);
+            }
         }
     }
 }
@@ -350,13 +384,23 @@ __device__ __forceinline__ void accumulate_8_bf16(uint4 v, float acc[8]) {
     }
 }
 
-__device__ __forceinline__ uint4 reduce_8_bf16_at(const RdmaDevChannel& ch, int slot, size_t byte_off) {
+__device__ __forceinline__ bool rdma_can_p2p_push(const RdmaDevChannel& ch, int slot, uint32_t nbytes) {
+    return ch.p2p_direct && ch.world == 2 && nbytes <= RDMA_P2P_PUSH_CAP && ch.p2p_peer_rx[slot] != nullptr;
+}
+
+__device__ __forceinline__ const uint8_t* rdma_slot_src(const RdmaDevChannel& ch, int slot, int k, bool use_push) {
+    return (use_push && k != ch.rank) ? ch.p2p_rx[slot] : ch.src[slot][k];
+}
+
+__device__ __forceinline__ uint4 reduce_8_bf16_at(
+    const RdmaDevChannel& ch, int slot, size_t byte_off, bool use_push = false)
+{
     float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
-    // Deterministic rank 0..world-1 FP32 accumulation -> bit-identical across all 4 Sparks!
+    // Deterministic rank 0..world-1 FP32 accumulation -> bit-identical across all ranks!
     #pragma unroll
     for (int k = 0; k < RDMA_MAX_RANKS; ++k) {
         if (k < ch.world) {
-            const void* ptr = ch.src[slot][k] + byte_off;
+            const void* ptr = rdma_slot_src(ch, slot, k, use_push) + byte_off;
             uint4 v = (k == ch.rank) ? *reinterpret_cast<const uint4*>(ptr) : rdma_ld_cv16(ptr);
             accumulate_8_bf16(v, acc);
         }
@@ -387,6 +431,7 @@ __global__ void __launch_bounds__(256) rdma_allreduce_bf16_kernel_cutlass(
     uint8_t* sb = ch.src[slot][ch.rank];
 
     const bool aligned16 = (((reinterpret_cast<uintptr_t>(in) | reinterpret_cast<uintptr_t>(out)) & 15u) == 0u);
+    const bool use_push  = aligned16 && ((count & 7u) == 0u) && rdma_can_p2p_push(ch, slot, nbytes);
     const uint32_t vec_n  = aligned16 ? (count >> 3) : 0u;
     const uint32_t tid    = blockIdx.x * blockDim.x + threadIdx.x;
     const uint32_t stride = gridDim.x * blockDim.x;
@@ -394,8 +439,11 @@ __global__ void __launch_bounds__(256) rdma_allreduce_bf16_kernel_cutlass(
     if (vec_n > 0u) {
         const uint4* in_v = reinterpret_cast<const uint4*>(in);
         uint4* sb_v       = reinterpret_cast<uint4*>(sb);
+        uint4* prx_v      = use_push ? reinterpret_cast<uint4*>(ch.p2p_peer_rx[slot]) : nullptr;
         for (uint32_t i = tid; i < vec_n; i += stride) {
-            sb_v[i] = in_v[i];
+            uint4 val = in_v[i];
+            sb_v[i] = val;
+            if (use_push) prx_v[i] = val;
         }
     }
     for (uint32_t i = vec_n * 8u + tid; i < count; i += stride) {
@@ -408,7 +456,7 @@ __global__ void __launch_bounds__(256) rdma_allreduce_bf16_kernel_cutlass(
     if (vec_n > 0u) {
         uint4* out_v = reinterpret_cast<uint4*>(out);
         for (uint32_t i = tid; i < vec_n; i += stride) {
-            out_v[i] = reduce_8_bf16_at(ch, slot, static_cast<size_t>(i) * 16);
+            out_v[i] = reduce_8_bf16_at(ch, slot, static_cast<size_t>(i) * 16, use_push);
         }
     }
     for (uint32_t i = vec_n * 8u + tid; i < count; i += stride) {
@@ -507,7 +555,7 @@ __global__ void __launch_bounds__(256) rdma_pipe_pack_rs_nospin_kernel_cutlass(
     for (int off = 1; off < ch.world; ++off) {
         int peer = (ch.rank + off) % ch.world;
         const uint4* src_v = reinterpret_cast<const uint4*>(in + static_cast<size_t>(peer) * q_elems);
-        uint4* dst_v       = reinterpret_cast<uint4*>(ch.rs_tx[tx_bank][peer]);
+        uint4* dst_v       = reinterpret_cast<uint4*>(rdma_rs_tx_dst(ch, s, peer));
         for (uint32_t i = tid; i < vec_n; i += stride) {
             dst_v[i] = src_v[i];
         }
@@ -645,7 +693,7 @@ __global__ void __launch_bounds__(256) rdma_pipe_pack_rs_rows_nospin_kernel_cutl
     for (int off = 1; off < ch.world; ++off) {
         int peer = (ch.rank + off) % ch.world;
         const int peer_row0 = row_base + peer * q_rows;
-        uint4* dst_v = reinterpret_cast<uint4*>(ch.rs_tx[tx_bank][peer]);
+        uint4* dst_v = reinterpret_cast<uint4*>(rdma_rs_tx_dst(ch, s, peer));
         if (peer_row0 + q_rows <= T) {
             const uint4* src_v = reinterpret_cast<const uint4*>(in + static_cast<size_t>(peer_row0) * D);
             for (uint32_t i = tid; i < vec_n; i += stride) {
@@ -2056,29 +2104,39 @@ __global__ void __launch_bounds__(BLOCK_THREADS) rdma_fused_ar_wide_kernel_cutla
     const uint32_t total_nbytes = static_cast<uint32_t>((mixer_elems + moe_elems + extra_elems) * sizeof(__nv_bfloat16));
 
     uint8_t* sb = ch.src[slot][ch.rank];
+    const bool use_push   = rdma_can_p2p_push(ch, slot, total_nbytes);
     const uint32_t tid    = blockIdx.x * blockDim.x + threadIdx.x;
     const uint32_t stride = gridDim.x * blockDim.x;
 
     const uint32_t mixer_v = static_cast<uint32_t>(mixer_elems >> 3);
     const uint4* mp_v = reinterpret_cast<const uint4*>(mixer_partial);
     uint4* sb_v       = reinterpret_cast<uint4*>(sb);
+    uint4* prx_v      = use_push ? reinterpret_cast<uint4*>(ch.p2p_peer_rx[slot]) : nullptr;
     for (uint32_t i = tid; i < mixer_v; i += stride) {
-        sb_v[i] = mp_v[i];
+        uint4 val = mp_v[i];
+        sb_v[i] = val;
+        if (use_push) prx_v[i] = val;
     }
     if constexpr (HAS_MOE_COALESCE) {
         const uint32_t moe_v = static_cast<uint32_t>(moe_elems >> 3);
         const uint4* ml_v = reinterpret_cast<const uint4*>(moe_latent_io);
         uint4* sb_moe_v   = sb_v + mixer_v;
+        uint4* prx_moe_v  = use_push ? (prx_v + mixer_v) : nullptr;
         for (uint32_t i = tid; i < moe_v; i += stride) {
-            sb_moe_v[i] = ml_v[i];
+            uint4 val = ml_v[i];
+            sb_moe_v[i] = val;
+            if (use_push) prx_moe_v[i] = val;
         }
     }
     if constexpr (SHARDED_EXTRA) {
         const uint32_t ext_v = static_cast<uint32_t>(extra_elems >> 3);
         const uint4* ex_v = reinterpret_cast<const uint4*>(extra_update);
         uint4* sb_ex_v    = sb_v + mixer_v;
+        uint4* prx_ex_v   = use_push ? (prx_v + mixer_v) : nullptr;
         for (uint32_t i = tid; i < ext_v; i += stride) {
-            sb_ex_v[i] = ex_v[i];
+            uint4 val = ex_v[i];
+            sb_ex_v[i] = val;
+            if (use_push) prx_ex_v[i] = val;
         }
     }
 
@@ -2090,7 +2148,7 @@ __global__ void __launch_bounds__(BLOCK_THREADS) rdma_fused_ar_wide_kernel_cutla
         const uint32_t moe_v = static_cast<uint32_t>(moe_elems >> 3);
         uint4* ml_out = reinterpret_cast<uint4*>(moe_latent_io);
         for (uint32_t i = tid; i < moe_v; i += stride) {
-            ml_out[i] = reduce_8_bf16_at(ch, slot, moe_byte_base + static_cast<size_t>(i) * 16);
+            ml_out[i] = reduce_8_bf16_at(ch, slot, moe_byte_base + static_cast<size_t>(i) * 16, use_push);
         }
     }
 
@@ -2131,7 +2189,7 @@ __global__ void __launch_bounds__(BLOCK_THREADS) rdma_fused_ar_wide_kernel_cutla
         float ss2 = 0.0f;
 
         for (int dv = static_cast<int>(threadIdx.x); dv < d_vec; dv += BLOCK_THREADS) {
-            uint4 red_v = reduce_8_bf16_at(ch, slot, row_byte_base + static_cast<size_t>(dv) * 16);
+            uint4 red_v = reduce_8_bf16_at(ch, slot, row_byte_base + static_cast<size_t>(dv) * 16, use_push);
             const __nv_bfloat16* red_b = reinterpret_cast<const __nv_bfloat16*>(&red_v);
 
             uint4 ext_v = {};
@@ -2143,7 +2201,7 @@ __global__ void __launch_bounds__(BLOCK_THREADS) rdma_fused_ar_wide_kernel_cutla
                 for (int r = 0; r < RDMA_MAX_RANKS - 1; ++r) {
                     if (loc_dv >= d_local_v) { loc_dv -= d_local_v; ++owner; }
                 }
-                const void* ep = ch.src[slot][owner] + ext_row_byte_base + static_cast<size_t>(loc_dv) * 16;
+                const void* ep = rdma_slot_src(ch, slot, owner, use_push) + ext_row_byte_base + static_cast<size_t>(loc_dv) * 16;
                 ext_v = (owner == ch.rank) ? *reinterpret_cast<const uint4*>(ep) : rdma_ld_cv16(ep);
             } else if constexpr (HAS_EXTRA) {
                 ext_v = reinterpret_cast<const uint4*>(row_ext)[dv];
@@ -2567,7 +2625,7 @@ __global__ void __launch_bounds__(256) rdma_pipe_reduce_wide_post_ag_a8_kernel_c
         }
         __syncthreads();
         if (tid == 0) {
-            // Exact stride-16 reduction order matching fitq_rot_quant_a8_decode_kernel (512 thr = 16 warps)!
+            // Exact stride-16 reduction order matching fitq_rot_quant_a8_decode_kernel_cutlass (512 thr = 16 warps)!
             float tot = 0.0f;
             #pragma unroll
             for (int w = 0; w < 16; ++w) {
@@ -3095,7 +3153,7 @@ __global__ void __launch_bounds__(256) rdma_rs_rows_pack_kernel_cutlass(
 
     for (int off = 1; off < ch.world; ++off) {
         int peer = (ch.rank + off) % ch.world;
-        uint4* dst_v = reinterpret_cast<uint4*>(ch.rs_tx[tx_bank][peer]);
+        uint4* dst_v = reinterpret_cast<uint4*>(rdma_rs_tx_dst(ch, s, peer));
         for (int i = tid; i < total_u4; i += stride) {
             int r_loc = i / row_u4;
             int u     = i - r_loc * row_u4;
@@ -3550,7 +3608,7 @@ __global__ void __launch_bounds__(256) rdma_rs_wide_owned_reduce_vec4_kernel_cut
 }
 
 // Round 20 Bet 3: Packed FP8 KV (528 B) + idx_k (132 B + 12 B pad) AllGather (672 B/row = 42 uint4s!)
-//   Byte-identical to sparse_mqa_write_fp8_kv_strided_kernel + dsa_indexer_cache_k_only_kernel!
+//   Byte-identical to sparse_mqa_write_fp8_kv_strided_kernel_cutlass + dsa_indexer_cache_k_only_kernel_cutlass!
 constexpr size_t SMQA_KVIDX_PACK_BYTES = 672ULL; // 528 (KV) + 128 (idx_k) + 16 (idx_k_scale + pad)
 
 __device__ __forceinline__ float ue8m0_scale_rdma(float amax, float floor_val) {
@@ -4839,12 +4897,19 @@ __global__ void __launch_bounds__(256) rdma_fused_ar_wide_v2_kernel_cutlass(
         mixer_bytes + (HAS_MOE_COALESCE ? static_cast<size_t>(T) * L * sizeof(__nv_bfloat16) : 0) +
         static_cast<size_t>(T) * D_local * sizeof(__nv_bfloat16));
 
-    // 1. Pack this row into the registered send buffer and ring the doorbell
+    // 1. Pack this row into the registered send buffer (+ posted P2P push when world==2) and ring the doorbell
     uint8_t* sb = ch.src[slot][ch.rank];
+    const bool use_push = rdma_can_p2p_push(ch, slot, total_nbytes);
+    uint8_t* prx = use_push ? ch.p2p_peer_rx[slot] : nullptr;
     {
         const uint4* mp_v = reinterpret_cast<const uint4*>(mixer_partial) + static_cast<size_t>(t) * d_vec;
         uint4* dst        = reinterpret_cast<uint4*>(sb + row_off);
-        for (int dv = tx; dv < d_vec; dv += 256) dst[dv] = mp_v[dv];
+        uint4* prx_dst    = use_push ? reinterpret_cast<uint4*>(prx + row_off) : nullptr;
+        for (int dv = tx; dv < d_vec; dv += 256) {
+            uint4 val = mp_v[dv];
+            dst[dv] = val;
+            if (use_push) prx_dst[dv] = val;
+        }
         if constexpr (HAS_MOE_COALESCE) {
             if (tx < l_vec) {
                 uint4 v;
@@ -4865,12 +4930,18 @@ __global__ void __launch_bounds__(256) rdma_fused_ar_wide_v2_kernel_cutlass(
                     v = reinterpret_cast<const uint4*>(moe_latent_io)[static_cast<size_t>(t) * l_vec + tx];
                 }
                 reinterpret_cast<uint4*>(sb + moe_off)[tx] = v;
+                if (use_push) reinterpret_cast<uint4*>(prx + moe_off)[tx] = v;
             }
         }
         if constexpr (SHARDED_EXTRA) {
-            uint4* dst_e = reinterpret_cast<uint4*>(sb + ext_off);
+            uint4* dst_e     = reinterpret_cast<uint4*>(sb + ext_off);
+            uint4* prx_dst_e = use_push ? reinterpret_cast<uint4*>(prx + ext_off) : nullptr;
             const uint4* src_e = reinterpret_cast<const uint4*>(extra_update) + static_cast<size_t>(t) * d_local_v;
-            for (int dv = tx; dv < d_local_v; dv += 256) dst_e[dv] = src_e[dv];
+            for (int dv = tx; dv < d_local_v; dv += 256) {
+                uint4 val = src_e[dv];
+                dst_e[dv] = val;
+                if (use_push) prx_dst_e[dv] = val;
+            }
         }
     }
     rdma_post_grid(ch, s, total_nbytes, RDMA_OP_ALLREDUCE, n_ar);
@@ -4905,7 +4976,7 @@ __global__ void __launch_bounds__(256) rdma_fused_ar_wide_v2_kernel_cutlass(
     // 3. Reduce peers' rows
     if constexpr (HAS_MOE_COALESCE) {
         if (tx < l_vec) reinterpret_cast<uint4*>(moe_latent_io)[static_cast<size_t>(t) * l_vec + tx] =
-            reduce_8_bf16_at(ch, slot, moe_off + static_cast<size_t>(tx) * 16);
+            reduce_8_bf16_at(ch, slot, moe_off + static_cast<size_t>(tx) * 16, use_push);
     }
     uint4 mix1[NV], mix2[NV];
     float ss1 = 0.0f, ss2 = 0.0f;
@@ -4913,11 +4984,11 @@ __global__ void __launch_bounds__(256) rdma_fused_ar_wide_v2_kernel_cutlass(
     for (int v = 0; v < NV; ++v) {
         const int dv = tx + (v << 8);
         if (dv >= d_vec) break;
-        uint4 red_v = reduce_8_bf16_at(ch, slot, row_off + static_cast<size_t>(dv) * 16);
+        uint4 red_v = reduce_8_bf16_at(ch, slot, row_off + static_cast<size_t>(dv) * 16, use_push);
         if constexpr (SHARDED_EXTRA) {
             const int owner  = dv / d_local_v;
             const int loc_dv = dv - owner * d_local_v;
-            const void* ep = ch.src[slot][owner] + ext_off + static_cast<size_t>(loc_dv) * 16;
+            const void* ep = rdma_slot_src(ch, slot, owner, use_push) + ext_off + static_cast<size_t>(loc_dv) * 16;
             ex[v] = (owner == ch.rank) ? *reinterpret_cast<const uint4*>(ep) : rdma_ld_cv16(ep);
         }
         #pragma unroll
@@ -4987,7 +5058,7 @@ __global__ void __launch_bounds__(256) rdma_fused_ar_wide_v2_kernel_cutlass(
         const int n_blks  = D >> 7;
         uint32_t* qm = fitq_a8.a8_q + static_cast<int64_t>(t) * (D >> 2);
         float* scm   = fitq_a8.a8_scale + static_cast<int64_t>(t) * n_blks;
-        // Match standalone 16-warp fitq_rot_quant_a8_decode_kernel reduction order bit-for-bit:
+        // Match standalone 16-warp fitq_rot_quant_a8_decode_kernel_cutlass reduction order bit-for-bit:
         // even passes ((blk & 8) == 0) correspond to warps 0..7, odd passes to warps 8..15.
         float w_sum0 = 0.0f;
         float w_sum1 = 0.0f;
@@ -5073,13 +5144,23 @@ __global__ void __launch_bounds__(256) rdma_post_moe_proj_kernel_cutlass(
     const uint32_t nbytes = (lat_v + rtr_v) * 16u;
 
     uint4* sb_v = reinterpret_cast<uint4*>(ch.src[slot][ch.rank]);
+    const bool use_push = rdma_can_p2p_push(ch, slot, nbytes);
+    uint4* prx_v = use_push ? reinterpret_cast<uint4*>(ch.p2p_peer_rx[slot]) : nullptr;
     const uint4* lv = reinterpret_cast<const uint4*>(latent_local);
     const uint4* rv = reinterpret_cast<const uint4*>(router_local);
-    for (uint32_t i = threadIdx.x; i < lat_v; i += blockDim.x) sb_v[i] = lv[i];
-    for (uint32_t i = threadIdx.x; i < rtr_v; i += blockDim.x) sb_v[lat_v + i] = rv[i];
+    for (uint32_t i = threadIdx.x; i < lat_v; i += blockDim.x) {
+        uint4 val = lv[i];
+        sb_v[i] = val;
+        if (use_push) prx_v[i] = val;
+    }
+    for (uint32_t i = threadIdx.x; i < rtr_v; i += blockDim.x) {
+        uint4 val = rv[i];
+        sb_v[lat_v + i] = val;
+        if (use_push) prx_v[lat_v + i] = val;
+    }
 
     rdma_post_grid(ch, s, nbytes, RDMA_OP_ALLREDUCE);
-    // Intentionally do NOT call rdma_finish_grid: rdma_wait_unpack_moe_proj_kernel
+    // Intentionally do NOT call rdma_finish_grid: rdma_wait_unpack_moe_proj_kernel_cutlass
     // reads the same s = rdma_next_seq(ch) and advances ch.seq once unpack completes!
 }
 
@@ -5097,10 +5178,11 @@ __global__ void __launch_bounds__(256) rdma_wait_unpack_moe_proj_kernel_cutlass(
 
     rdma_wait_all(ch, s, ch.num_rails >= 2 && nbytes >= ch.dual_rail_bytes);
 
+    const bool use_push = rdma_can_p2p_push(ch, slot, nbytes);
     const uint32_t row_lat_v = static_cast<uint32_t>(L_local >> 3);
     const uint32_t row_rtr_v = static_cast<uint32_t>(E_local >> 2);
     for (int k = 0; k < ch.world; ++k) {
-        const uint8_t* src_k = ch.src[slot][k];
+        const uint8_t* src_k = rdma_slot_src(ch, slot, k, use_push);
         const bool is_self   = (k == ch.rank);
         for (int t = 0; t < T; ++t) {
             uint4* dst_lat = reinterpret_cast<uint4*>(
@@ -5147,10 +5229,11 @@ __global__ void __launch_bounds__(512) rdma_wait_unpack_moe_proj_flat_kernel_cut
     const uint32_t tot_lat   = world_u * static_cast<uint32_t>(T) * row_lat_v;
     const uint32_t tot_rtr   = world_u * static_cast<uint32_t>(T) * row_rtr_v;
 
-    const uint8_t* p0 = ch.src[slot][0];
-    const uint8_t* p1 = (ch.world > 1) ? ch.src[slot][1] : p0;
-    const uint8_t* p2 = (ch.world > 2) ? ch.src[slot][2] : p0;
-    const uint8_t* p3 = (ch.world > 3) ? ch.src[slot][3] : p0;
+    const bool use_push = rdma_can_p2p_push(ch, slot, nbytes);
+    const uint8_t* p0 = rdma_slot_src(ch, slot, 0, use_push);
+    const uint8_t* p1 = (ch.world > 1) ? rdma_slot_src(ch, slot, 1, use_push) : p0;
+    const uint8_t* p2 = (ch.world > 2) ? rdma_slot_src(ch, slot, 2, use_push) : p0;
+    const uint8_t* p3 = (ch.world > 3) ? rdma_slot_src(ch, slot, 3, use_push) : p0;
     auto peer_ptr = [&](uint32_t k) -> const uint8_t* {
         if (k == 0u) return p0;
         if (k == 1u) return p1;
@@ -5209,14 +5292,24 @@ __global__ void __launch_bounds__(BLOCK_THREADS) rdma_ar_ag_add2_rmsnorm_kernel_
     const uint32_t total_nbytes = static_cast<uint32_t>((sh_elems + rt_elems) * sizeof(__nv_bfloat16));
 
     uint4* sb_v = reinterpret_cast<uint4*>(ch.src[slot][ch.rank]);
+    const bool use_push   = rdma_can_p2p_push(ch, slot, total_nbytes);
+    uint4* prx_v          = use_push ? reinterpret_cast<uint4*>(ch.p2p_peer_rx[slot]) : nullptr;
     const uint32_t tid    = blockIdx.x * blockDim.x + threadIdx.x;
     const uint32_t stride = gridDim.x * blockDim.x;
     const uint32_t sh_v   = static_cast<uint32_t>(sh_elems >> 3);
     const uint32_t rt_v   = static_cast<uint32_t>(rt_elems >> 3);
     const uint4* sp_v     = reinterpret_cast<const uint4*>(shared_partial);
     const uint4* rl_v     = reinterpret_cast<const uint4*>(routed_local);
-    for (uint32_t i = tid; i < sh_v; i += stride) sb_v[i] = sp_v[i];
-    for (uint32_t i = tid; i < rt_v; i += stride) sb_v[sh_v + i] = rl_v[i];
+    for (uint32_t i = tid; i < sh_v; i += stride) {
+        uint4 val = sp_v[i];
+        sb_v[i] = val;
+        if (use_push) prx_v[i] = val;
+    }
+    for (uint32_t i = tid; i < rt_v; i += stride) {
+        uint4 val = rl_v[i];
+        sb_v[sh_v + i] = val;
+        if (use_push) prx_v[sh_v + i] = val;
+    }
 
     rdma_post_grid(ch, s, total_nbytes, RDMA_OP_ALLREDUCE);
     rdma_wait_all(ch, s, ch.num_rails >= 2 && total_nbytes >= ch.dual_rail_bytes, pf_ptr, pf_bytes);
@@ -5233,10 +5326,10 @@ __global__ void __launch_bounds__(BLOCK_THREADS) rdma_ar_ag_add2_rmsnorm_kernel_
 
         float ss = 0.0f;
         for (int dv = static_cast<int>(threadIdx.x); dv < d_vec; dv += BLOCK_THREADS) {
-            uint4 sh_red = reduce_8_bf16_at(ch, slot, sh_row_bytes + static_cast<size_t>(dv) * 16);
+            uint4 sh_red = reduce_8_bf16_at(ch, slot, sh_row_bytes + static_cast<size_t>(dv) * 16, use_push);
             const int owner  = dv / d_local_v;
             const int loc_dv = dv - owner * d_local_v;
-            const void* rp   = ch.src[slot][owner] + rt_row_bytes + static_cast<size_t>(loc_dv) * 16;
+            const void* rp   = rdma_slot_src(ch, slot, owner, use_push) + rt_row_bytes + static_cast<size_t>(loc_dv) * 16;
             uint4 rt_ag      = (owner == ch.rank) ? *reinterpret_cast<const uint4*>(rp) : rdma_ld_cv16(rp);
             uint4 res_v      = reinterpret_cast<const uint4*>(res_row)[dv];
 

@@ -649,24 +649,46 @@ struct LinearPiece {
 // ============================================================================
 // Native FITQ 2.0 Helpers (repacks input_major [K/16, N/16, W] -> output_major [N/16, K/16, W])
 // ============================================================================
-inline FitqCode fitq_code_from_words(int w_words, float& out_unit) {
-    if (w_words == 28) {
-        out_unit = 0.14546477794647217f;
-        return FitqCode::FQ3P5;
-    }
-    if (w_words == 40) {
-        out_unit = 0.033017490059137344f;
-        return FitqCode::FQ5;
-    }
-    if (w_words == 48) {
-        out_unit = 0.03549775481224060f;
-        return FitqCode::FQ6;
-    }
-    out_unit = 0.0f;
-    return FitqCode::NONE;
+inline float f32_from_bits(uint32_t bits) {
+    float v = 0.0f;
+    std::memcpy(&v, &bits, sizeof(float));
+    return v;
 }
 
-// Load a (possibly row/col sliced & stacked) FITQ 2.0 packed linear matrix [N, K]
+inline FitqCode fitq_code_from_words(int w_words, float& out_unit) {
+    switch (w_words) {
+        case 10: out_unit = f32_from_bits(0x3E18AD25u); return FitqCode::FQ1P25;
+        case 12: out_unit = f32_from_bits(0x3E19EED5u); return FitqCode::FQ1P5;
+        case 14: out_unit = f32_from_bits(0x3E24ED9Bu); return FitqCode::FQ1P75;
+        case 16: out_unit = f32_from_bits(0x3E004030u); return FitqCode::FQ2;
+        case 20: out_unit = f32_from_bits(0x3E05617Au); return FitqCode::FQ2P5;
+        case 24: out_unit = f32_from_bits(0x3E18A01Cu); return FitqCode::FQ3;
+        case 28: out_unit = f32_from_bits(0x3E14F4B8u); return FitqCode::FQ3P5;
+        case 32: out_unit = f32_from_bits(0x3DF62ACFu); return FitqCode::FQ4;
+        case 36: out_unit = f32_from_bits(0x3DFCE181u); return FitqCode::FQ4P5;
+        case 40: out_unit = f32_from_bits(0x3D073D59u); return FitqCode::FQ5;
+        case 44: out_unit = f32_from_bits(0x3D1DDC2Bu); return FitqCode::FQ5P5;
+        case 48: out_unit = f32_from_bits(0x3D116618u); return FitqCode::FQ6;
+        default: out_unit = 0.0f;                       return FitqCode::NONE;
+    }
+}
+
+static void wht128_cpu(float* v) {
+    for (int h = 1; h < 128; h <<= 1) {
+        for (int i = 0; i < 128; i += (h << 1)) {
+            for (int j = 0; j < h; ++j) {
+                float a = v[i + j];
+                float b = v[i + j + h];
+                v[i + j]     = a + b;
+                v[i + j + h] = a - b;
+            }
+        }
+    }
+    constexpr float inv_sqrt128 = 0.08838834764831845f;
+    for (int i = 0; i < 128; ++i) v[i] *= inv_sqrt128;
+}
+
+// Load a (possibly row/col sliced & stacked) FITQ 2.0 packed linear matrix [N, K] (supports all 12 trellis codes + plain8!)
 bool load_fitq2_pieces(
     const SafetensorsArchive& arc,
     ModelWeights& w,
@@ -681,6 +703,107 @@ bool load_fitq2_pieces(
         std::fprintf(stderr, "[loader/fitq2] Invalid FITQ2 shape [%d, %d]\n", N, K);
         return false;
     }
+
+    // Native plain8 path: <w>.q (U8 [full_N, full_K]), <w>.s_row (F32 [full_N]), optional <w>.out_signs (U32 [full_N/32])
+    const TensorView* tv0_q = arc.find(pieces[0].weight_name + ".q");
+    if (tv0_q != nullptr && arc.find(pieces[0].weight_name + ".streams") == nullptr) {
+        const bool has_out_signs = (arc.find(pieces[0].weight_name + ".out_signs") != nullptr);
+        out.N            = N;
+        out.K            = K;
+        out.mode         = WeightQuantMode::FITQ2;
+        out.scale        = nullptr;
+        out.data         = nullptr;
+        out.fitq_code    = FitqCode::PLAIN8;
+        out.fitq_rot_out = has_out_signs ? 128 : 1;
+
+        std::vector<uint8_t>  h_q(static_cast<size_t>(N) * static_cast<size_t>(K));
+        std::vector<float>    h_srow(static_cast<size_t>(N));
+        std::vector<uint32_t> h_out_signs;
+        if (has_out_signs) h_out_signs.resize(static_cast<size_t>(N / 32));
+
+        int row_off = 0;
+        int col_start_common = -1;
+        for (const auto& pc : pieces) {
+            const TensorView* tv_q  = arc.find(pc.weight_name + ".q");
+            const TensorView* tv_sr = arc.find(pc.weight_name + ".s_row");
+            if (!tv_q || !tv_sr || tv_q->shape.size() != 2) {
+                std::fprintf(stderr, "[loader/fitq2] Missing plain8 parts for %s\n", pc.weight_name.c_str());
+                return false;
+            }
+            const int full_N = static_cast<int>(tv_q->shape[0]);
+            const int full_K = static_cast<int>(tv_q->shape[1]);
+            const int r0 = (pc.row_start >= 0 && pc.row_count > 0) ? pc.row_start : 0;
+            const int nr = (pc.row_count > 0) ? pc.row_count : full_N;
+            const int c0 = (pc.col_start >= 0 && pc.col_count > 0) ? pc.col_start : 0;
+            const int nc = (pc.col_count > 0) ? pc.col_count : full_K;
+            if (nc != K || (r0 % 128) != 0 || (nr % 128) != 0 || (c0 % 128) != 0 ||
+                r0 + nr > full_N || c0 + nc > full_K) {
+                std::fprintf(stderr, "[loader/fitq2] Bad plain8 slice for %s: full=[%d,%d] slice=[%d:+%d,%d:+%d] K=%d\n",
+                             pc.weight_name.c_str(), full_N, full_K, r0, nr, c0, nc, K);
+                return false;
+            }
+            if (col_start_common < 0) col_start_common = c0;
+
+            const uint8_t* src_q = arc.ptr(*tv_q);
+            for (int r = 0; r < nr; ++r) {
+                std::memcpy(h_q.data() + static_cast<size_t>(row_off + r) * K,
+                            src_q + static_cast<size_t>(r0 + r) * full_K + c0,
+                            static_cast<size_t>(K));
+            }
+            const float* src_sr = reinterpret_cast<const float*>(arc.ptr(*tv_sr)) + r0;
+            std::memcpy(h_srow.data() + row_off, src_sr, static_cast<size_t>(nr) * sizeof(float));
+
+            if (has_out_signs) {
+                const TensorView* tv_so = arc.find(pc.weight_name + ".out_signs");
+                if (!tv_so) {
+                    std::fprintf(stderr, "[loader/fitq2] Missing plain8 out_signs for %s\n", pc.weight_name.c_str());
+                    return false;
+                }
+                const uint32_t* src_so = reinterpret_cast<const uint32_t*>(arc.ptr(*tv_so)) + (r0 / 32);
+                std::memcpy(h_out_signs.data() + (row_off / 32), src_so, static_cast<size_t>(nr / 32) * sizeof(uint32_t));
+            }
+            row_off += nr;
+        }
+        if (row_off != N) {
+            std::fprintf(stderr, "[loader/fitq2] plain8 row count mismatch: got %d expected %d\n", row_off, N);
+            return false;
+        }
+
+        const TensorView* tv_si = arc.find(sign_in_name);
+        if (!tv_si) {
+            std::fprintf(stderr, "[loader/fitq2] Missing plain8 sign_in tensor: %s\n", sign_in_name.c_str());
+            return false;
+        }
+        const size_t si_bytes = static_cast<size_t>(K / 32) * sizeof(uint32_t);
+        out.fitq_sign_in = static_cast<uint32_t*>(alloc_gpu(w, si_bytes));
+        NC_CUDA_CHECK(cudaMemcpyAsync(
+            out.fitq_sign_in,
+            reinterpret_cast<const uint32_t*>(arc.ptr(*tv_si)) + (col_start_common / 32),
+            si_bytes, cudaMemcpyHostToDevice, stream));
+
+        const size_t q_bytes = static_cast<size_t>(N) * static_cast<size_t>(K);
+        uint8_t* tmp_u8 = nullptr;
+        NC_CUDA_CHECK(cudaMalloc(&tmp_u8, q_bytes));
+        NC_CUDA_CHECK(cudaMemcpy(tmp_u8, h_q.data(), q_bytes, cudaMemcpyHostToDevice));
+        out.fitq_optc_shadow = static_cast<uint4*>(alloc_gpu(w, q_bytes));
+        launch_fitq_pack_plain8_to_optc_s8(tmp_u8, out.fitq_optc_shadow, N, K, stream);
+        NC_CUDA_CHECK(cudaStreamSynchronize(stream));
+        NC_CUDA_CHECK(cudaFree(tmp_u8));
+
+        const size_t sr_bytes = static_cast<size_t>(N) * sizeof(float);
+        out.fitq_s_row = static_cast<float*>(alloc_gpu(w, sr_bytes));
+        NC_CUDA_CHECK(cudaMemcpy(out.fitq_s_row, h_srow.data(), sr_bytes, cudaMemcpyHostToDevice));
+
+        if (has_out_signs) {
+            const size_t so_bytes = static_cast<size_t>(N / 32) * sizeof(uint32_t);
+            out.fitq_sign_out = static_cast<uint32_t*>(alloc_gpu(w, so_bytes));
+            NC_CUDA_CHECK(cudaMemcpy(out.fitq_sign_out, h_out_signs.data(), so_bytes, cudaMemcpyHostToDevice));
+        } else {
+            out.fitq_sign_out = nullptr;
+        }
+        return true;
+    }
+
     const TensorView* tv0 = arc.find(pieces[0].weight_name + ".streams");
     if (!tv0 || tv0->shape.size() != 3) {
         std::fprintf(stderr, "[loader/fitq2] Missing FITQ2 streams: %s.streams\n", pieces[0].weight_name.c_str());
@@ -1069,6 +1192,7 @@ bool load_sparse_mqa_fitq2(
     ModelWeights& w,
     int layer_id,
     const std::string& pfx,
+    const std::string& sign_pfx,
     SparseMqaLayerWeights& smqa,
     __nv_bfloat16* staging_bf16,
     float* staging_qscale,
@@ -1083,20 +1207,38 @@ bool load_sparse_mqa_fitq2(
     const int qkv_local = q_local + 2 * kv_dim;
     const int dsa_q_dim = cfg.dsa_q_dim();
     const int dsa_kw_dim = cfg.dsa_kw_dim();
-    const std::string ls = "L" + std::to_string(layer_id);
 
-    std::vector<LinearPiece> qkv_pieces = {
-        {pfx + ".attention.wq.weight", "", rank * q_local, q_local, 0, D},
-        {pfx + ".attention.wk.weight", "", 0, kv_dim, 0, D},
-        {pfx + ".attention.wv.weight", "", 0, kv_dim, 0, D},
-    };
-    if (!load_fitq2_pieces(arc, w, qkv_pieces, ls + ".in.attention.wq.signs", qkv_local, D, smqa.wqkv, stream))
-        return false;
+    // Support both exact BF16 wk/wv (3.4bpw-no-zeros trunk) and FITQ2 wk/wv (3.5bpw trunk & 3.4bpw MTP)!
+    const bool kv_is_exact_bf16 =
+        (arc.find(pfx + ".attention.wk.weight") != nullptr) &&
+        (arc.find(pfx + ".attention.wk.weight.streams") == nullptr) &&
+        (arc.find(pfx + ".attention.wk.weight.q") == nullptr);
+
+    if (kv_is_exact_bf16) {
+        std::vector<LinearPiece> q_pieces = {
+            {pfx + ".attention.wq.weight", "", rank * q_local, q_local, 0, D},
+        };
+        if (!load_fitq2_pieces(arc, w, q_pieces, sign_pfx + "attention.wq.signs", q_local, D, smqa.wqkv, stream))
+            return false;
+        if (!load_linear_stacked(
+                arc, w,
+                {pfx + ".attention.wk.weight", pfx + ".attention.wv.weight"},
+                {}, 2 * kv_dim, D, WeightQuantMode::BF16, smqa.wkv_bf16, staging_bf16, staging_qscale, stream))
+            return false;
+    } else {
+        std::vector<LinearPiece> qkv_pieces = {
+            {pfx + ".attention.wq.weight", "", rank * q_local, q_local, 0, D},
+            {pfx + ".attention.wk.weight", "", 0, kv_dim, 0, D},
+            {pfx + ".attention.wv.weight", "", 0, kv_dim, 0, D},
+        };
+        if (!load_fitq2_pieces(arc, w, qkv_pieces, sign_pfx + "attention.wq.signs", qkv_local, D, smqa.wqkv, stream))
+            return false;
+    }
 
     std::vector<LinearPiece> wo_pieces = {
         {pfx + ".attention.wo.weight", "", 0, D, rank * q_local, q_local},
     };
-    if (!load_fitq2_pieces(arc, w, wo_pieces, ls + ".in.attention.wo.signs", D, q_local, smqa.wo, stream))
+    if (!load_fitq2_pieces(arc, w, wo_pieces, sign_pfx + "attention.wo.signs", D, q_local, smqa.wo, stream))
         return false;
 
     // Round 20 Bet 3 (FITQ2 TP=4 main 12 SMQA layers): Load full wqkv_full [8704, 5632] & wo_full [5632, 8192]
@@ -1105,7 +1247,7 @@ bool load_sparse_mqa_fitq2(
         const char* e = std::getenv("NC_FITQ2_QP_SMQA_WEIGHTS");
         return e ? (std::atoi(e) != 0) : true;
     }();
-    if (env_qp_smqa_weights && tp == 4 && D == 5632) {
+    if (env_qp_smqa_weights && !kv_is_exact_bf16 && layer_id >= 0 && tp == 4 && D == 5632) {
         const int q_full   = cfg.attn_n_heads * cfg.attn_head_dim; // 8192
         const int qkv_full = q_full + 2 * kv_dim;                  // 8704
         std::vector<LinearPiece> qkv_full_pieces = {
@@ -1113,13 +1255,13 @@ bool load_sparse_mqa_fitq2(
             {pfx + ".attention.wk.weight", "", 0, kv_dim, 0, D},
             {pfx + ".attention.wv.weight", "", 0, kv_dim, 0, D},
         };
-        if (!load_fitq2_pieces(arc, w, qkv_full_pieces, ls + ".in.attention.wq.signs", qkv_full, D, smqa.wqkv_full, stream,
+        if (!load_fitq2_pieces(arc, w, qkv_full_pieces, sign_pfx + "attention.wq.signs", qkv_full, D, smqa.wqkv_full, stream,
                                /*expand_optc_and_drop_streams=*/true))
             return false;
         std::vector<LinearPiece> wo_full_pieces = {
             {pfx + ".attention.wo.weight", "", 0, D, 0, q_full},
         };
-        if (!load_fitq2_pieces(arc, w, wo_full_pieces, ls + ".in.attention.wo.signs", D, q_full, smqa.wo_full, stream,
+        if (!load_fitq2_pieces(arc, w, wo_full_pieces, sign_pfx + "attention.wo.signs", D, q_full, smqa.wo_full, stream,
                                /*expand_optc_and_drop_streams=*/true))
             return false;
     }
@@ -1129,17 +1271,80 @@ bool load_sparse_mqa_fitq2(
     smqa.idx_k_norm_w = upload_tensor<__nv_bfloat16>(arc, w, pfx + ".attention.indexer.k_norm.weight", stream);
     smqa.idx_k_norm_b = upload_tensor<__nv_bfloat16>(arc, w, pfx + ".attention.indexer.k_norm.bias", stream);
 
-    if (!load_fitq2_pieces(
-            arc, w,
-            {{pfx + ".attention.indexer.wq_b.weight", "", 0, dsa_q_dim, 0, D}},
-            ls + ".in.attention.indexer.wq_b.signs", dsa_q_dim, D, smqa.idx_wq_b, stream))
-        return false;
+    if (arc.find(pfx + ".attention.indexer.wq_b.weight.streams") != nullptr ||
+        arc.find(pfx + ".attention.indexer.wq_b.weight.q") != nullptr) {
+        if (!load_fitq2_pieces(
+                arc, w,
+                {{pfx + ".attention.indexer.wq_b.weight", "", 0, dsa_q_dim, 0, D}},
+                sign_pfx + "attention.indexer.wq_b.signs", dsa_q_dim, D, smqa.idx_wq_b, stream))
+            return false;
+    } else {
+        if (!load_linear_stacked(
+                arc, w,
+                {pfx + ".attention.indexer.wq_b.weight"},
+                {}, dsa_q_dim, D, WeightQuantMode::BF16, smqa.idx_wq_b, staging_bf16, staging_qscale, stream))
+            return false;
+    }
 
-    if (!load_linear_stacked(
-            arc, w,
-            {pfx + ".attention.indexer.wk.weight", pfx + ".attention.indexer.weights_proj.weight"},
-            {}, dsa_kw_dim, D, WeightQuantMode::BF16, smqa.idx_wk_wproj, staging_bf16, staging_qscale, stream))
+    if (arc.find(pfx + ".attention.indexer.wk.weight") != nullptr) {
+        if (!load_linear_stacked(
+                arc, w,
+                {pfx + ".attention.indexer.wk.weight", pfx + ".attention.indexer.weights_proj.weight"},
+                {}, dsa_kw_dim, D, WeightQuantMode::BF16, smqa.idx_wk_wproj, staging_bf16, staging_qscale, stream))
+            return false;
+    } else if (arc.find(pfx + ".attention.indexer.wk.weight.streams") != nullptr) {
+        // FITQ2 indexer.wk (e.g. MTP fq6 [128, 5632], rot_out=128): dequant + unrotate both cols & rows to exact BF16
+        // and stack with exact BF16 weights_proj [8, 5632] into smqa.idx_wk_wproj [136, 5632]!
+        LinearWeight tmp_wk{};
+        const int wk_rows = cfg.dsa_head_dim; // 128
+        if (!load_fitq2_pieces(
+                arc, w,
+                {{pfx + ".attention.indexer.wk.weight", "", 0, wk_rows, 0, D}},
+                sign_pfx + "attention.indexer.wk.signs", wk_rows, D, tmp_wk, stream))
+            return false;
+        launch_fitq_dequant_unrotate_rows(tmp_wk, 0, wk_rows, staging_bf16, stream);
+        NC_CUDA_CHECK(cudaStreamSynchronize(stream));
+        std::vector<uint16_t> h_wk(static_cast<size_t>(wk_rows) * D);
+        NC_CUDA_CHECK(cudaMemcpy(h_wk.data(), staging_bf16, h_wk.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost));
+        if (tmp_wk.fitq_rot_out > 1 && tmp_wk.fitq_sign_out != nullptr) {
+            std::vector<uint32_t> h_so(static_cast<size_t>(wk_rows / 32));
+            NC_CUDA_CHECK(cudaMemcpy(h_so.data(), tmp_wk.fitq_sign_out, h_so.size() * sizeof(uint32_t), cudaMemcpyDeviceToHost));
+            float col[128];
+            for (int c = 0; c < D; ++c) {
+                for (int r = 0; r < wk_rows; ++r) {
+                    uint32_t u = static_cast<uint32_t>(h_wk[static_cast<size_t>(r) * D + c]) << 16;
+                    std::memcpy(&col[r], &u, 4);
+                }
+                wht128_cpu(col);
+                for (int r = 0; r < wk_rows; ++r) {
+                    if ((h_so[r >> 5] >> (r & 31)) & 1u) col[r] = -col[r];
+                    uint32_t u = 0;
+                    std::memcpy(&u, &col[r], 4);
+                    u += 0x7FFFu + ((u >> 16) & 1u);
+                    h_wk[static_cast<size_t>(r) * D + c] = static_cast<uint16_t>(u >> 16);
+                }
+            }
+        }
+        const TensorView* tv_wp = arc.find(pfx + ".attention.indexer.weights_proj.weight");
+        if (!tv_wp) {
+            std::fprintf(stderr, "[loader/fitq2] Missing %s.attention.indexer.weights_proj.weight\n", pfx.c_str());
+            return false;
+        }
+        const int wp_rows = dsa_kw_dim - wk_rows;
+        smqa.idx_wk_wproj.N     = dsa_kw_dim;
+        smqa.idx_wk_wproj.K     = D;
+        smqa.idx_wk_wproj.mode  = WeightQuantMode::BF16;
+        smqa.idx_wk_wproj.scale = nullptr;
+        smqa.idx_wk_wproj.data  = alloc_gpu(w, static_cast<size_t>(dsa_kw_dim) * D * sizeof(uint16_t));
+        NC_CUDA_CHECK(cudaMemcpyAsync(smqa.idx_wk_wproj.data, h_wk.data(),
+                                      static_cast<size_t>(wk_rows) * D * sizeof(uint16_t), cudaMemcpyHostToDevice, stream));
+        NC_CUDA_CHECK(cudaMemcpyAsync(static_cast<uint16_t*>(smqa.idx_wk_wproj.data) + static_cast<size_t>(wk_rows) * D,
+                                      arc.ptr(*tv_wp),
+                                      static_cast<size_t>(wp_rows) * D * sizeof(uint16_t), cudaMemcpyHostToDevice, stream));
+    } else {
+        std::fprintf(stderr, "[loader/fitq2] Missing %s.attention.indexer.wk.weight\n", pfx.c_str());
         return false;
+    }
 
     return smqa.idx_q_norm_w && smqa.idx_q_norm_b && smqa.idx_k_norm_w && smqa.idx_k_norm_b;
 }
@@ -1149,9 +1354,12 @@ bool load_moe_layer_fitq2(
     ModelWeights& w,
     int layer_id,
     const std::string& pfx,
+    const std::string& sign_pfx,
     bool has_wide_shortcut,
     const RuntimeConfig& rt,
     MoeLayerWeights& moe,
+    __nv_bfloat16* staging_bf16,
+    float* staging_qscale,
     cudaStream_t stream)
 {
     const auto& cfg = w.cfg;
@@ -1161,7 +1369,6 @@ bool load_moe_layer_fitq2(
     const int L     = cfg.moe_latent_dim;
     const int E     = cfg.moe_num_experts;
     const int SH_local = cfg.local_moe_shared_hidden(tp);
-    const std::string ls = "L" + std::to_string(layer_id);
 
     moe.is_mtp = false;
     moe.experts.top_k = cfg.moe_top_k_trunk;
@@ -1177,18 +1384,33 @@ bool load_moe_layer_fitq2(
     moe.router_biases = upload_tensor<float>(arc, w, pfx + ".router_biases", stream);
     moe.routed_norm   = upload_tensor<__nv_bfloat16>(arc, w, pfx + ".routed_expert_norm.weight", stream);
 
-    if (!load_fitq2_pieces(arc, w, {{pfx + ".routed_expert_down_proj.weight", "", 0, L, 0, D}},
-                           ls + ".in.routed_expert_down_proj.signs", L, D, moe.routed_down_proj, stream))
-        return false;
-    if (!load_fitq2_pieces(arc, w, {{pfx + ".routed_expert_up_proj.weight", "", 0, D, 0, L}},
-                           ls + ".in.routed_expert_up_proj.signs", D, L, moe.routed_up_proj, stream))
-        return false;
+    // routed_expert_down_proj / up_proj: exact BF16 in 3.4bpw trunk, FITQ2 in 3.5bpw trunk & 3.4bpw MTP!
+    if (arc.find(pfx + ".routed_expert_down_proj.weight.streams") != nullptr ||
+        arc.find(pfx + ".routed_expert_down_proj.weight.q") != nullptr) {
+        if (!load_fitq2_pieces(arc, w, {{pfx + ".routed_expert_down_proj.weight", "", 0, L, 0, D}},
+                               sign_pfx + "routed_expert_down_proj.signs", L, D, moe.routed_down_proj, stream))
+            return false;
+    } else {
+        if (!load_linear_pieces(arc, w, {{pfx + ".routed_expert_down_proj.weight", "", 0, L, 0, D}},
+                                L, D, WeightQuantMode::BF16, moe.routed_down_proj, staging_bf16, staging_qscale, stream))
+            return false;
+    }
+    if (arc.find(pfx + ".routed_expert_up_proj.weight.streams") != nullptr ||
+        arc.find(pfx + ".routed_expert_up_proj.weight.q") != nullptr) {
+        if (!load_fitq2_pieces(arc, w, {{pfx + ".routed_expert_up_proj.weight", "", 0, D, 0, L}},
+                               sign_pfx + "routed_expert_up_proj.signs", D, L, moe.routed_up_proj, stream))
+            return false;
+    } else {
+        if (!load_linear_pieces(arc, w, {{pfx + ".routed_expert_up_proj.weight", "", 0, D, 0, L}},
+                                D, L, WeightQuantMode::BF16, moe.routed_up_proj, staging_bf16, staging_qscale, stream))
+            return false;
+    }
 
     if (!load_fitq2_pieces(arc, w, {{pfx + ".shared_experts.w1.weight", "", rank * SH_local, SH_local, 0, D}},
-                           ls + ".in.shared_experts.w1.signs", SH_local, D, moe.shared_w1, stream))
+                           sign_pfx + "shared_experts.w1.signs", SH_local, D, moe.shared_w1, stream))
         return false;
     if (!load_fitq2_pieces(arc, w, {{pfx + ".shared_experts.w2.weight", "", 0, D, rank * SH_local, SH_local}},
-                           ls + ".in.shared_experts.w2.signs", D, SH_local, moe.shared_w2, stream))
+                           sign_pfx + "shared_experts.w2.signs", D, SH_local, moe.shared_w2, stream))
         return false;
 
     // Round 31 P1 (FITQ2 TP=2 Owner-Computed Shared W2):
@@ -1197,78 +1419,40 @@ bool load_moe_layer_fitq2(
         const char* e = std::getenv("NC_FITQ2_TP2_OWNER_SHARED_W2");
         return e ? (std::atoi(e) != 0) : true;
     }();
-    if (env_tp2_owner_sh_w2 && tp == 2 && D == 5632 && has_wide_shortcut) {
+    if (env_tp2_owner_sh_w2 && tp == 2 && D == 5632 && has_wide_shortcut &&
+        moe.routed_down_proj.mode == WeightQuantMode::FITQ2 &&
+        moe.routed_up_proj.mode == WeightQuantMode::FITQ2 &&
+        moe.shared_w1.fitq_code != FitqCode::PLAIN8 &&
+        moe.shared_w2.fitq_code != FitqCode::PLAIN8) {
         const int peer_rank = 1 - rank;
         if (!load_fitq2_pieces(arc, w, {{pfx + ".shared_experts.w2.weight", "", 0, D, peer_rank * SH_local, SH_local}},
-                               ls + ".in.shared_experts.w2.signs", D, SH_local, moe.shared_w2_peer, stream))
+                               sign_pfx + "shared_experts.w2.signs", D, SH_local, moe.shared_w2_peer, stream))
             return false;
     }
 
     // Round 20 Bet 2 (FITQ2 TP=4 main MoE layers only): Load-and-expand full shared.w1/w2 Option-C INT8 shadows
-    // (+2.37 GiB net after zero-copy aliasing shared_w1.fitq_optc_shadow and adjusting sym_cap in engine.cu).
     static const bool env_owner_ffn_shadow = []() {
         const char* e = std::getenv("NC_FITQ2_OWNER_FFN_SHADOW");
         return e ? (std::atoi(e) != 0) : true;
     }();
-    if (env_owner_ffn_shadow && tp == 4 && D == 5632 && has_wide_shortcut) {
+    if (env_owner_ffn_shadow && tp == 4 && D == 5632 && has_wide_shortcut &&
+        moe.shared_w1.fitq_code != FitqCode::PLAIN8 && moe.shared_w2.fitq_code != FitqCode::PLAIN8) {
         const int SH_full = cfg.moe_shared_hidden_dim;
         if (!load_fitq2_pieces(arc, w, {{pfx + ".shared_experts.w1.weight", "", 0, SH_full, 0, D}},
-                               ls + ".in.shared_experts.w1.signs", SH_full, D, moe.shared_w1_full, stream,
+                               sign_pfx + "shared_experts.w1.signs", SH_full, D, moe.shared_w1_full, stream,
                                /*expand_optc_and_drop_streams=*/true))
             return false;
         if (!load_fitq2_pieces(arc, w, {{pfx + ".shared_experts.w2.weight", "", 0, D, 0, SH_full}},
-                               ls + ".in.shared_experts.w2.signs", D, SH_full, moe.shared_w2_full, stream,
+                               sign_pfx + "shared_experts.w2.signs", D, SH_full, moe.shared_w2_full, stream,
                                /*expand_optc_and_drop_streams=*/true))
             return false;
-        // Zero-copy N-major sub-view for TP-sharded shared_w1 fallback!
         const size_t w1_slice_u4 = static_cast<size_t>(rank) * static_cast<size_t>(SH_local >> 7) *
                                    static_cast<size_t>(D >> 6) * 512ULL;
         moe.shared_w1.fitq_optc_shadow = moe.shared_w1_full.fitq_optc_shadow + w1_slice_u4;
     }
 
-    // Detect per-layer expert hidden_dim (supports dead-neuron pruned layers!) from expert 0
-    const TensorView* tv_e0 = arc.find(pfx + ".experts.0.gate_up.streams");
-    if (!tv_e0 || tv_e0->shape.size() != 3) {
-        std::fprintf(stderr, "[loader/fitq2] Missing %s.experts.0.gate_up.streams\n", pfx.c_str());
-        return false;
-    }
-    constexpr int W_WORDS = 28; // fq3p5
-    constexpr float UNIT_3P5 = 0.14546477794647217f;
-    const int full_nt_w1 = static_cast<int>(tv_e0->shape[1]);
-    const int H_full     = full_nt_w1 * 16;
-    const int total_b128 = H_full / 128;
-    const int base_b     = total_b128 / tp;
-    const int rem_b      = total_b128 % tp;
-    const int start_b    = rank * base_b + std::min(rank, rem_b);
-    const int count_b    = base_b + (rank < rem_b ? 1 : 0);
-    const int H_start    = start_b * 128;
-    const int H_local    = count_b * 128;
-    const int nt_h_start = H_start / 16;
-    const int nt_h_local = H_local / 16;
-    const int nt_l       = L / 16;
-
-    moe.experts.is_fitq2    = true;
-    moe.experts.num_experts = E;
-    moe.experts.hidden_dim  = H_local;
-    moe.experts.latent_dim  = L;
-
-    const size_t W1_ST_WORDS = static_cast<size_t>(nt_h_local) * nt_l * W_WORDS;
-    const size_t W2_ST_WORDS = static_cast<size_t>(nt_l) * nt_h_local * W_WORDS;
-    const size_t W1_SO_WORDS = static_cast<size_t>(H_local / 32);
-    const size_t W2_SO_WORDS = static_cast<size_t>(L / 32);
-
-    moe.experts.fitq_w1_streams  = static_cast<uint32_t*>(alloc_gpu(w, static_cast<size_t>(E) * W1_ST_WORDS * sizeof(uint32_t)));
-    moe.experts.fitq_w1_srow     = static_cast<float*>(alloc_gpu(w, static_cast<size_t>(E) * H_local * sizeof(float)));
-    moe.experts.fitq_w1_sign_in  = upload_tensor<uint32_t>(arc, w, ls + ".in.experts.gate_up.signs", stream);
-    moe.experts.fitq_w1_sign_out = static_cast<uint32_t*>(alloc_gpu(w, static_cast<size_t>(E) * W1_SO_WORDS * sizeof(uint32_t)));
-
-    moe.experts.fitq_w2_streams  = static_cast<uint32_t*>(alloc_gpu(w, static_cast<size_t>(E) * W2_ST_WORDS * sizeof(uint32_t)));
-    moe.experts.fitq_w2_srow     = static_cast<float*>(alloc_gpu(w, static_cast<size_t>(E) * L * sizeof(float)));
-    moe.experts.fitq_w2_sign_in  = static_cast<uint32_t*>(alloc_gpu(w, static_cast<size_t>(E) * W1_SO_WORDS * sizeof(uint32_t)));
-    moe.experts.fitq_w2_sign_out = static_cast<uint32_t*>(alloc_gpu(w, static_cast<size_t>(E) * W2_SO_WORDS * sizeof(uint32_t)));
-    if (!moe.experts.fitq_w1_sign_in) return false;
-
-    struct ExpPtrs {
+    // Inspect all E experts to detect uniform fq3p5 vs ragged / mixed-code FITQ2!
+    struct ExpRaw {
         const uint32_t* w1_st;
         const float*    w1_sr;
         const uint32_t* w1_so;
@@ -1276,8 +1460,19 @@ bool load_moe_layer_fitq2(
         const float*    w2_sr;
         const uint32_t* w2_so;
         const uint32_t* w2_si;
+        int      full_nt_w1;
+        int      w1_words;
+        int      w2_words;
+        FitqCode w1_code;
+        FitqCode w2_code;
+        float    w1_unit;
+        float    w2_unit;
+        int      h_start;
+        int      h_local;
     };
-    std::vector<ExpPtrs> ep_ptrs(E);
+    std::vector<ExpRaw> eraw(E);
+    bool all_uniform_fq3p5 = true;
+    int first_full_nt_w1 = -1;
     for (int e = 0; e < E; ++e) {
         std::string ep = pfx + ".experts." + std::to_string(e);
         const TensorView* w1s = arc.find(ep + ".gate_up.streams");
@@ -1286,12 +1481,26 @@ bool load_moe_layer_fitq2(
         const TensorView* w2s = arc.find(ep + ".down.streams");
         const TensorView* w2r = arc.find(ep + ".down.s_row");
         const TensorView* w2o = arc.find(ep + ".down.out_signs");
-        const TensorView* w2i = arc.find(ls + ".in.experts." + std::to_string(e) + ".down.signs");
-        if (!w1s || !w1r || !w1o || !w2s || !w2r || !w2o || !w2i) {
+        const TensorView* w2i = arc.find(sign_pfx + "experts." + std::to_string(e) + ".down.signs");
+        if (!w1s || !w1r || !w1o || !w2s || !w2r || !w2o || !w2i ||
+            w1s->shape.size() != 3 || w2s->shape.size() != 3) {
             std::fprintf(stderr, "[loader/fitq2] Missing FITQ2 expert tensor for %s\n", ep.c_str());
             return false;
         }
-        ep_ptrs[e] = {
+        int fnt = static_cast<int>(w1s->shape[1]);
+        int w1w = static_cast<int>(w1s->shape[2]);
+        int w2w = static_cast<int>(w2s->shape[2]);
+        float u1 = 0.0f, u2 = 0.0f;
+        FitqCode c1 = fitq_code_from_words(w1w, u1);
+        FitqCode c2 = fitq_code_from_words(w2w, u2);
+        if (c1 == FitqCode::NONE || c2 == FitqCode::NONE || ((fnt * 16) % 128) != 0) {
+            std::fprintf(stderr, "[loader/fitq2] Unsupported expert %s (H=%d, w1w=%d, w2w=%d)\n",
+                         ep.c_str(), fnt * 16, w1w, w2w);
+            return false;
+        }
+        if (first_full_nt_w1 < 0) first_full_nt_w1 = fnt;
+        if (fnt != first_full_nt_w1 || w1w != 28 || w2w != 28) all_uniform_fq3p5 = false;
+        eraw[e] = {
             reinterpret_cast<const uint32_t*>(arc.ptr(*w1s)),
             reinterpret_cast<const float*>(arc.ptr(*w1r)),
             reinterpret_cast<const uint32_t*>(arc.ptr(*w1o)),
@@ -1299,56 +1508,224 @@ bool load_moe_layer_fitq2(
             reinterpret_cast<const float*>(arc.ptr(*w2r)),
             reinterpret_cast<const uint32_t*>(arc.ptr(*w2o)),
             reinterpret_cast<const uint32_t*>(arc.ptr(*w2i)),
+            fnt, w1w, w2w, c1, c2, u1, u2, 0, 0
         };
     }
 
-    constexpr int SLAB = 64;
-    std::vector<uint32_t> h_w1_st(SLAB * W1_ST_WORDS);
-    std::vector<float>    h_w1_sr(SLAB * H_local);
-    std::vector<uint32_t> h_w1_so(SLAB * W1_SO_WORDS);
-    std::vector<uint32_t> h_w2_st(SLAB * W2_ST_WORDS);
-    std::vector<float>    h_w2_sr(SLAB * L);
-    std::vector<uint32_t> h_w2_si(SLAB * W1_SO_WORDS);
-    std::vector<uint32_t> h_w2_so(SLAB * W2_SO_WORDS);
+    const int nt_l = L / 16;
+    const size_t W2_SO_WORDS = static_cast<size_t>(L / 32);
+    moe.experts.is_fitq2         = true;
+    moe.experts.num_experts      = E;
+    moe.experts.latent_dim       = L;
+    moe.experts.fitq_w1_sign_in  = upload_tensor<uint32_t>(arc, w, sign_pfx + "experts.gate_up.signs", stream);
+    if (!moe.experts.fitq_w1_sign_in) return false;
 
+    if (all_uniform_fq3p5) {
+        constexpr int W_WORDS = 28;
+        constexpr float UNIT_3P5 = 0.14546477794647217f;
+        const int full_nt_w1 = first_full_nt_w1;
+        const int H_full     = full_nt_w1 * 16;
+        const int total_b128 = H_full / 128;
+        const int base_b     = total_b128 / tp;
+        const int rem_b      = total_b128 % tp;
+        const int start_b    = rank * base_b + std::min(rank, rem_b);
+        const int count_b    = base_b + (rank < rem_b ? 1 : 0);
+        const int H_start    = start_b * 128;
+        const int H_local    = count_b * 128;
+        const int nt_h_start = H_start / 16;
+        const int nt_h_local = H_local / 16;
+
+        moe.experts.hidden_dim       = H_local;
+        moe.experts.fitq_expert_meta = nullptr;
+        moe.experts.fitq_max_w_words = 28;
+
+        const size_t W1_ST_WORDS = static_cast<size_t>(nt_h_local) * nt_l * W_WORDS;
+        const size_t W2_ST_WORDS = static_cast<size_t>(nt_l) * nt_h_local * W_WORDS;
+        const size_t W1_SO_WORDS = static_cast<size_t>(H_local / 32);
+
+        moe.experts.fitq_w1_streams  = static_cast<uint32_t*>(alloc_gpu(w, static_cast<size_t>(E) * W1_ST_WORDS * sizeof(uint32_t)));
+        moe.experts.fitq_w1_srow     = static_cast<float*>(alloc_gpu(w, static_cast<size_t>(E) * H_local * sizeof(float)));
+        moe.experts.fitq_w1_sign_out = static_cast<uint32_t*>(alloc_gpu(w, static_cast<size_t>(E) * W1_SO_WORDS * sizeof(uint32_t)));
+        moe.experts.fitq_w2_streams  = static_cast<uint32_t*>(alloc_gpu(w, static_cast<size_t>(E) * W2_ST_WORDS * sizeof(uint32_t)));
+        moe.experts.fitq_w2_srow     = static_cast<float*>(alloc_gpu(w, static_cast<size_t>(E) * L * sizeof(float)));
+        moe.experts.fitq_w2_sign_in  = static_cast<uint32_t*>(alloc_gpu(w, static_cast<size_t>(E) * W1_SO_WORDS * sizeof(uint32_t)));
+        moe.experts.fitq_w2_sign_out = static_cast<uint32_t*>(alloc_gpu(w, static_cast<size_t>(E) * W2_SO_WORDS * sizeof(uint32_t)));
+
+        constexpr int SLAB = 64;
+        std::vector<uint32_t> h_w1_st(SLAB * W1_ST_WORDS);
+        std::vector<float>    h_w1_sr(SLAB * H_local);
+        std::vector<uint32_t> h_w1_so(SLAB * W1_SO_WORDS);
+        std::vector<uint32_t> h_w2_st(SLAB * W2_ST_WORDS);
+        std::vector<float>    h_w2_sr(SLAB * L);
+        std::vector<uint32_t> h_w2_si(SLAB * W1_SO_WORDS);
+        std::vector<uint32_t> h_w2_so(SLAB * W2_SO_WORDS);
+
+        const int n_threads = 8;
+        for (int e0 = 0; e0 < E; e0 += SLAB) {
+            int eb = std::min(SLAB, E - e0);
+            std::vector<std::thread> workers;
+            workers.reserve(n_threads);
+            for (int ti = 0; ti < n_threads; ++ti) {
+                workers.emplace_back([&, ti, e0, eb]() {
+                    for (int i = ti; i < eb; i += n_threads) {
+                        const auto& p = eraw[e0 + i];
+                        uint32_t* d_w1 = h_w1_st.data() + static_cast<size_t>(i) * W1_ST_WORDS;
+                        for (int nt = 0; nt < nt_h_local; ++nt) {
+                            uint32_t* d_row = d_w1 + static_cast<size_t>(nt) * nt_l * W_WORDS;
+                            for (int kt = 0; kt < nt_l; ++kt) {
+                                const uint32_t* s_tile = p.w1_st +
+                                    (static_cast<size_t>(kt) * full_nt_w1 + static_cast<size_t>(nt_h_start + nt)) * W_WORDS;
+                                std::memcpy(d_row + static_cast<size_t>(kt) * W_WORDS, s_tile, W_WORDS * sizeof(uint32_t));
+                            }
+                        }
+                        float* d_sr1 = h_w1_sr.data() + static_cast<size_t>(i) * H_local;
+                        for (int r = 0; r < H_local; ++r) d_sr1[r] = p.w1_sr[H_start + r] * UNIT_3P5;
+                        std::memcpy(h_w1_so.data() + static_cast<size_t>(i) * W1_SO_WORDS,
+                                    p.w1_so + (H_start / 32), W1_SO_WORDS * sizeof(uint32_t));
+
+                        uint32_t* d_w2 = h_w2_st.data() + static_cast<size_t>(i) * W2_ST_WORDS;
+                        for (int nt = 0; nt < nt_l; ++nt) {
+                            uint32_t* d_row = d_w2 + static_cast<size_t>(nt) * nt_h_local * W_WORDS;
+                            for (int kt = 0; kt < nt_h_local; ++kt) {
+                                const uint32_t* s_tile = p.w2_st +
+                                    (static_cast<size_t>(nt_h_start + kt) * nt_l + static_cast<size_t>(nt)) * W_WORDS;
+                                std::memcpy(d_row + static_cast<size_t>(kt) * W_WORDS, s_tile, W_WORDS * sizeof(uint32_t));
+                            }
+                        }
+                        float* d_sr2 = h_w2_sr.data() + static_cast<size_t>(i) * L;
+                        for (int r = 0; r < L; ++r) d_sr2[r] = p.w2_sr[r] * UNIT_3P5;
+                        std::memcpy(h_w2_si.data() + static_cast<size_t>(i) * W1_SO_WORDS,
+                                    p.w2_si + (H_start / 32), W1_SO_WORDS * sizeof(uint32_t));
+                        std::memcpy(h_w2_so.data() + static_cast<size_t>(i) * W2_SO_WORDS,
+                                    p.w2_so, W2_SO_WORDS * sizeof(uint32_t));
+                    }
+                });
+            }
+            for (auto& th : workers) th.join();
+
+            NC_CUDA_CHECK(cudaMemcpy(moe.experts.fitq_w1_streams  + static_cast<size_t>(e0) * W1_ST_WORDS, h_w1_st.data(), static_cast<size_t>(eb) * W1_ST_WORDS * sizeof(uint32_t), cudaMemcpyHostToDevice));
+            NC_CUDA_CHECK(cudaMemcpy(moe.experts.fitq_w1_srow     + static_cast<size_t>(e0) * H_local,     h_w1_sr.data(), static_cast<size_t>(eb) * H_local * sizeof(float),        cudaMemcpyHostToDevice));
+            NC_CUDA_CHECK(cudaMemcpy(moe.experts.fitq_w1_sign_out + static_cast<size_t>(e0) * W1_SO_WORDS, h_w1_so.data(), static_cast<size_t>(eb) * W1_SO_WORDS * sizeof(uint32_t), cudaMemcpyHostToDevice));
+            NC_CUDA_CHECK(cudaMemcpy(moe.experts.fitq_w2_streams  + static_cast<size_t>(e0) * W2_ST_WORDS, h_w2_st.data(), static_cast<size_t>(eb) * W2_ST_WORDS * sizeof(uint32_t), cudaMemcpyHostToDevice));
+            NC_CUDA_CHECK(cudaMemcpy(moe.experts.fitq_w2_srow     + static_cast<size_t>(e0) * L,           h_w2_sr.data(), static_cast<size_t>(eb) * L * sizeof(float),              cudaMemcpyHostToDevice));
+            NC_CUDA_CHECK(cudaMemcpy(moe.experts.fitq_w2_sign_in  + static_cast<size_t>(e0) * W1_SO_WORDS, h_w2_si.data(), static_cast<size_t>(eb) * W1_SO_WORDS * sizeof(uint32_t), cudaMemcpyHostToDevice));
+            NC_CUDA_CHECK(cudaMemcpy(moe.experts.fitq_w2_sign_out + static_cast<size_t>(e0) * W2_SO_WORDS, h_w2_so.data(), static_cast<size_t>(eb) * W2_SO_WORDS * sizeof(uint32_t), cudaMemcpyHostToDevice));
+        }
+        return true;
+    }
+
+    // Ragged / mixed-code FITQ 2.0 routed experts (tightly packed flat pools + FitqExpertMeta[E])!
+    std::vector<FitqExpertMeta> h_meta(E);
+    uint64_t tot_w1_words = 0, tot_w2_words = 0;
+    uint32_t tot_h_local  = 0;
+    int max_h_local = 0, max_w_words = 0;
+    for (int e = 0; e < E; ++e) {
+        const int total_b = (eraw[e].full_nt_w1 * 16) / 128;
+        const int base_b  = total_b / tp;
+        const int rem_b   = total_b % tp;
+        int start_b = 0;
+        for (int r = 0; r < rank; ++r) {
+            start_b += base_b + ((((r + e) % tp) < rem_b) ? 1 : 0);
+        }
+        const int count_b = base_b + ((((rank + e) % tp) < rem_b) ? 1 : 0);
+        eraw[e].h_start = start_b * 128;
+        eraw[e].h_local = count_b * 128;
+
+        const uint64_t nt_h = static_cast<uint64_t>(eraw[e].h_local / 16);
+        const uint64_t w1_cnt = nt_h * static_cast<uint64_t>(nt_l) * static_cast<uint64_t>(eraw[e].w1_words);
+        const uint64_t w2_cnt = static_cast<uint64_t>(nt_l) * nt_h * static_cast<uint64_t>(eraw[e].w2_words);
+
+        h_meta[e].w1_stream_off = tot_w1_words;
+        h_meta[e].w2_stream_off = tot_w2_words;
+        h_meta[e].h_off         = tot_h_local;
+        h_meta[e].h_local       = static_cast<uint16_t>(eraw[e].h_local);
+        h_meta[e].w1_code       = static_cast<uint8_t>(eraw[e].w1_code);
+        h_meta[e].w2_code       = static_cast<uint8_t>(eraw[e].w2_code);
+
+        tot_w1_words += w1_cnt;
+        tot_w2_words += w2_cnt;
+        tot_h_local  += static_cast<uint32_t>(eraw[e].h_local);
+        if (eraw[e].h_local > max_h_local) max_h_local = eraw[e].h_local;
+        if (eraw[e].w1_words > max_w_words) max_w_words = eraw[e].w1_words;
+        if (eraw[e].w2_words > max_w_words) max_w_words = eraw[e].w2_words;
+    }
+
+    moe.experts.hidden_dim       = max_h_local;
+    moe.experts.fitq_max_w_words = max_w_words;
+    moe.experts.fitq_expert_meta = static_cast<FitqExpertMeta*>(alloc_gpu(w, static_cast<size_t>(E) * sizeof(FitqExpertMeta)));
+    NC_CUDA_CHECK(cudaMemcpy(moe.experts.fitq_expert_meta, h_meta.data(),
+                             static_cast<size_t>(E) * sizeof(FitqExpertMeta), cudaMemcpyHostToDevice));
+
+    moe.experts.fitq_w1_streams  = static_cast<uint32_t*>(alloc_gpu(w, tot_w1_words * sizeof(uint32_t)));
+    moe.experts.fitq_w1_srow     = static_cast<float*>(alloc_gpu(w, static_cast<size_t>(tot_h_local) * sizeof(float)));
+    moe.experts.fitq_w1_sign_out = static_cast<uint32_t*>(alloc_gpu(w, static_cast<size_t>(tot_h_local / 32) * sizeof(uint32_t)));
+    moe.experts.fitq_w2_streams  = static_cast<uint32_t*>(alloc_gpu(w, tot_w2_words * sizeof(uint32_t)));
+    moe.experts.fitq_w2_srow     = static_cast<float*>(alloc_gpu(w, static_cast<size_t>(E) * L * sizeof(float)));
+    moe.experts.fitq_w2_sign_in  = static_cast<uint32_t*>(alloc_gpu(w, static_cast<size_t>(tot_h_local / 32) * sizeof(uint32_t)));
+    moe.experts.fitq_w2_sign_out = static_cast<uint32_t*>(alloc_gpu(w, static_cast<size_t>(E) * W2_SO_WORDS * sizeof(uint32_t)));
+
+    constexpr int SLAB = 64;
     const int n_threads = 8;
     for (int e0 = 0; e0 < E; e0 += SLAB) {
-        int eb = std::min(SLAB, E - e0);
+        const int eb = std::min(SLAB, E - e0);
+        const uint64_t slab_w1_base = h_meta[e0].w1_stream_off;
+        const uint64_t slab_w2_base = h_meta[e0].w2_stream_off;
+        const uint32_t slab_h_base  = h_meta[e0].h_off;
+        const uint64_t slab_w1_end  = (e0 + eb < E) ? h_meta[e0 + eb].w1_stream_off : tot_w1_words;
+        const uint64_t slab_w2_end  = (e0 + eb < E) ? h_meta[e0 + eb].w2_stream_off : tot_w2_words;
+        const uint32_t slab_h_end   = (e0 + eb < E) ? h_meta[e0 + eb].h_off         : tot_h_local;
+        const size_t slab_w1_words  = static_cast<size_t>(slab_w1_end - slab_w1_base);
+        const size_t slab_w2_words  = static_cast<size_t>(slab_w2_end - slab_w2_base);
+        const size_t slab_h         = static_cast<size_t>(slab_h_end  - slab_h_base);
+
+        std::vector<uint32_t> h_w1_st(slab_w1_words);
+        std::vector<float>    h_w1_sr(slab_h);
+        std::vector<uint32_t> h_w1_so(slab_h / 32);
+        std::vector<uint32_t> h_w2_st(slab_w2_words);
+        std::vector<float>    h_w2_sr(static_cast<size_t>(eb) * L);
+        std::vector<uint32_t> h_w2_si(slab_h / 32);
+        std::vector<uint32_t> h_w2_so(static_cast<size_t>(eb) * W2_SO_WORDS);
+
         std::vector<std::thread> workers;
         workers.reserve(n_threads);
         for (int ti = 0; ti < n_threads; ++ti) {
-            workers.emplace_back([&, ti, e0, eb]() {
+            workers.emplace_back([&, ti]() {
                 for (int i = ti; i < eb; i += n_threads) {
-                    const auto& p = ep_ptrs[e0 + i];
-                    // W1 (gate_up): src [nt_l, full_nt_w1, 28] -> dst [nt_h_local, nt_l, 28]
-                    uint32_t* d_w1 = h_w1_st.data() + static_cast<size_t>(i) * W1_ST_WORDS;
+                    const int e = e0 + i;
+                    const auto& p = eraw[e];
+                    const int nt_h_start = p.h_start / 16;
+                    const int nt_h_local = p.h_local / 16;
+                    const int w1w = p.w1_words;
+                    const int w2w = p.w2_words;
+
+                    uint32_t* d_w1 = h_w1_st.data() + static_cast<size_t>(h_meta[e].w1_stream_off - slab_w1_base);
                     for (int nt = 0; nt < nt_h_local; ++nt) {
-                        uint32_t* d_row = d_w1 + static_cast<size_t>(nt) * nt_l * W_WORDS;
+                        uint32_t* d_row = d_w1 + static_cast<size_t>(nt) * nt_l * w1w;
                         for (int kt = 0; kt < nt_l; ++kt) {
                             const uint32_t* s_tile = p.w1_st +
-                                (static_cast<size_t>(kt) * full_nt_w1 + static_cast<size_t>(nt_h_start + nt)) * W_WORDS;
-                            std::memcpy(d_row + static_cast<size_t>(kt) * W_WORDS, s_tile, W_WORDS * sizeof(uint32_t));
+                                (static_cast<size_t>(kt) * p.full_nt_w1 + static_cast<size_t>(nt_h_start + nt)) * w1w;
+                            std::memcpy(d_row + static_cast<size_t>(kt) * w1w, s_tile, static_cast<size_t>(w1w) * sizeof(uint32_t));
                         }
                     }
-                    float* d_sr1 = h_w1_sr.data() + static_cast<size_t>(i) * H_local;
-                    for (int r = 0; r < H_local; ++r) d_sr1[r] = p.w1_sr[H_start + r] * UNIT_3P5;
-                    std::memcpy(h_w1_so.data() + static_cast<size_t>(i) * W1_SO_WORDS,
-                                p.w1_so + (H_start / 32), W1_SO_WORDS * sizeof(uint32_t));
+                    const size_t h_rel = static_cast<size_t>(h_meta[e].h_off - slab_h_base);
+                    float* d_sr1 = h_w1_sr.data() + h_rel;
+                    for (int r = 0; r < p.h_local; ++r) d_sr1[r] = p.w1_sr[p.h_start + r] * p.w1_unit;
+                    std::memcpy(h_w1_so.data() + (h_rel / 32), p.w1_so + (p.h_start / 32),
+                                static_cast<size_t>(p.h_local / 32) * sizeof(uint32_t));
 
-                    // W2 (down): src [full_nt_w1, nt_l, 28] -> dst [nt_l, nt_h_local, 28]
-                    uint32_t* d_w2 = h_w2_st.data() + static_cast<size_t>(i) * W2_ST_WORDS;
+                    uint32_t* d_w2 = h_w2_st.data() + static_cast<size_t>(h_meta[e].w2_stream_off - slab_w2_base);
                     for (int nt = 0; nt < nt_l; ++nt) {
-                        uint32_t* d_row = d_w2 + static_cast<size_t>(nt) * nt_h_local * W_WORDS;
+                        uint32_t* d_row = d_w2 + static_cast<size_t>(nt) * nt_h_local * w2w;
                         for (int kt = 0; kt < nt_h_local; ++kt) {
                             const uint32_t* s_tile = p.w2_st +
-                                (static_cast<size_t>(nt_h_start + kt) * nt_l + static_cast<size_t>(nt)) * W_WORDS;
-                            std::memcpy(d_row + static_cast<size_t>(kt) * W_WORDS, s_tile, W_WORDS * sizeof(uint32_t));
+                                (static_cast<size_t>(nt_h_start + kt) * nt_l + static_cast<size_t>(nt)) * w2w;
+                            std::memcpy(d_row + static_cast<size_t>(kt) * w2w, s_tile, static_cast<size_t>(w2w) * sizeof(uint32_t));
                         }
                     }
                     float* d_sr2 = h_w2_sr.data() + static_cast<size_t>(i) * L;
-                    for (int r = 0; r < L; ++r) d_sr2[r] = p.w2_sr[r] * UNIT_3P5;
-                    std::memcpy(h_w2_si.data() + static_cast<size_t>(i) * W1_SO_WORDS,
-                                p.w2_si + (H_start / 32), W1_SO_WORDS * sizeof(uint32_t));
+                    for (int r = 0; r < L; ++r) d_sr2[r] = p.w2_sr[r] * p.w2_unit;
+                    std::memcpy(h_w2_si.data() + (h_rel / 32), p.w2_si + (p.h_start / 32),
+                                static_cast<size_t>(p.h_local / 32) * sizeof(uint32_t));
                     std::memcpy(h_w2_so.data() + static_cast<size_t>(i) * W2_SO_WORDS,
                                 p.w2_so, W2_SO_WORDS * sizeof(uint32_t));
                 }
@@ -1356,12 +1733,12 @@ bool load_moe_layer_fitq2(
         }
         for (auto& th : workers) th.join();
 
-        NC_CUDA_CHECK(cudaMemcpy(moe.experts.fitq_w1_streams  + static_cast<size_t>(e0) * W1_ST_WORDS, h_w1_st.data(), static_cast<size_t>(eb) * W1_ST_WORDS * sizeof(uint32_t), cudaMemcpyHostToDevice));
-        NC_CUDA_CHECK(cudaMemcpy(moe.experts.fitq_w1_srow     + static_cast<size_t>(e0) * H_local,     h_w1_sr.data(), static_cast<size_t>(eb) * H_local * sizeof(float),        cudaMemcpyHostToDevice));
-        NC_CUDA_CHECK(cudaMemcpy(moe.experts.fitq_w1_sign_out + static_cast<size_t>(e0) * W1_SO_WORDS, h_w1_so.data(), static_cast<size_t>(eb) * W1_SO_WORDS * sizeof(uint32_t), cudaMemcpyHostToDevice));
-        NC_CUDA_CHECK(cudaMemcpy(moe.experts.fitq_w2_streams  + static_cast<size_t>(e0) * W2_ST_WORDS, h_w2_st.data(), static_cast<size_t>(eb) * W2_ST_WORDS * sizeof(uint32_t), cudaMemcpyHostToDevice));
-        NC_CUDA_CHECK(cudaMemcpy(moe.experts.fitq_w2_srow     + static_cast<size_t>(e0) * L,           h_w2_sr.data(), static_cast<size_t>(eb) * L * sizeof(float),              cudaMemcpyHostToDevice));
-        NC_CUDA_CHECK(cudaMemcpy(moe.experts.fitq_w2_sign_in  + static_cast<size_t>(e0) * W1_SO_WORDS, h_w2_si.data(), static_cast<size_t>(eb) * W1_SO_WORDS * sizeof(uint32_t), cudaMemcpyHostToDevice));
+        NC_CUDA_CHECK(cudaMemcpy(moe.experts.fitq_w1_streams  + slab_w1_base,          h_w1_st.data(), slab_w1_words * sizeof(uint32_t), cudaMemcpyHostToDevice));
+        NC_CUDA_CHECK(cudaMemcpy(moe.experts.fitq_w1_srow     + slab_h_base,           h_w1_sr.data(), slab_h * sizeof(float),           cudaMemcpyHostToDevice));
+        NC_CUDA_CHECK(cudaMemcpy(moe.experts.fitq_w1_sign_out + (slab_h_base / 32),    h_w1_so.data(), (slab_h / 32) * sizeof(uint32_t), cudaMemcpyHostToDevice));
+        NC_CUDA_CHECK(cudaMemcpy(moe.experts.fitq_w2_streams  + slab_w2_base,          h_w2_st.data(), slab_w2_words * sizeof(uint32_t), cudaMemcpyHostToDevice));
+        NC_CUDA_CHECK(cudaMemcpy(moe.experts.fitq_w2_srow     + static_cast<size_t>(e0) * L, h_w2_sr.data(), static_cast<size_t>(eb) * L * sizeof(float), cudaMemcpyHostToDevice));
+        NC_CUDA_CHECK(cudaMemcpy(moe.experts.fitq_w2_sign_in  + (slab_h_base / 32),    h_w2_si.data(), (slab_h / 32) * sizeof(uint32_t), cudaMemcpyHostToDevice));
         NC_CUDA_CHECK(cudaMemcpy(moe.experts.fitq_w2_sign_out + static_cast<size_t>(e0) * W2_SO_WORDS, h_w2_so.data(), static_cast<size_t>(eb) * W2_SO_WORDS * sizeof(uint32_t), cudaMemcpyHostToDevice));
     }
     return true;
@@ -1852,7 +2229,21 @@ bool load_nemochonk_weights(const RuntimeConfig& rt, ModelWeights& w, cudaStream
     };
 
     // 1. Embeddings, final norm, wide residual readout (replicated on all ranks)
-    w.tok_embeddings     = upload_tensor<__nv_bfloat16>(arc, w, "tok_embeddings.weight", stream);
+    if (arc.find("tok_embeddings.weight") != nullptr) {
+        w.tok_embeddings = upload_tensor<__nv_bfloat16>(arc, w, "tok_embeddings.weight", stream);
+        set_int8row_embeddings(nullptr, nullptr);
+    } else if (arc.find("tok_embeddings.weight.q") != nullptr && arc.find("tok_embeddings.weight.scales") != nullptr) {
+        w.tok_embeddings       = nullptr;
+        w.tok_embeddings_u8    = upload_tensor<uint8_t>(arc, w, "tok_embeddings.weight.q", stream);
+        w.tok_embeddings_scale = upload_tensor<uint16_t>(arc, w, "tok_embeddings.weight.scales", stream);
+        set_int8row_embeddings(w.tok_embeddings_u8, w.tok_embeddings_scale);
+        if (rank == 0) {
+            std::printf("[loader/fitq2] Loaded native int8row tok_embeddings (saves 1.375 GiB/rank).\n");
+        }
+    } else {
+        std::fprintf(stderr, "[loader] Missing tok_embeddings.weight (and tok_embeddings.weight.q)\n");
+        cleanup_staging(); return false;
+    }
     w.wide_readout_logit = upload_tensor<__nv_bfloat16>(arc, w, "wide_residual_readout.read_logit", stream);
     w.final_norm         = upload_tensor<__nv_bfloat16>(arc, w, "norm.weight", stream);
 
@@ -2186,7 +2577,8 @@ bool load_nemochonk_weights(const RuntimeConfig& rt, ModelWeights& w, cudaStream
             if (!blk.gdp.A_log || !blk.gdp.dt_bias || !blk.gdp.o_norm) { cleanup_staging(); return false; }
         } else {
             if (is_fitq2) {
-                if (!load_sparse_mqa_fitq2(arc, w, spec.mixer_sublayer_idx, mpfx, blk.smqa, staging_bf16, staging_qscale, stream)) {
+                std::string sign_pfx = "L" + std::to_string(spec.mixer_sublayer_idx) + ".in.";
+                if (!load_sparse_mqa_fitq2(arc, w, spec.mixer_sublayer_idx, mpfx, sign_pfx, blk.smqa, staging_bf16, staging_qscale, stream)) {
                     cleanup_staging(); return false;
                 }
             } else {
@@ -2242,7 +2634,8 @@ bool load_nemochonk_weights(const RuntimeConfig& rt, ModelWeights& w, cudaStream
                 }
             } else {
                 if (is_fitq2) {
-                    if (!load_moe_layer_fitq2(arc, w, ffn_lid, fpfx, true, rt, blk.moe, stream)) {
+                    std::string sign_pfx = "L" + std::to_string(ffn_lid) + ".in.";
+                    if (!load_moe_layer_fitq2(arc, w, ffn_lid, fpfx, sign_pfx, true, rt, blk.moe, staging_bf16, staging_qscale, stream)) {
                         cleanup_staging(); return false;
                     }
                 } else {
@@ -2274,17 +2667,32 @@ bool load_nemochonk_weights(const RuntimeConfig& rt, ModelWeights& w, cudaStream
         w.mtp.attn_norm  = upload_tensor<__nv_bfloat16>(arc, w, "mtp_layers.0.attention_norm.weight", stream);
         w.mtp.ffn_norm   = upload_tensor<__nv_bfloat16>(arc, w, "mtp_layers.0.ffn_norm.weight", stream);
 
-        if (!load_linear_stacked(
-                arc, w, {"mtp_linear.weight"}, {"mtp_linear.qscale_weight"},
-                D, 2 * D, rt.trunk_quant, w.mtp.mtp_linear, staging_bf16, staging_qscale, stream) ||
-            !load_sparse_mqa(arc, w, "mtp_layers.0", rt.trunk_quant, w.mtp.smqa, staging_bf16, staging_qscale, stream) ||
-            !load_moe_layer(arc, w, "mtp_layers.0", false, rt, w.mtp.moe, staging_bf16, staging_qscale, stream)) {
-            cleanup_staging(); return false;
+        const bool mtp_is_fitq2 = is_fitq2 && (arc.find("mtp_layers.0.attention.wq.weight.streams") != nullptr);
+        if (mtp_is_fitq2) {
+            if (!load_linear_stacked(
+                    arc, w, {"mtp_linear.weight"}, {"mtp_linear.qscale_weight"},
+                    D, 2 * D, WeightQuantMode::BF16, w.mtp.mtp_linear, staging_bf16, staging_qscale, stream) ||
+                !load_sparse_mqa_fitq2(arc, w, -1, "mtp_layers.0", "MTP.in.layers.0.",
+                                       w.mtp.smqa, staging_bf16, staging_qscale, stream) ||
+                !load_moe_layer_fitq2(arc, w, -1, "mtp_layers.0", "MTP.in.layers.0.", false, rt,
+                                      w.mtp.moe, staging_bf16, staging_qscale, stream)) {
+                cleanup_staging(); return false;
+            }
+            if (rank == 0) {
+                std::printf("[loader/fitq2] Loaded native FITQ2 fq6 MTP drafter (BF16 mtp_linear + fq6 SMQA/MoE).\n");
+            }
+        } else {
+            if (!load_linear_stacked(
+                    arc, w, {"mtp_linear.weight"}, {"mtp_linear.qscale_weight"},
+                    D, 2 * D, rt.trunk_quant, w.mtp.mtp_linear, staging_bf16, staging_qscale, stream) ||
+                !load_sparse_mqa(arc, w, "mtp_layers.0", rt.trunk_quant, w.mtp.smqa, staging_bf16, staging_qscale, stream) ||
+                !load_moe_layer(arc, w, "mtp_layers.0", false, rt, w.mtp.moe, staging_bf16, staging_qscale, stream)) {
+                cleanup_staging(); return false;
+            }
         }
     }
 
-    // 5. Load Pixtral Vision Encoder weights (~3.15 GiB BF16).
-    //    On TP=2/4, place Vision on rank 1 (spark2) to free ~3.15 GiB on rank 0 (spark1).
+    // 5. Load Pixtral Vision Encoder weights (~3.15 GiB BF16 or ~1.22 GiB FITQ2 fq6!).
     static const bool env_tp2_vis_r1 = []() {
         const char* e = std::getenv("NC_FITQ2_TP2_VISION_RANK1");
         return e ? (std::atoi(e) != 0) : true;
@@ -2296,45 +2704,76 @@ bool load_nemochonk_weights(const RuntimeConfig& rt, ModelWeights& w, cudaStream
         vw.cfg.text_hidden_size = D;
         vw.layers.resize(vw.cfg.num_layers);
 
+        const bool vis_is_fitq2 = is_fitq2 && (arc.find("vision_encoder.transformer.layers.0.attention.wq.weight.streams") != nullptr);
         bool vis_ok = load_linear_stacked(
             arc, w, {"vision_encoder.patch_conv.weight"}, {},
             2048, 588, WeightQuantMode::BF16, vw.patch_conv, staging_bf16, staging_qscale, stream);
         vw.ln_pre      = upload_tensor<__nv_bfloat16>(arc, w, "vision_encoder.ln_pre.weight", stream);
         vw.pre_mm_norm = upload_tensor<__nv_bfloat16>(arc, w, "pre_mm_projector_norm.weight", stream);
         vis_ok = vis_ok && vw.ln_pre && vw.pre_mm_norm;
-        vis_ok = vis_ok && load_linear_stacked(
-            arc, w, {"patch_merger.merging_layer.weight"}, {},
-            2048, 8192, WeightQuantMode::BF16, vw.patch_merger, staging_bf16, staging_qscale, stream);
-        vis_ok = vis_ok && load_linear_stacked(
-            arc, w, {"vision_language_adapter.w_in.weight"}, {},
-            D, 2048, WeightQuantMode::BF16, vw.adapter_w_in, staging_bf16, staging_qscale, stream);
-        vis_ok = vis_ok && load_linear_stacked(
-            arc, w, {"vision_language_adapter.w_out.weight"}, {},
-            D, D, WeightQuantMode::BF16, vw.adapter_w_out, staging_bf16, staging_qscale, stream);
 
-        for (int li = 0; li < vw.cfg.num_layers && vis_ok; ++li) {
-            std::string lp = "vision_encoder.transformer.layers." + std::to_string(li);
-            auto& vl = vw.layers[li];
-            vl.attn_norm = upload_tensor<__nv_bfloat16>(arc, w, lp + ".attention_norm.weight", stream);
-            vl.ffn_norm  = upload_tensor<__nv_bfloat16>(arc, w, lp + ".ffn_norm.weight", stream);
-            vis_ok = vis_ok && vl.attn_norm && vl.ffn_norm;
+        if (vis_is_fitq2) {
+            auto load_vis_lin = [&](const std::string& wname, const std::string& sname, int Nv, int Kv, LinearWeight& dst) -> bool {
+                if (arc.find(wname + ".streams") != nullptr || arc.find(wname + ".q") != nullptr) {
+                    return load_fitq2_pieces(arc, w, {{wname, "", 0, Nv, 0, Kv}}, sname, Nv, Kv, dst, stream);
+                }
+                return load_linear_stacked(arc, w, {wname}, {}, Nv, Kv, WeightQuantMode::BF16, dst, staging_bf16, staging_qscale, stream);
+            };
+            vis_ok = vis_ok && load_vis_lin("patch_merger.merging_layer.weight", "VISION.in.patch_merger.merging_layer.signs", 2048, 8192, vw.patch_merger);
+            vis_ok = vis_ok && load_vis_lin("vision_language_adapter.w_in.weight", "VISION.in.vision_language_adapter.w_in.signs", D, 2048, vw.adapter_w_in);
+            vis_ok = vis_ok && load_vis_lin("vision_language_adapter.w_out.weight", "VISION.in.vision_language_adapter.w_out.signs", D, D, vw.adapter_w_out);
+
+            for (int li = 0; li < vw.cfg.num_layers && vis_ok; ++li) {
+                std::string lp = "vision_encoder.transformer.layers." + std::to_string(li);
+                std::string vs = "VISION.in." + lp;
+                auto& vl = vw.layers[li];
+                vl.attn_norm = upload_tensor<__nv_bfloat16>(arc, w, lp + ".attention_norm.weight", stream);
+                vl.ffn_norm  = upload_tensor<__nv_bfloat16>(arc, w, lp + ".ffn_norm.weight", stream);
+                vis_ok = vis_ok && vl.attn_norm && vl.ffn_norm;
+                vis_ok = vis_ok && load_vis_lin(lp + ".attention.wq.weight", vs + ".attention.wq.signs", 2048, 2048, vl.wq);
+                vis_ok = vis_ok && load_vis_lin(lp + ".attention.wk.weight", vs + ".attention.wk.signs", 2048, 2048, vl.wk);
+                vis_ok = vis_ok && load_vis_lin(lp + ".attention.wv.weight", vs + ".attention.wv.signs", 2048, 2048, vl.wv);
+                vis_ok = vis_ok && load_vis_lin(lp + ".attention.wo.weight", vs + ".attention.wo.signs", 2048, 2048, vl.wo);
+                vis_ok = vis_ok && load_vis_lin(lp + ".feed_forward.w1.weight", vs + ".feed_forward.w1.signs", 6144, 2048, vl.w1);
+                vis_ok = vis_ok && load_vis_lin(lp + ".feed_forward.w3.weight", vs + ".feed_forward.w3.signs", 6144, 2048, vl.w3);
+                vis_ok = vis_ok && load_vis_lin(lp + ".feed_forward.w2.weight", vs + ".feed_forward.w2.signs", 2048, 6144, vl.w2);
+            }
+        } else {
             vis_ok = vis_ok && load_linear_stacked(
-                arc, w,
-                {lp + ".attention.wq.weight", lp + ".attention.wk.weight", lp + ".attention.wv.weight"},
-                {}, 6144, 2048, WeightQuantMode::BF16, vl.wqkv, staging_bf16, staging_qscale, stream);
+                arc, w, {"patch_merger.merging_layer.weight"}, {},
+                2048, 8192, WeightQuantMode::BF16, vw.patch_merger, staging_bf16, staging_qscale, stream);
             vis_ok = vis_ok && load_linear_stacked(
-                arc, w, {lp + ".attention.wo.weight"}, {},
-                2048, 2048, WeightQuantMode::BF16, vl.wo, staging_bf16, staging_qscale, stream);
+                arc, w, {"vision_language_adapter.w_in.weight"}, {},
+                D, 2048, WeightQuantMode::BF16, vw.adapter_w_in, staging_bf16, staging_qscale, stream);
             vis_ok = vis_ok && load_linear_stacked(
-                arc, w, {lp + ".feed_forward.w1.weight", lp + ".feed_forward.w3.weight"}, {},
-                12288, 2048, WeightQuantMode::BF16, vl.w13, staging_bf16, staging_qscale, stream);
-            vis_ok = vis_ok && load_linear_stacked(
-                arc, w, {lp + ".feed_forward.w2.weight"}, {},
-                2048, 6144, WeightQuantMode::BF16, vl.w2, staging_bf16, staging_qscale, stream);
+                arc, w, {"vision_language_adapter.w_out.weight"}, {},
+                D, D, WeightQuantMode::BF16, vw.adapter_w_out, staging_bf16, staging_qscale, stream);
+
+            for (int li = 0; li < vw.cfg.num_layers && vis_ok; ++li) {
+                std::string lp = "vision_encoder.transformer.layers." + std::to_string(li);
+                auto& vl = vw.layers[li];
+                vl.attn_norm = upload_tensor<__nv_bfloat16>(arc, w, lp + ".attention_norm.weight", stream);
+                vl.ffn_norm  = upload_tensor<__nv_bfloat16>(arc, w, lp + ".ffn_norm.weight", stream);
+                vis_ok = vis_ok && vl.attn_norm && vl.ffn_norm;
+                vis_ok = vis_ok && load_linear_stacked(
+                    arc, w,
+                    {lp + ".attention.wq.weight", lp + ".attention.wk.weight", lp + ".attention.wv.weight"},
+                    {}, 6144, 2048, WeightQuantMode::BF16, vl.wqkv, staging_bf16, staging_qscale, stream);
+                vis_ok = vis_ok && load_linear_stacked(
+                    arc, w, {lp + ".attention.wo.weight"}, {},
+                    2048, 2048, WeightQuantMode::BF16, vl.wo, staging_bf16, staging_qscale, stream);
+                vis_ok = vis_ok && load_linear_stacked(
+                    arc, w, {lp + ".feed_forward.w1.weight", lp + ".feed_forward.w3.weight"}, {},
+                    12288, 2048, WeightQuantMode::BF16, vl.w13, staging_bf16, staging_qscale, stream);
+                vis_ok = vis_ok && load_linear_stacked(
+                    arc, w, {lp + ".feed_forward.w2.weight"}, {},
+                    2048, 6144, WeightQuantMode::BF16, vl.w2, staging_bf16, staging_qscale, stream);
+            }
         }
         vw.loaded = vis_ok;
         if (vis_ok) {
-            std::printf("[loader] Loaded native Pixtral 30-layer Vision Encoder + PatchMerger + Adapter (text_dim=%d).\n", D);
+            std::printf("[loader] Loaded native Pixtral 30-layer Vision Encoder + PatchMerger + Adapter (%s, text_dim=%d).\n",
+                        vis_is_fitq2 ? "FITQ2 fq6, ~1.22 GiB" : "BF16, ~3.15 GiB", D);
         } else {
             std::fprintf(stderr, "[loader] Warning: failed to load Pixtral Vision Encoder weights.\n");
         }

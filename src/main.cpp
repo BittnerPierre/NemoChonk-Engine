@@ -655,6 +655,7 @@ void print_usage(const char* prog) {
         "Options:\n"
         "  --model-dir <path>      Directory containing consolidated-*.safetensors & params.json\n"
         "  --weight-overlay <path> Optional .safetensors overlay (or dir with overlay.safetensors)\n"
+        "  --device <ID>           CUDA device ordinal to bind (default: 0, or NC_CUDA_DEVICE)\n"
         "  --tp <N>                Tensor-parallel world size: 1 (default), 2, or 4\n"
         "  --rank <R>              Tensor-parallel rank in 0..tp-1 (default: 0)\n"
         "  --master <IP>           Rank-0 bootstrap master IP (default: 127.0.0.1)\n"
@@ -688,6 +689,7 @@ int main(int argc, char** argv) {
     bool run_bench = false;
     int bench_prompt_len = 2048;
 
+    if (const char* e = std::getenv("NC_CUDA_DEVICE"))    rt.cuda_device    = std::atoi(e);
     if (const char* e = std::getenv("NC_TP_WORLD"))       rt.tp_world       = std::atoi(e);
     if (const char* e = std::getenv("NC_TP_RANK"))        rt.tp_rank        = std::atoi(e);
     if (const char* e = std::getenv("NC_TP_MASTER"))      rt.tp_master      = e;
@@ -702,6 +704,7 @@ int main(int argc, char** argv) {
         };
         if (a == "--model-dir")           rt.model_dir = next_arg();
         else if (a == "--weight-overlay") rt.weight_overlay_path = next_arg();
+        else if (a == "--device")         rt.cuda_device = std::stoi(next_arg());
         else if (a == "--tp")             rt.tp_world = std::stoi(next_arg());
         else if (a == "--rank")           rt.tp_rank = std::stoi(next_arg());
         else if (a == "--master")         rt.tp_master = next_arg();

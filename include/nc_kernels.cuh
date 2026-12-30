@@ -13,6 +13,17 @@ namespace nc {
 // 1. Wide Residual + RMSNorm + Dynamic Quantization (src/kernels/wide_residual.cu)
 // ============================================================================
 
+// Register optional FITQ2 int8row embedding table (used automatically when tok_embeddings == nullptr)
+void set_int8row_embeddings(const uint8_t* u8_data, const uint16_t* f16_scales);
+
+// Pack disjoint Q [T, q_local] and KV [T, kv_dim] into interleaved [T, q_local + kv_dim]
+void launch_pack_q_kv_rows(
+    const __nv_bfloat16* q_buf,
+    const __nv_bfloat16* kv_buf,
+    __nv_bfloat16* qkv_out,
+    int T, int q_local, int kv_dim,
+    cudaStream_t stream);
+
 // Initialize 3 wide residual streams from token embeddings: streams[t, s, d] = embed[tok[t], d]
 void launch_embed_wide_init(
     const int* token_ids,
@@ -350,6 +361,20 @@ void launch_fitq_build_fq6_u8_shadow(
 void launch_fitq_expand_optc_s8(
     const LinearWeight& W,  // FITQ2 weight [N, K] (N % 128 == 0, K % 128 == 0)
     uint4* dst_optc,        // [N/128, K/64, 512] uint4 (exact N*K bytes)
+    cudaStream_t stream);
+
+// Pack row-major uint8 plain8 weights [N, K] (w_tilde = s_row * (u - 128)) directly into Option-C signed INT8!
+void launch_fitq_pack_plain8_to_optc_s8(
+    const uint8_t* src_u8,  // [N, K] uint8_t on GPU
+    uint4* dst_optc,        // [N/128, K/64, 512] uint4 (exact N*K bytes)
+    int N, int K,
+    cudaStream_t stream);
+
+// Unit-test helper: decode one 16x16 FITQ2 tile of any code 1..12 into 256 raw uint8 indices
+void launch_fitq_decode_tile_test(
+    int code,
+    const uint32_t* d_tile,
+    uint8_t* d_out256,
     cudaStream_t stream);
 
 // Round 17: Expand a K-column slice [k_off, k_off + k_slice) (both multiples of 128) into contiguous Option-C INT8!

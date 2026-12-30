@@ -3066,7 +3066,7 @@ __global__ void dsa_prefill_certify_topk_kernel_cutlass(
 // Round 9: 512-thread register-resident 3-pass radix for dense top-K (54-64 regs, 0 spills, 2 CTAs/SM!)
 //   <=4K: <8> | <=8K: <16> (-3.54 ms/8K/8L vs 256x32) | <=12K: <24> (-8.28 ms/8K/8L vs 256x48)!
 template <int MAX_ITEMS>
-__global__ void dsa_prefill_dense_radix_512_k(
+__global__ void dsa_prefill_dense_radix_512_k_cutlass(
     const float* __restrict__ dense_scores,
     int dense_stride,
     int32_t* __restrict__ topk_indices,
@@ -3236,7 +3236,7 @@ __global__ void dsa_prefill_dense_radix_512_k(
 
 // Round 9: 512-thread register-resident certified top-K consumer on existing DsaCand[512][12288]!
 //   54 regs, 0 spills, 0 stack, 2 CTAs/SM -> 83.2 us vs 144.1 us legacy (-7.79 ms/8K/8L @ gt=5120, -10.31 ms @ 3584)!
-__global__ void dsa_prefill_certify_reg_512_k(
+__global__ void dsa_prefill_certify_reg_512_k_cutlass(
     const DsaCand* __restrict__ cand_buf,
     const uint32_t* __restrict__ eq_keys,
     const uint32_t* __restrict__ gt_cnt,
@@ -4244,7 +4244,7 @@ __global__ void dsa_indexer_score_lanes_dev_wide_kernel_cutlass(
 // Loads ALL R=1..8 query rows x 8 heads ONCE into s_Q[64][128] (8 KiB XOR-swizzled),
 // streams BK=32 keys ONCE from IndexPage via double-buffered cp.async.cg.L2::256,
 // computes 2 rows x 8 heads per mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32!
-__global__ void __launch_bounds__(128, 2) dsa_indexer_score_lanes_dev_wide_h8_kernel(
+__global__ void __launch_bounds__(128, 2) dsa_indexer_score_lanes_dev_wide_h8_kernel_cutlass(
     const uint8_t* __restrict__ q_fp8,
     const float* __restrict__ weights,
     const SmqaLaneBatch* __restrict__ d_batch,
@@ -7087,13 +7087,13 @@ void launch_dsa_indexer_score_topk_prefill(
             const bool use_dsa_r9_fast = (g_dsa_r9_fast_ovr >= 0) ? (g_dsa_r9_fast_ovr != 0) : true;
             if (use_dsa_r9_fast) {
                 if (max_valid <= 4096) {
-                    dsa_prefill_dense_radix_512_k<8><<<tb, 512, 0, stream>>>(
+                    dsa_prefill_dense_radix_512_k_cutlass<8><<<tb, 512, 0, stream>>>(
                         dense_scores, dense_stride, topk_sub, tb, sp, topk);
                 } else if (max_valid <= 8192) {
-                    dsa_prefill_dense_radix_512_k<16><<<tb, 512, 0, stream>>>(
+                    dsa_prefill_dense_radix_512_k_cutlass<16><<<tb, 512, 0, stream>>>(
                         dense_scores, dense_stride, topk_sub, tb, sp, topk);
                 } else {
-                    dsa_prefill_dense_radix_512_k<24><<<tb, 512, 0, stream>>>(
+                    dsa_prefill_dense_radix_512_k_cutlass<24><<<tb, 512, 0, stream>>>(
                         dense_scores, dense_stride, topk_sub, tb, sp, topk);
                 }
             } else if (max_valid <= 4096) {
@@ -7190,7 +7190,7 @@ void launch_dsa_indexer_score_topk_prefill(
         // Stage C: Certified Compact Top-2048 + Zero-Sync Exact Repair
         const bool use_cert_r9 = (g_dsa_r9_fast_ovr >= 0) ? (g_dsa_r9_fast_ovr != 0) : true;
         if (use_cert_r9) {
-            dsa_prefill_certify_reg_512_k<<<tb, 512, 0, stream>>>(
+            dsa_prefill_certify_reg_512_k_cutlass<<<tb, 512, 0, stream>>>(
                 g_dsa_pf.cand_buf, g_dsa_pf.eq_keys, g_dsa_pf.gt_cnt, g_dsa_pf.eq_cnt,
                 topk_sub, g_dsa_pf.repair_ids, g_dsa_pf.repair_cnt, tb, sp, topk);
         } else {
@@ -7693,7 +7693,7 @@ void launch_dsa_indexer_score_topk_lanes_dev(
             if (ctas_per_lane < 16) ctas_per_lane = 16;
             if (ctas_per_lane > 96) ctas_per_lane = 96;
             dim3 h8_grid(ctas_per_lane, num_lanes);
-            dsa_indexer_score_lanes_dev_wide_h8_kernel<<<h8_grid, 128, 0, stream>>>(
+            dsa_indexer_score_lanes_dev_wide_h8_kernel_cutlass<<<h8_grid, 128, 0, stream>>>(
                 q_fp8, weights, d_batch, cache_layer_idx, score_scratch, topk);
         } else {
             dsa_indexer_score_lanes_dev_kernel_cutlass<8><<<score_grid, WARPS * 32, 0, stream>>>(
@@ -7948,7 +7948,7 @@ int launch_test_r9_dsa_radix_parity(cudaStream_t stream) {
     NC_CUDA_CHECK(cudaStreamSynchronize(stream));
     uint32_t rc0 = 0; NC_CUDA_CHECK(cudaMemcpy(&rc0, drcnt, 4, cudaMemcpyDeviceToHost));
     NC_CUDA_CHECK(cudaMemsetAsync(drcnt, 0, 4, stream));
-    dsa_prefill_certify_reg_512_k<<<6, 512, 0, stream>>>(dcand, deqk, dgt, deq, dtk1, drids, drcnt, 6, 16000, TOPK);
+    dsa_prefill_certify_reg_512_k_cutlass<<<6, 512, 0, stream>>>(dcand, deqk, dgt, deq, dtk1, drids, drcnt, 6, 16000, TOPK);
     NC_CUDA_CHECK(cudaStreamSynchronize(stream));
     uint32_t rc1 = 0; NC_CUDA_CHECK(cudaMemcpy(&rc1, drcnt, 4, cudaMemcpyDeviceToHost));
     if (rc0 != 1 || rc1 != 1) ++diffs;

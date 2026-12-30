@@ -10912,6 +10912,16 @@ bool NemoChonkEngine::encode_vision_image(const ImageInput& img, __nv_bfloat16* 
         std::fprintf(stderr, "[engine] Remote VISION_ENCODE send failed (%dx%d).\n", img.height, img.width);
         return false;
     }
+    int32_t status = -1;
+    if (!tp_.recv_from_worker(1, &status, sizeof(status))) {
+        std::fprintf(stderr, "[engine] Remote VISION_ENCODE status recv failed (%dx%d).\n", img.height, img.width);
+        return false;
+    }
+    if (status != 0) {
+        std::fprintf(stderr, "[engine] Remote VISION_ENCODE failed on rank 1 (status=%d, %dx%d).\n",
+                     status, img.height, img.width);
+        return false;
+    }
     std::vector<__nv_bfloat16> h_emb(static_cast<size_t>(n_m) * weights_.cfg.dim);
     if (!tp_.recv_from_worker(1, h_emb.data(), emb_bytes)) {
         std::fprintf(stderr, "[engine] Remote VISION_ENCODE recv failed (%zu B).\n", emb_bytes);
@@ -10963,10 +10973,14 @@ GenerationStats NemoChonkEngine::generate(
             for (const auto& img : images) {
                 int n_m = ((img.height / vc.patch_size) / vc.spatial_merge_size) *
                           ((img.width  / vc.patch_size) / vc.spatial_merge_size);
-                encode_vision_image(
-                    img,
-                    d_all_img_embeds + static_cast<size_t>(offset) * weights_.cfg.dim,
-                    main_stream_);
+                if (!encode_vision_image(
+                        img,
+                        d_all_img_embeds + static_cast<size_t>(offset) * weights_.cfg.dim,
+                        main_stream_)) {
+                    cudaFree(d_all_img_embeds);
+                    stats.error = "vision encoding failed";
+                    return stats;
+                }
                 offset += n_m;
             }
             std::vector<int> h_img_idx(prompt_ids.size(), -1);
@@ -13113,6 +13127,12 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                     bool img_done = remote_vision_
                         ? encode_vision_image(img, dst, main_stream_)
                         : step_pixtral_vision_encode(lt_handle_, *weights_.vision, img, dst, vis_cursor.cur, main_stream_);
+                    if (remote_vision_ && !img_done) {
+                        const int failed_slot = vis_cursor.slot_id;
+                        sess.stats.error = "vision encoding failed";
+                        finish_session(failed_slot);
+                        break;
+                    }
                     if (img_done) {
                         vis_cursor.embed_offset += n_m;
                         vis_cursor.img_list_pos++;
@@ -16471,21 +16491,30 @@ void NemoChonkEngine::run_tp_worker_loop() {
                 }
                 const size_t emb_elems = static_cast<size_t>(std::max(0, n_m)) * cfg.dim;
                 const size_t emb_bytes = emb_elems * sizeof(__nv_bfloat16);
-                std::vector<__nv_bfloat16> h_emb(emb_elems);
+                std::vector<__nv_bfloat16> h_emb;
+                int32_t status = -1;
                 if (weights_.vision && weights_.vision->loaded && n_m > 0) {
                     __nv_bfloat16* d_emb = scratch_.vision_embed_slab;
                     bool owns_tmp = false;
+                    cudaError_t alloc_err = cudaSuccess;
                     if (d_emb == nullptr || n_m > scratch_.vision_embed_cap) {
-                        NC_CUDA_CHECK(cudaMalloc(&d_emb, emb_bytes));
-                        owns_tmp = true;
+                        alloc_err = cudaMalloc(&d_emb, emb_bytes);
+                        owns_tmp = (alloc_err == cudaSuccess);
                     }
-                    run_pixtral_vision_encode(lt_handle_, *weights_.vision, img, d_emb, main_stream_);
-                    NC_CUDA_CHECK(cudaMemcpyAsync(h_emb.data(), d_emb, emb_bytes, cudaMemcpyDeviceToHost, main_stream_));
-                    NC_CUDA_CHECK(cudaStreamSynchronize(main_stream_));
-                    if (owns_tmp) cudaFree(d_emb);
+                    if (alloc_err == cudaSuccess && d_emb != nullptr) {
+                        h_emb.resize(emb_elems);
+                        run_pixtral_vision_encode(lt_handle_, *weights_.vision, img, d_emb, main_stream_);
+                        cudaError_t copy_err = cudaMemcpyAsync(h_emb.data(), d_emb, emb_bytes, cudaMemcpyDeviceToHost, main_stream_);
+                        cudaError_t sync_err = (copy_err == cudaSuccess) ? cudaStreamSynchronize(main_stream_) : copy_err;
+                        if (owns_tmp) cudaFree(d_emb);
+                        if (sync_err == cudaSuccess) status = 0;
+                    }
                 }
-                if (tp_.rank() == 1 && emb_bytes > 0) {
-                    tp_.send_to_master(h_emb.data(), emb_bytes);
+                if (tp_.rank() == 1) {
+                    tp_.send_to_master(&status, sizeof(status));
+                    if (status == 0 && emb_bytes > 0) {
+                        tp_.send_to_master(h_emb.data(), emb_bytes);
+                    }
                 }
                 break;
             }

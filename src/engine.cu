@@ -2717,9 +2717,9 @@ void NemoChonkEngine::run_routed_moe_pre_ar_sharded_post(
     } else {
         const __nv_bfloat16* down_ptr = static_cast<const __nv_bfloat16*>(moe.routed_down_proj.data) +
                                         static_cast<size_t>(rank) * static_cast<size_t>(L_local) * D;
-        if (env_v5_fuse_moe_pre && D == 5632 && T >= 1 && T <= 8 &&
+        if (env_v5_fuse_moe_pre && D == 5632 && T >= 1 && T <= 16 &&
             moe.routed_down_proj.mode == WeightQuantMode::BF16) {
-            // Round 5 Decode Roofline: Single 512-CTA fused dual K-cooperative GEMV (eliminates 36 launches & wave tails!)
+            // Wave 0 D5: Extended to T<=16 (uses exact <4,16> K-coop matching unfused gate+down, 0-ULP).
             launch_linear_bf16_dual_kcoop(
                 shortcut_normed, gate_ptr, scratch_.moe_router_logits, E_local,
                 down_ptr, scratch_.moe_latent_in, L_local, T, D, stream);
@@ -2764,7 +2764,8 @@ void NemoChonkEngine::run_routed_moe_pre_ar_sharded_finish(
     }();
     const bool use_flat = env_rdma_moe_unpack_flat && (world == 2 || world == 4) &&
                           (T >= env_rdma_moe_unpack_flat_min_t) &&
-                          (moe.routed_up_proj.mode == WeightQuantMode::FITQ2);
+                          (moe.experts.is_fitq2 ||
+                           moe.routed_up_proj.mode == WeightQuantMode::FITQ2);
 
     launch_rdma_wait_unpack_moe_proj(tp_.rdma_dev(), scratch_.moe_latent_in, scratch_.moe_router_logits,
                                      T, L_local, E_local, stream, use_flat);
@@ -7826,7 +7827,8 @@ void NemoChonkEngine::emit_trunk_dev_kernels_flash_tp(
         get_fitq_a8_buffers(main_stream_, main_a8_q, main_a8_sc, main_a8_sum, main_a8_sum2);
     }
 
-    // Round 17: Band-interleaved L2 weight prefetch plans executed by extra CTAs during decode AllReduce waits!
+    // Round 17 + Wave 0 D4: Band-interleaved L2 weight prefetch plans executed by extra CTAs during decode AllReduce waits!
+    // Supports packed FITQ2 (N/16 bands), PLAIN8 optc shadow (N/128 bands), and BF16 (N row bands) + BF16 row-sharding.
     const int pf_ctas = use_ar_v2 ? pf_plan_ctas_ : 0;
     auto pf_add = [](RdmaPfPlan& pl, const LinearWeight& W) {
         const void* wptr = (W.data != nullptr) ? W.data : static_cast<const void*>(W.fitq_optc_shadow);
@@ -7834,7 +7836,11 @@ void NemoChonkEngine::emit_trunk_dev_kernels_flash_tp(
         RdmaPfSegment& sg = pl.seg[pl.n_seg];
         sg.ptr = static_cast<const uint8_t*>(wptr);
         const size_t bytes = W.data_bytes();
-        const int bands = (W.mode == WeightQuantMode::FITQ2 && W.data != nullptr) ? (W.N >> 4) : 1;
+        const int bands = (W.mode == WeightQuantMode::FITQ2 && W.data != nullptr)
+            ? (W.N >> 4)
+            : ((W.mode == WeightQuantMode::FITQ2 && W.fitq_optc_shadow != nullptr)
+                ? (W.N >> 7)
+                : ((W.mode == WeightQuantMode::BF16) ? W.N : 1));
         if (bands <= 0 || (bytes / bands) % 128 != 0 || (reinterpret_cast<uintptr_t>(sg.ptr) & 127u) != 0) {
             sg.bands = 1; sg.band_lines = static_cast<uint32_t>(bytes >> 7);
         } else {
@@ -7843,8 +7849,17 @@ void NemoChonkEngine::emit_trunk_dev_kernels_flash_tp(
         ++pl.n_seg;
     };
     auto pf_add_shard = [&](RdmaPfPlan& pl, const LinearWeight& W, bool sharded) {
-        if (sharded && W.mode == WeightQuantMode::FITQ2) pf_add(pl, slice_fitq_linear_rows(W, tp_.rank() * (W.N / tp), W.N / tp));
-        else pf_add(pl, W);
+        if (sharded && W.mode == WeightQuantMode::FITQ2) {
+            pf_add(pl, slice_fitq_linear_rows(W, tp_.rank() * (W.N / tp), W.N / tp));
+        } else if (sharded && W.mode == WeightQuantMode::BF16 && W.data != nullptr) {
+            LinearWeight sub = W;
+            sub.N = W.N / tp;
+            sub.data = static_cast<__nv_bfloat16*>(W.data) +
+                       static_cast<size_t>(tp_.rank()) * static_cast<size_t>(sub.N) * static_cast<size_t>(W.K);
+            pf_add(pl, sub);
+        } else {
+            pf_add(pl, W);
+        }
     };
     auto pf_new = [&]() { RdmaPfPlan pl{}; pl.ctas = pf_ctas; pl.max_lines = pf_plan_kib_ << 3; return pl; };
 

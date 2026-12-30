@@ -2362,41 +2362,104 @@ __global__ void fitq_a8_imma_decode_n128_optc_kernel_cutlass(
     const int kb_beg = (n_kb * sk) / split_k;
     const int kb_end = (n_kb * (sk + 1)) / split_k;
 
-    for (int kb = kb_beg; kb < kb_end; ++kb) {
-        int32_t d0[NM], d1[NM], d2[NM], d3[NM];
-        #pragma unroll
-        for (int nm = 0; nm < NM; ++nm) d0[nm] = d1[nm] = d2[nm] = d3[nm] = 0;
+    auto load_w_kk = [&](int kb_i, int kk_i) -> uint4 {
+        const uint4* wp = w_blk_base + (static_cast<int64_t>(kb_i) << 10)
+                        + ((kk_i >> 1) << 9) + ((kk_i & 1) ? tid_dk1 : tid_dk0);
+        uint4 wv;
+        asm volatile("ld.global.cs.v4.u32 {%0,%1,%2,%3}, [%4];"
+                     : "=r"(wv.x), "=r"(wv.y), "=r"(wv.z), "=r"(wv.w) : "l"(wp));
+        return wv;
+    };
 
-        const uint4* w_kb = w_blk_base + (static_cast<int64_t>(kb) << 10);
-        #pragma unroll
-        for (int kk = 0; kk < 4; ++kk) {
-            const uint4* wp = w_kb + ((kk >> 1) << 9) + ((kk & 1) ? tid_dk1 : tid_dk0);
-            uint4 wv;
-            asm volatile("ld.global.cs.v4.u32 {%0,%1,%2,%3}, [%4];"
-                         : "=r"(wv.x), "=r"(wv.y), "=r"(wv.z), "=r"(wv.w) : "l"(wp));
-            const int q_off = (kb << 5) + (kk << 3) + c;
+    if (kb_beg < kb_end) {
+        if constexpr (NM <= 3) {
+            // Wave 0 D1: Rolling 4-slot uint4 load pipeline across K128 blocks (4x in-flight DRAM loads/warp, 0-ULP).
+            uint4 w_ring[4];
             #pragma unroll
-            for (int nm = 0; nm < NM; ++nm) {
-                int m_tok = (nm << 3) + g;
-                uint32_t b0 = 0u, b1 = 0u;
-                if (m_tok < M) {
-                    const uint32_t* ap = A_q + static_cast<int64_t>(m_tok) * k_q_stride + q_off;
-                    b0 = ld_ca_u32(ap);
-                    b1 = ld_ca_u32(ap + 4);
+            for (int kk = 0; kk < 4; ++kk) w_ring[kk] = load_w_kk(kb_beg, kk);
+
+            for (int kb = kb_beg; kb < kb_end; ++kb) {
+                int32_t d0[NM], d1[NM], d2[NM], d3[NM];
+                #pragma unroll
+                for (int nm = 0; nm < NM; ++nm) d0[nm] = d1[nm] = d2[nm] = d3[nm] = 0;
+
+                const int kb_nxt = kb + 1;
+                const bool has_nxt = (kb_nxt < kb_end);
+                #pragma unroll
+                for (int kk = 0; kk < 4; ++kk) {
+                    const uint4 wv = w_ring[kk];
+                    if (has_nxt) w_ring[kk] = load_w_kk(kb_nxt, kk);
+                    const int q_off = (kb << 5) + (kk << 3) + c;
+                    #pragma unroll
+                    for (int nm = 0; nm < NM; ++nm) {
+                        int m_tok = (nm << 3) + g;
+                        uint32_t b0 = 0u, b1 = 0u;
+                        if (m_tok < M) {
+                            const uint32_t* ap = A_q + static_cast<int64_t>(m_tok) * k_q_stride + q_off;
+                            b0 = ld_ca_u32(ap);
+                            b1 = ld_ca_u32(ap + 4);
+                        }
+                        mma_m16n8k32_s8(d0[nm], d1[nm], d2[nm], d3[nm], wv.x, wv.y, wv.z, wv.w, b0, b1);
+                    }
                 }
-                mma_m16n8k32_s8(d0[nm], d1[nm], d2[nm], d3[nm], wv.x, wv.y, wv.z, wv.w, b0, b1);
+                #pragma unroll
+                for (int nm = 0; nm < NM; ++nm) {
+                    int m0 = (nm << 3) + (c << 1);
+                    int m1 = m0 + 1;
+                    float sc0 = (m0 < M) ? A_scale[static_cast<int64_t>(m0) * n_kb + kb] : 0.0f;
+                    float sc1 = (m1 < M) ? A_scale[static_cast<int64_t>(m1) * n_kb + kb] : 0.0f;
+                    acc0[nm] = fmaf(static_cast<float>(d0[nm]), sc0, acc0[nm]);
+                    acc1[nm] = fmaf(static_cast<float>(d1[nm]), sc1, acc1[nm]);
+                    acc2[nm] = fmaf(static_cast<float>(d2[nm]), sc0, acc2[nm]);
+                    acc3[nm] = fmaf(static_cast<float>(d3[nm]), sc1, acc3[nm]);
+                }
             }
-        }
-        #pragma unroll
-        for (int nm = 0; nm < NM; ++nm) {
-            int m0 = (nm << 3) + (c << 1);
-            int m1 = m0 + 1;
-            float sc0 = (m0 < M) ? A_scale[static_cast<int64_t>(m0) * n_kb + kb] : 0.0f;
-            float sc1 = (m1 < M) ? A_scale[static_cast<int64_t>(m1) * n_kb + kb] : 0.0f;
-            acc0[nm] = fmaf(static_cast<float>(d0[nm]), sc0, acc0[nm]);
-            acc1[nm] = fmaf(static_cast<float>(d1[nm]), sc1, acc1[nm]);
-            acc2[nm] = fmaf(static_cast<float>(d2[nm]), sc0, acc2[nm]);
-            acc3[nm] = fmaf(static_cast<float>(d3[nm]), sc1, acc3[nm]);
+        } else {
+            // NM==4: 2-slot rolling load pipeline (keeps <=128 regs, 0 spills, 2x in-flight loads/warp, 0-ULP).
+            uint4 w_p0 = load_w_kk(kb_beg, 0);
+            uint4 w_p1 = load_w_kk(kb_beg, 1);
+            for (int kb = kb_beg; kb < kb_end; ++kb) {
+                int32_t d0[NM], d1[NM], d2[NM], d3[NM];
+                #pragma unroll
+                for (int nm = 0; nm < NM; ++nm) d0[nm] = d1[nm] = d2[nm] = d3[nm] = 0;
+
+                const int kb_nxt = kb + 1;
+                const bool has_nxt = (kb_nxt < kb_end);
+                #pragma unroll
+                for (int kk = 0; kk < 4; ++kk) {
+                    const uint4 wv = (kk & 1) ? w_p1 : w_p0;
+                    if (kk < 2) {
+                        uint4 wn = load_w_kk(kb, kk + 2);
+                        if (kk & 1) w_p1 = wn; else w_p0 = wn;
+                    } else if (has_nxt) {
+                        uint4 wn = load_w_kk(kb_nxt, kk - 2);
+                        if (kk & 1) w_p1 = wn; else w_p0 = wn;
+                    }
+                    const int q_off = (kb << 5) + (kk << 3) + c;
+                    #pragma unroll
+                    for (int nm = 0; nm < NM; ++nm) {
+                        int m_tok = (nm << 3) + g;
+                        uint32_t b0 = 0u, b1 = 0u;
+                        if (m_tok < M) {
+                            const uint32_t* ap = A_q + static_cast<int64_t>(m_tok) * k_q_stride + q_off;
+                            b0 = ld_ca_u32(ap);
+                            b1 = ld_ca_u32(ap + 4);
+                        }
+                        mma_m16n8k32_s8(d0[nm], d1[nm], d2[nm], d3[nm], wv.x, wv.y, wv.z, wv.w, b0, b1);
+                    }
+                }
+                #pragma unroll
+                for (int nm = 0; nm < NM; ++nm) {
+                    int m0 = (nm << 3) + (c << 1);
+                    int m1 = m0 + 1;
+                    float sc0 = (m0 < M) ? A_scale[static_cast<int64_t>(m0) * n_kb + kb] : 0.0f;
+                    float sc1 = (m1 < M) ? A_scale[static_cast<int64_t>(m1) * n_kb + kb] : 0.0f;
+                    acc0[nm] = fmaf(static_cast<float>(d0[nm]), sc0, acc0[nm]);
+                    acc1[nm] = fmaf(static_cast<float>(d1[nm]), sc1, acc1[nm]);
+                    acc2[nm] = fmaf(static_cast<float>(d2[nm]), sc0, acc2[nm]);
+                    acc3[nm] = fmaf(static_cast<float>(d3[nm]), sc1, acc3[nm]);
+                }
+            }
         }
     }
 
@@ -2525,41 +2588,104 @@ __global__ void fitq_a8_imma_decode_n128_relu2_a8_optc_kernel_cutlass(
     const int kb_beg = (n_kb * sk) / split_k;
     const int kb_end = (n_kb * (sk + 1)) / split_k;
 
-    for (int kb = kb_beg; kb < kb_end; ++kb) {
-        int32_t d0[NM], d1[NM], d2[NM], d3[NM];
-        #pragma unroll
-        for (int nm = 0; nm < NM; ++nm) d0[nm] = d1[nm] = d2[nm] = d3[nm] = 0;
+    auto load_w_kk = [&](int kb_i, int kk_i) -> uint4 {
+        const uint4* wp = w_blk_base + (static_cast<int64_t>(kb_i) << 10)
+                        + ((kk_i >> 1) << 9) + ((kk_i & 1) ? tid_dk1 : tid_dk0);
+        uint4 wv;
+        asm volatile("ld.global.cs.v4.u32 {%0,%1,%2,%3}, [%4];"
+                     : "=r"(wv.x), "=r"(wv.y), "=r"(wv.z), "=r"(wv.w) : "l"(wp));
+        return wv;
+    };
 
-        const uint4* w_kb = w_blk_base + (static_cast<int64_t>(kb) << 10);
-        #pragma unroll
-        for (int kk = 0; kk < 4; ++kk) {
-            const uint4* wp = w_kb + ((kk >> 1) << 9) + ((kk & 1) ? tid_dk1 : tid_dk0);
-            uint4 wv;
-            asm volatile("ld.global.cs.v4.u32 {%0,%1,%2,%3}, [%4];"
-                         : "=r"(wv.x), "=r"(wv.y), "=r"(wv.z), "=r"(wv.w) : "l"(wp));
-            const int q_off = (kb << 5) + (kk << 3) + c;
+    if (kb_beg < kb_end) {
+        if constexpr (NM <= 3) {
+            // Wave 0 D1: Rolling 4-slot uint4 load pipeline across K128 blocks (4x in-flight DRAM loads/warp, 0-ULP).
+            uint4 w_ring[4];
             #pragma unroll
-            for (int nm = 0; nm < NM; ++nm) {
-                int m_tok = (nm << 3) + g;
-                uint32_t b0 = 0u, b1 = 0u;
-                if (m_tok < M) {
-                    const uint32_t* ap = A_q + static_cast<int64_t>(m_tok) * k_q_stride + q_off;
-                    b0 = ld_ca_u32(ap);
-                    b1 = ld_ca_u32(ap + 4);
+            for (int kk = 0; kk < 4; ++kk) w_ring[kk] = load_w_kk(kb_beg, kk);
+
+            for (int kb = kb_beg; kb < kb_end; ++kb) {
+                int32_t d0[NM], d1[NM], d2[NM], d3[NM];
+                #pragma unroll
+                for (int nm = 0; nm < NM; ++nm) d0[nm] = d1[nm] = d2[nm] = d3[nm] = 0;
+
+                const int kb_nxt = kb + 1;
+                const bool has_nxt = (kb_nxt < kb_end);
+                #pragma unroll
+                for (int kk = 0; kk < 4; ++kk) {
+                    const uint4 wv = w_ring[kk];
+                    if (has_nxt) w_ring[kk] = load_w_kk(kb_nxt, kk);
+                    const int q_off = (kb << 5) + (kk << 3) + c;
+                    #pragma unroll
+                    for (int nm = 0; nm < NM; ++nm) {
+                        int m_tok = (nm << 3) + g;
+                        uint32_t b0 = 0u, b1 = 0u;
+                        if (m_tok < M) {
+                            const uint32_t* ap = A_q + static_cast<int64_t>(m_tok) * k_q_stride + q_off;
+                            b0 = ld_ca_u32(ap);
+                            b1 = ld_ca_u32(ap + 4);
+                        }
+                        mma_m16n8k32_s8(d0[nm], d1[nm], d2[nm], d3[nm], wv.x, wv.y, wv.z, wv.w, b0, b1);
+                    }
                 }
-                mma_m16n8k32_s8(d0[nm], d1[nm], d2[nm], d3[nm], wv.x, wv.y, wv.z, wv.w, b0, b1);
+                #pragma unroll
+                for (int nm = 0; nm < NM; ++nm) {
+                    int m0 = (nm << 3) + (c << 1);
+                    int m1 = m0 + 1;
+                    float sc0 = (m0 < M) ? A_scale[static_cast<int64_t>(m0) * n_kb + kb] : 0.0f;
+                    float sc1 = (m1 < M) ? A_scale[static_cast<int64_t>(m1) * n_kb + kb] : 0.0f;
+                    acc0[nm] = fmaf(static_cast<float>(d0[nm]), sc0, acc0[nm]);
+                    acc1[nm] = fmaf(static_cast<float>(d1[nm]), sc1, acc1[nm]);
+                    acc2[nm] = fmaf(static_cast<float>(d2[nm]), sc0, acc2[nm]);
+                    acc3[nm] = fmaf(static_cast<float>(d3[nm]), sc1, acc3[nm]);
+                }
             }
-        }
-        #pragma unroll
-        for (int nm = 0; nm < NM; ++nm) {
-            int m0 = (nm << 3) + (c << 1);
-            int m1 = m0 + 1;
-            float sc0 = (m0 < M) ? A_scale[static_cast<int64_t>(m0) * n_kb + kb] : 0.0f;
-            float sc1 = (m1 < M) ? A_scale[static_cast<int64_t>(m1) * n_kb + kb] : 0.0f;
-            acc0[nm] = fmaf(static_cast<float>(d0[nm]), sc0, acc0[nm]);
-            acc1[nm] = fmaf(static_cast<float>(d1[nm]), sc1, acc1[nm]);
-            acc2[nm] = fmaf(static_cast<float>(d2[nm]), sc0, acc2[nm]);
-            acc3[nm] = fmaf(static_cast<float>(d3[nm]), sc1, acc3[nm]);
+        } else {
+            // NM==4: 2-slot rolling load pipeline (keeps <=128 regs, 0 spills, 2x in-flight loads/warp, 0-ULP).
+            uint4 w_p0 = load_w_kk(kb_beg, 0);
+            uint4 w_p1 = load_w_kk(kb_beg, 1);
+            for (int kb = kb_beg; kb < kb_end; ++kb) {
+                int32_t d0[NM], d1[NM], d2[NM], d3[NM];
+                #pragma unroll
+                for (int nm = 0; nm < NM; ++nm) d0[nm] = d1[nm] = d2[nm] = d3[nm] = 0;
+
+                const int kb_nxt = kb + 1;
+                const bool has_nxt = (kb_nxt < kb_end);
+                #pragma unroll
+                for (int kk = 0; kk < 4; ++kk) {
+                    const uint4 wv = (kk & 1) ? w_p1 : w_p0;
+                    if (kk < 2) {
+                        uint4 wn = load_w_kk(kb, kk + 2);
+                        if (kk & 1) w_p1 = wn; else w_p0 = wn;
+                    } else if (has_nxt) {
+                        uint4 wn = load_w_kk(kb_nxt, kk - 2);
+                        if (kk & 1) w_p1 = wn; else w_p0 = wn;
+                    }
+                    const int q_off = (kb << 5) + (kk << 3) + c;
+                    #pragma unroll
+                    for (int nm = 0; nm < NM; ++nm) {
+                        int m_tok = (nm << 3) + g;
+                        uint32_t b0 = 0u, b1 = 0u;
+                        if (m_tok < M) {
+                            const uint32_t* ap = A_q + static_cast<int64_t>(m_tok) * k_q_stride + q_off;
+                            b0 = ld_ca_u32(ap);
+                            b1 = ld_ca_u32(ap + 4);
+                        }
+                        mma_m16n8k32_s8(d0[nm], d1[nm], d2[nm], d3[nm], wv.x, wv.y, wv.z, wv.w, b0, b1);
+                    }
+                }
+                #pragma unroll
+                for (int nm = 0; nm < NM; ++nm) {
+                    int m0 = (nm << 3) + (c << 1);
+                    int m1 = m0 + 1;
+                    float sc0 = (m0 < M) ? A_scale[static_cast<int64_t>(m0) * n_kb + kb] : 0.0f;
+                    float sc1 = (m1 < M) ? A_scale[static_cast<int64_t>(m1) * n_kb + kb] : 0.0f;
+                    acc0[nm] = fmaf(static_cast<float>(d0[nm]), sc0, acc0[nm]);
+                    acc1[nm] = fmaf(static_cast<float>(d1[nm]), sc1, acc1[nm]);
+                    acc2[nm] = fmaf(static_cast<float>(d2[nm]), sc0, acc2[nm]);
+                    acc3[nm] = fmaf(static_cast<float>(d3[nm]), sc1, acc3[nm]);
+                }
+            }
         }
     }
 

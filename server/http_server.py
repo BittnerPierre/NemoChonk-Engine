@@ -1046,6 +1046,7 @@ def make_handler(
                 tools = [tool for tool in tools if tool["function"]["name"] == selected]
 
             tmp_img_paths: list[str] = []
+            leases: list[Any] = []
             sse_open = False
             shm_slots: list[int] = []
             shm_gens: list[int] = []
@@ -1055,7 +1056,12 @@ def make_handler(
                 if suffix:
                     prompt_ids = list(prompt_ids) + suffix
                 img_descs: list[dict[str, Any]] = []
-                if images:
+                if images and os.environ.get("NC_PRIVATE_VISION_SPOOL") == "1":
+                    import vision_spool
+                    for h, w, raw in images:
+                        path = vision_spool.stage(raw, leases)
+                        img_descs.append({"height": h, "width": w, "path": path})
+                elif images:
                     shm_pub = shm_ring.publish_images(images) if shm_ring is not None else None
                     if shm_pub is not None:
                         img_descs, shm_slots, shm_gens = shm_pub
@@ -1494,6 +1500,8 @@ def make_handler(
             finally:
                 if shm_slots and shm_ring is not None:
                     shm_ring.abort(shm_slots, shm_gens)
+                if leases:
+                    vision_spool.release(leases)
                 for p in tmp_img_paths:
                     try:
                         os.unlink(p)
@@ -1539,6 +1547,7 @@ def make_handler(
                     return
 
             tmp_img_paths: list[str] = []
+            leases: list[Any] = []
             sse_open = False
             shm_slots: list[int] = []
             shm_gens: list[int] = []
@@ -1547,7 +1556,12 @@ def make_handler(
                 if suffix:
                     prompt_ids = list(prompt_ids) + suffix
                 img_descs: list[dict[str, Any]] = []
-                if images:
+                if images and os.environ.get("NC_PRIVATE_VISION_SPOOL") == "1":
+                    import vision_spool
+                    for h, w, raw in images:
+                        path = vision_spool.stage(raw, leases)
+                        img_descs.append({"height": h, "width": w, "path": path})
+                elif images:
                     shm_pub = shm_ring.publish_images(images) if shm_ring is not None else None
                     if shm_pub is not None:
                         img_descs, shm_slots, shm_gens = shm_pub
@@ -2031,6 +2045,8 @@ def make_handler(
             finally:
                 if shm_slots and shm_ring is not None:
                     shm_ring.abort(shm_slots, shm_gens)
+                if leases:
+                    vision_spool.release(leases)
                 for p in tmp_img_paths:
                     try:
                         os.unlink(p)

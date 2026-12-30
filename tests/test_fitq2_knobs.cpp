@@ -65,11 +65,13 @@ int main() {
 
     // Node priority policy.
     expect_str("node default world4 on", nc::parse_graph_node_prio_env(nullptr, 4), true);
-    expect_str("node default world2 off", nc::parse_graph_node_prio_env(nullptr, 2), false);
+    expect_str("node default world2 on", nc::parse_graph_node_prio_env(nullptr, 2), true);
     expect_str("node env0 world4 off", nc::parse_graph_node_prio_env("0", 4), false);
     expect_str("node env0 world2 off", nc::parse_graph_node_prio_env("0", 2), false);
     expect_str("node env1 world2 on", nc::parse_graph_node_prio_env("1", 2), true);
     expect_str("node env2 world4 on", nc::parse_graph_node_prio_env("2", 4), true);
+    expect("node prio max_t default tp2", nc::graph_node_prio_max_t_default(2), 32);
+    expect("node prio max_t default tp4", nc::graph_node_prio_max_t_default(4), 16);
 
     expect_str("gate tp2 fitq2 T9 env1", nc::graph_node_prio_gate(2, true, 9, true), true);
     expect_str("gate tp2 fitq2 T16 env1", nc::graph_node_prio_gate(2, true, 16, true), true);
@@ -143,12 +145,12 @@ int main() {
     expect("spin env0 world2", nc::parse_tp_recv_spin_env("0", 2), 0);
 
     // TP2 split-AR#1 max-T policy.
-    expect("split_ar1 default tp2", nc::split_ar1_max_t_default(2), 8);
+    expect("split_ar1 default tp2", nc::split_ar1_max_t_default(2), 32);
     expect("split_ar1 default tp4", nc::split_ar1_max_t_default(4), 16);
     expect("split_ar1 default tp1", nc::split_ar1_max_t_default(1), 16);
     expect("split_ar1 env16 tp2", nc::parse_split_ar1_max_t_env("16", 2), 16);
     expect("split_ar1 env8 tp4", nc::parse_split_ar1_max_t_env("8", 4), 8);
-    expect("split_ar1 env unset tp2", nc::parse_split_ar1_max_t_env(nullptr, 2), 8);
+    expect("split_ar1 env unset tp2", nc::parse_split_ar1_max_t_env(nullptr, 2), 32);
 
     // GDP WY macro clamp and exact workspace math.
     expect("gdp max macro H20", nc::gdp_wy_max_macro_for_heads(20), 9);

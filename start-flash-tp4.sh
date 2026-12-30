@@ -200,11 +200,22 @@ ensure_pca_sidecar() {
     log "Copying PCA sidecar into the model mount: ${PCA_SIDECAR} -> ${dest}"
     cp -n "${PCA_SIDECAR}" "${dest}" || true
   fi
-  local -a candidates=(
-    "${dest}"
-    "${model_dir}/nc_pca256.bin"
-    "${model_dir}/nc_pca256_cov.bin"
-  )
+  local -a candidates=()
+  if [[ -n "${PCA_SIDECAR:-}" ]]; then
+    candidates+=("${dest}")
+  fi
+  if [[ "${FITQ:-0}" == "1" && "${TP:-4}" == "2" && "${NANO_TP2:-0}" != "1" ]]; then
+    candidates+=(
+      "${model_dir}/nc_pca256_cov.bin"
+      "${model_dir}/nc_pca256.bin"
+    )
+  else
+    candidates+=(
+      "${dest}"
+      "${model_dir}/nc_pca256.bin"
+      "${model_dir}/nc_pca256_cov.bin"
+    )
+  fi
   if [[ "${NANO_TP2:-0}" != "1" ]]; then
     if [[ "${DERISKED:-0}" == "1" ]]; then
       candidates+=("${HOME}/models/hf/NemoChonk-Flash-422B-A24B-Derisked-FITQ2-3.5bpw/nc_pca256_cov.bin")
@@ -592,12 +603,19 @@ rm -f "${SOCK_PATH}"
 for i in $(worker_ids | sort -rn); do
   tp4_rank_env "${i}"
   tp4_worker_mounts "${i}"
+  w_extra_var="RANK${i}_EXTRA_DOCKER_ARGS"
+  w_wrap_var="RANK${i}_WRAP"
+  w_extra=()
+  if [[ -n "${!w_extra_var:-}" ]]; then read -r -a w_extra <<< "${!w_extra_var}"; fi
+  w_wrap=()
+  if [[ -n "${!w_wrap_var:-}" ]]; then read -r -a w_wrap <<< "${!w_wrap_var}"; fi
   wcmd=(docker run -d --name "${CONTAINER_NAME}" --init --restart=no
         "${DOCKER_RUN_COMMON[@]}"
         "${RANK_ENV[@]}"
         "${WMOUNTS[@]}"
+        "${w_extra[@]}"
         "${TP4_IMAGE}"
-        /opt/nemochonk/bin/nemochonk_engine --rank "${i}" "${COMMON_ENGINE_ARGS[@]}")
+        "${w_wrap[@]}" /opt/nemochonk/bin/nemochonk_engine --rank "${i}" "${COMMON_ENGINE_ARGS[@]}")
   log "Launching rank ${i} on $(whost "${i}") (NFS volume ${NFS_MODEL_VOLUME})..."
   if ! wssh_n "${i}" "${wcmd[@]}" >/dev/null; then
     NC_HOLDING_LOCK=1 ARCHIVE_ON_STOP=0 "${ROOT}/stop-flash-tp4.sh" >/dev/null 2>&1 || true

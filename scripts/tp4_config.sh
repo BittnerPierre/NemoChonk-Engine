@@ -247,7 +247,11 @@ MAX_SEQ_LEN="${MAX_SEQ_LEN:-524288}"
 MAX_SLOTS="${MAX_SLOTS:-8}"
 MTP_STEPS="${MTP_STEPS:-3}"
 SKIP_PCA="${SKIP_PCA:-0}"
-PCA_SIDECAR="${PCA_SIDECAR:-${MODEL_DIR}/nc_pca256.bin}"
+if [[ -z "${PCA_SIDECAR:-}" && "${FITQ:-0}" == "1" && "${TP:-4}" == "2" && "${NANO_TP2:-0}" != "1" && -f "${MODEL_DIR}/nc_pca256_cov.bin" ]]; then
+  PCA_SIDECAR="${MODEL_DIR}/nc_pca256_cov.bin"
+else
+  PCA_SIDECAR="${PCA_SIDECAR:-${MODEL_DIR}/nc_pca256.bin}"
+fi
 
 HOST="${HOST:-0.0.0.0}"
 PORT="${PORT:-8888}"

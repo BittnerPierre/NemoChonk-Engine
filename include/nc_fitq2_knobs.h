@@ -36,13 +36,17 @@ inline int choose_decode_n128_split_k(int N, int K, int M) {
 
 // ---------------------------------------------------------------------------
 // TP2/TP4 CUDA-graph MoE node-priority policy.
-// World 4 keeps default-on (env `NC_FITQ2_GRAPH_NODE_PRIO=0` disables it).
-// World 2 is env-only opt-in (default off; `NC_FITQ2_GRAPH_NODE_PRIO=1`).
+// Both World 2 (Round 29 verified) and World 4 default-on (env
+// `NC_FITQ2_GRAPH_NODE_PRIO=0` disables it).
 // `NC_STREAM_PRIO=0` only affects stream priority creation; it is intentionally
 // independent of graph node priority.
 // ---------------------------------------------------------------------------
 inline bool default_graph_node_prio(int tp_world) {
-    return tp_world == 4;
+    return tp_world == 2 || tp_world == 4;
+}
+
+inline int graph_node_prio_max_t_default(int tp_world) {
+    return (tp_world == 2) ? 32 : 16;
 }
 
 inline bool parse_graph_node_prio_env(const char* env, int tp_world) {
@@ -89,10 +93,11 @@ inline int parse_tp_recv_spin_env(const char* env, int tp_world) {
 }
 
 // ---------------------------------------------------------------------------
-// TP2 split-AR#1 max-T policy. Default is 8 for TP2 and 16 for TP4/world4.
+// TP2 split-AR#1 max-T policy. Default is 32 for TP2 (Round 29: FP32 decode MoE
+// extended to T<=32) and 16 for TP4/world4.
 // ---------------------------------------------------------------------------
 inline int split_ar1_max_t_default(int tp_world) {
-    return (tp_world == 2) ? 8 : 16;
+    return (tp_world == 2) ? 32 : 16;
 }
 
 inline int parse_split_ar1_max_t_env(const char* env, int tp_world) {

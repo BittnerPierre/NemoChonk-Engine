@@ -293,7 +293,9 @@ void launch_linear_f32_out(
 // ============================================================================
 // 2B. Native FITQ 2.0 Kernels (src/kernels/fitq_kernels.cu)
 // ============================================================================
-void warmup_fitq_workspace();
+void warmup_fitq_workspace(int max_streams = 4,
+                           cudaStream_t prebind_s0 = nullptr,
+                           cudaStream_t prebind_s1 = nullptr);
 
 void launch_fitq_dequant_unrotate_rows(
     const LinearWeight& W,  // FITQ2 weight with rot_out == 1 (e.g. output.weight)
@@ -414,6 +416,59 @@ void launch_fitq_wide_write_read_rmsnorm_ffn_pair(
     size_t optc_scratch_bytes = 0,
     bool write_streams = true);
 
+// Round 30 TP=2 Owned-Wide: M-chunked FITQ2 prefill FFN pair (W1 -> clamped ReLU^2 A8 -> W2) from external prequantized A8!
+void launch_fitq_ffn_pair_prequant_prefill(
+    const uint32_t* ext_aq,
+    const float* ext_asc,
+    const float* ext_asum,
+    const LinearWeight& W1,
+    const LinearWeight& W2,
+    __nv_bfloat16* Y,
+    int M,
+    float clamp_scale,
+    cudaStream_t stream,
+    void* optc_scratch = nullptr,
+    size_t optc_scratch_bytes = 0,
+    const uint4* ext_w1_optc = nullptr,
+    const uint4* ext_w2_optc = nullptr);
+
+// Round 31 P1 (FITQ2 TP=2 Owner Shared W2): Split W1 -> A8 intermediate, gather local TP=2 owned A8 rows, and W2 prequant GEMM
+void launch_fitq_w1_relu2_a8_prequant_prefill(
+    const uint32_t* ext_aq,
+    const float* ext_asc,
+    const float* ext_asum,
+    const LinearWeight& W1,
+    const uint32_t* w2_sign_in,
+    bool need_out_asum,
+    uint32_t* out_aq,
+    float* out_asc,
+    float* out_asum,
+    int M,
+    float clamp_scale,
+    cudaStream_t stream,
+    const uint4* ext_w1_optc = nullptr);
+
+void launch_fitq_gather_tp2_owned_a8(
+    const uint32_t* src_aq,
+    const float* src_asc,
+    const float* src_asum,
+    uint32_t* dst_aq,
+    float* dst_asc,
+    float* dst_asum,
+    int mb, int K, int rank,
+    cudaStream_t stream);
+
+void launch_fitq_prequant_prefill_bf16(
+    const uint32_t* ext_aq,
+    const float* ext_asc,
+    const float* ext_asum,
+    const LinearWeight& W,
+    __nv_bfloat16* Y,
+    int M,
+    bool accumulate_y,
+    cudaStream_t stream,
+    const uint4* optc_shadow = nullptr);
+
 // Round 31 Bet 2a + 2b: Fused Wide-Residual (optional lazy u1 + u2 + extra_update) + Dual RMSNorm ->
 // optional BF16 out1 (for L2-hot small aux BF16 GEMM) + FITQ2 A8 (in stream's FitqStreamWorkspace) + optional BF16 out2!
 void launch_fitq_get_pf_a8_ptrs(
@@ -448,6 +503,18 @@ void launch_fitq_wide_write_dual_read_rmsnorm_a8(
     cudaStream_t stream);
 
 // Fused GDP Gated-RMSNorm -> sign_in + WHT-128 + A8 -> FITQ2 linear (Decode & Prefill!)
+void launch_fitq_gdp_gated_rmsnorm_a8(
+    const __nv_bfloat16* x,
+    const __nv_bfloat16* gate,
+    int gate_stride,
+    const __nv_bfloat16* norm_weight,
+    const uint32_t* sign_in,
+    uint32_t* out_aq,
+    float* out_asc,
+    float* out_asum,
+    int M, int K, float eps,
+    cudaStream_t stream);
+
 void launch_fitq_gdp_gated_rmsnorm_linear(
     const __nv_bfloat16* x,
     const __nv_bfloat16* gate,
@@ -725,6 +792,8 @@ void launch_gdp_householder3_recurrent_lanes_dev(
 void set_smqa_fitq2_r13_opt(bool enable);
 void set_gdp_wy_prep_v2_h10(bool enable);
 void set_gdp_wy_prep_v2_opt_override(int mode); // Round 21 Bet 2a: -1=env(default on), 0=off, 1=on
+void set_gdp_wy_prep_pair_override(int mode);   // Round 30 Bet 2B: -1=env(default on for H=20), 0=off, 1=on
+void set_gdp_wy_scan_cpasync_override(int mode); // Round 30 Bet 2A: -1=env(default on for H=20), 0=off, 1=on
 void set_fitq_moe_m64(bool enable);
 void set_fitq_moe_m64_l2_mode(int mode);
 void set_fitq_moe_og10(bool enable); // Round 24 Bet 3: planar pre-WHT 10-bit o_grouped (FITQ2 TP=4)
@@ -733,7 +802,10 @@ void set_fitq_optc_256x128_override(int mode); // -1=auto/env, 0=force 128x128, 
 void set_fitq_optc_256x128_tail_override(int mode); // -1=auto/env, 0=legacy, 1=width_m=5 + dead-mp skip
 void set_fitq_moe_m64_ldsm_override(int w1_mode, int w2_mode); // Round 26 Bet 1: -1=auto/env, 0=legacy, 1=1x8 3-stage LDSM
 void set_fitq_moe_w2_noatomic_override(int mode); // -1=env(default 0), 0=atomicAdd, 1=no-atomic slot partial + reduce
+void set_fitq_moe_w2_noatomic_default(bool enable); // Round 29: profile default when NC_FITQ2_MOE_W2_NOATOMIC is unset
 void set_fitq_moe_m128_override(int mode); // 128-row 2-stage 1x8 LDSM MoE prefill: -1=auto/env, 0=M64, 1=M128
+void set_fitq_moe_m128_min_t_default(int min_t); // Round 29: profile default when NC_FITQ2_MOE_M128_MIN_T is unset
+void set_fitq_decode_moe_max_t(int max_t); // Round 29: decode FP32 MoE T cutoff (32 on FITQ2 TP=2, 16 on others)
 
 // Quantize indexer K [T, 128] (after k_norm) into FP8 cache [start_pos..start_pos+T-1] (132 B/tok)
 // and quantize indexer Q [T, 4, 128] into FP8 + combined weights [T, 4]

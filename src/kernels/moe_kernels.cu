@@ -185,7 +185,7 @@ __device__ __forceinline__ float warp_reduce_sum(float v) {
 //   select top-10 by keys (ties broken by lower expert id)
 //   weights[k] = (scores[id_k] / sum(scores[id])) * routed_scale (3.16)
 // ============================================================================
-__global__ void sigmoid_bias_topk_kernel(
+__global__ void sigmoid_bias_topk_kernel_cutlass(
     const float* __restrict__ logits,      // [T, 512]
     const float* __restrict__ router_bias, // [512]
     int32_t* __restrict__ topk_ids,        // [T, 10]
@@ -286,7 +286,7 @@ __global__ void sigmoid_bias_topk_kernel(
 //   Notice 24 <= 32! One warp computes ONE output row n in a SINGLE unrolled step!
 //   Lanes 0..23 each load ONE uint4 (16 bytes = 32 FP4 weights) + 1 scale byte -> ZERO loop overhead!
 // ============================================================================
-__global__ void moe_mxfp4_w1_clamped_relu2_kernel(
+__global__ void moe_mxfp4_w1_clamped_relu2_kernel_cutlass(
     const __nv_bfloat16* __restrict__ x_latent, // [T, 768]
     const int32_t* __restrict__ topk_ids,       // [T, 10]
     const uint8_t* __restrict__ w1_data,        // [E, 4096, 384]
@@ -363,7 +363,7 @@ __global__ void moe_mxfp4_w1_clamped_relu2_kernel(
 
 // Stage 2: Fused w2 MXFP4 GEMV + weighted top-10 accumulation directly into out_accum_f32 [T, 768]
 // K = 4096 = 128 MXFP4 blocks -> 4 iterations per warp (32 lanes * 4 = 128 blocks)!
-__global__ void moe_mxfp4_w2_accum_kernel(
+__global__ void moe_mxfp4_w2_accum_kernel_cutlass(
     const __nv_bfloat16* __restrict__ inter_in, // [T * 10, 4096]
     const int32_t* __restrict__ topk_ids,       // [T, 10]
     const float* __restrict__ topk_weights,     // [T, 10]
@@ -419,7 +419,7 @@ __global__ void moe_mxfp4_w2_accum_kernel(
     }
 }
 
-__global__ void f32_to_bf16_kernel(
+__global__ void f32_to_bf16_kernel_cutlass(
     const float* __restrict__ src,
     __nv_bfloat16* __restrict__ dst,
     int64_t numel)
@@ -431,7 +431,7 @@ __global__ void f32_to_bf16_kernel(
 }
 
 // Grouped MoE Prefill Gather kernel
-__global__ void moe_gather_latent_kernel(
+__global__ void moe_gather_latent_kernel_cutlass(
     const __nv_bfloat16* __restrict__ x_latent, // [T, 768]
     const int32_t* __restrict__ gather_tok,     // [total_slots]
     __nv_bfloat16* __restrict__ x_grouped,      // [total_slots, 768]
@@ -459,7 +459,7 @@ __device__ __forceinline__ __half2 decode_fp4x2_h2_hw(uint8_t packed) {
 //   - Runs in 1 block (~3 us): ZERO cudaStreamSynchronize, ZERO D2H/H2D!
 //   - Also zeroes out_accum_f32 [T, L] in the same launch (eliminates cudaMemsetAsync!)
 // ============================================================================
-__global__ void moe_dedup_small_batch_kernel(
+__global__ void moe_dedup_small_batch_kernel_cutlass(
     const int32_t* __restrict__ topk_ids,    // [T * 10]
     const float* __restrict__ topk_weights,  // [T * 10]
     int32_t* __restrict__ d_num_uniq,        // [1]
@@ -625,7 +625,7 @@ __global__ void moe_dedup_small_batch_kernel(
 // (latent_dim <= 1024) instantiation does not pay the 2-pass register budget and
 // stays at 48 regs/thread (4 CTAs/SM).
 template <bool SINGLE_PASS_K>
-__global__ void moe_grouped_mxfp4_w1_dedup_kernel(
+__global__ void moe_grouped_mxfp4_w1_dedup_kernel_cutlass(
     const __nv_bfloat16* __restrict__ x_latent,   // [T, 768]
     const int32_t* __restrict__ d_num_uniq,       // [1]
     const int32_t* __restrict__ uniq_ids,         // [<= total_slots]
@@ -786,7 +786,7 @@ __global__ void moe_grouped_mxfp4_w1_dedup_kernel(
 }
 
 // Flash R2 Phase 4B: 100%-Active Half-Warp MXFP4 W1 T=1 Kernel for Flash TP=4 (latent_dim=1536, 48 K32 blks)!
-__global__ __launch_bounds__(256, 2) void moe_mxfp4_w1_clamped_relu2_flash1536_kernel(
+__global__ __launch_bounds__(256, 2) void moe_mxfp4_w1_clamped_relu2_flash1536_kernel_cutlass(
     const __nv_bfloat16* __restrict__ x_latent,   // [T, 1536]
     const int32_t* __restrict__ topk_ids,         // [T, 10]
     const uint8_t* __restrict__ w1_data,          // [E, hidden_dim, 768]
@@ -876,7 +876,7 @@ __global__ __launch_bounds__(256, 2) void moe_mxfp4_w1_clamped_relu2_flash1536_k
 //   - Single-pass SMEM up to M_CAP=16 (49,664 B -> 2 CTAs/SM) -> ZERO weight reloads even at C=4 (T=16)!
 //   - Exclusive coalesced uint32_t act_mask store (0 atomics!)
 template <int M_CAP>
-__global__ __launch_bounds__(256, 2) void moe_grouped_mxfp4_w1_dedup_flash1536_kernel(
+__global__ __launch_bounds__(256, 2) void moe_grouped_mxfp4_w1_dedup_flash1536_kernel_cutlass(
     const __nv_bfloat16* __restrict__ x_latent,   // [T, 1536]
     const int32_t* __restrict__ d_num_uniq,       // [1]
     const int32_t* __restrict__ uniq_ids,         // [<= total_slots]
@@ -1090,7 +1090,7 @@ __global__ __launch_bounds__(256, 2) void moe_grouped_mxfp4_w1_dedup_flash1536_k
 // Zero-Sync Deduplicated W2 + Weighted FP32 Accum for T = 2..16:
 //   - Reads w2_data ONCE for up to 8 tokens (chunked by 8 for cnt = 9..16 from L2)!
 //   - 8 warps/block halves inter_in L2 traffic and launch overhead!
-__global__ void moe_grouped_mxfp4_w2_dedup_accum_kernel(
+__global__ void moe_grouped_mxfp4_w2_dedup_accum_kernel_cutlass(
     const __nv_bfloat16* __restrict__ inter_in,   // [total_slots, 4096]
     const int32_t* __restrict__ d_num_uniq,       // [1]
     const int32_t* __restrict__ uniq_ids,         // [<= total_slots]
@@ -1181,7 +1181,7 @@ struct MoeTcTile {
     int32_t row_off;
     int32_t m_cnt;
 };
-__global__ void moe_prefill_bucket_tiles_kernel(
+__global__ void moe_prefill_bucket_tiles_kernel_cutlass(
     const int32_t* __restrict__ topk_ids, // [total_slots]
     int total_slots, int E,
     int32_t* __restrict__ d_cur,          // [E]
@@ -1245,7 +1245,7 @@ __global__ void moe_prefill_bucket_tiles_kernel(
     }
 }
 
-__global__ void moe_prefill_scatter_kernel(
+__global__ void moe_prefill_scatter_kernel_cutlass(
     const int32_t* __restrict__ topk_ids,
     const float* __restrict__ topk_weights,
     int total_slots, int top_k, int E,
@@ -1268,7 +1268,7 @@ __global__ void moe_prefill_scatter_kernel(
 }
 
 // Small-count (cnt <= 8) W1 & W2 reading device count d_counts[0] (zero CPU sync) and writing o_grouped!
-__global__ void moe_grouped_mxfp4_w1_small_dev_kernel(
+__global__ void moe_grouped_mxfp4_w1_small_dev_kernel_cutlass(
     const __nv_bfloat16* __restrict__ x_in,
     const int32_t* __restrict__ d_num_small,
     const int32_t* __restrict__ small_e_ids,
@@ -1342,7 +1342,7 @@ __global__ void moe_grouped_mxfp4_w1_small_dev_kernel(
     }
 }
 
-__global__ void moe_grouped_mxfp4_w2_small_dev_kernel(
+__global__ void moe_grouped_mxfp4_w2_small_dev_kernel_cutlass(
     const __nv_bfloat16* __restrict__ inter_in,
     const int32_t* __restrict__ d_num_small,
     const int32_t* __restrict__ small_e_ids,
@@ -1415,7 +1415,7 @@ __global__ void moe_grouped_mxfp4_w2_small_dev_kernel(
 //   IS_W1=true : W1 [E, 4096, 768], BN=64 or 128, fused clamped_relu2(16.0)
 //   IS_W1=false: W2 [E, 768, 4096], BN=64, contiguous BF16x2 store to o_grouped!
 template <int BM, int BN, int WARPS_N, bool IS_W1>
-__global__ void moe_mxfp4_tc_pipelined_kernel(
+__global__ void moe_mxfp4_tc_pipelined_kernel_cutlass(
     const __nv_bfloat16* __restrict__ A_grouped, // [valid_slots, K]
     const int32_t* __restrict__ d_num_tiles,     // [1]
     const MoeTcTile* __restrict__ tiles,         // [num_tiles]
@@ -1595,7 +1595,7 @@ __global__ void moe_mxfp4_tc_pipelined_kernel(
 }
 
 // Zero-Atomic Deterministic FP32 Weighted Top-10 Combine: out_latent[t, :] = sum_k wt[t,k] * o_grouped[pos[t,k], :]
-__global__ void moe_combine_grouped_kernel(
+__global__ void moe_combine_grouped_kernel_cutlass(
     const __nv_bfloat16* __restrict__ o_grouped,  // [valid_slots, L]
     const int32_t* __restrict__ slot_to_pos,      // [T * 10]
     const float* __restrict__ topk_weights,       // [T * 10]
@@ -1648,7 +1648,7 @@ struct MoeExpertSpan {
     int32_t m_total;
 };
 
-__global__ void moe_prefill_bucket_v2_kernel(
+__global__ void moe_prefill_bucket_v2_kernel_cutlass(
     const int32_t* __restrict__ topk_ids, // [total_slots]
     int total_slots, int E, int small_max,
     int32_t* __restrict__ d_cur,          // [E]
@@ -1704,7 +1704,7 @@ __device__ __forceinline__ void ldmatrix_m8n8_x4_b16(
 }
 
 template <int BM, int BN, int WARPS_N, bool IS_W1>
-__global__ __launch_bounds__(256, 2) void moe_mxfp4_tc_v2_kernel(
+__global__ __launch_bounds__(256, 2) void moe_mxfp4_tc_v2_kernel_cutlass(
     const __nv_bfloat16* __restrict__ A_grouped, // [valid_slots, K]
     const int32_t* __restrict__ d_num_tc,        // [1]
     const MoeExpertSpan* __restrict__ spans,     // [num_tc]
@@ -1918,7 +1918,7 @@ __global__ __launch_bounds__(256, 2) void moe_mxfp4_tc_v2_kernel(
     }
 }
 
-__global__ void test_fp4_lut_parity_kernel(int32_t* d_mismatches) {
+__global__ void test_fp4_lut_parity_kernel_cutlass(int32_t* d_mismatches) {
     __shared__ uint32_t s_lut[256];
     int tid = threadIdx.x;
     float2 wf = decode_fp4x2_hw(static_cast<uint8_t>(tid));
@@ -1957,7 +1957,7 @@ __global__ void test_fp4_lut_parity_kernel(int32_t* d_mismatches) {
 
 // Mandatory Single-Warp Impulse Test verifying exact QMMA.SF.16832 K-indexing,
 // 4-insn expand_e2m1_even_odd, even/odd A-permutation, and UE8M0 scale_vec::1X selectors!
-__global__ void test_qmma_mxf8f4_impulse_kernel(int32_t* d_mismatches) {
+__global__ void test_qmma_mxf8f4_impulse_kernel_cutlass(int32_t* d_mismatches) {
     int lane = threadIdx.x & 31;
     int g    = lane >> 2; // 0..7
     int t    = lane & 3;  // 0..3
@@ -2048,7 +2048,7 @@ __global__ void test_qmma_mxf8f4_impulse_kernel(int32_t* d_mismatches) {
 
 // Quantize x_latent [T, L=768] BF16 -> permuted E4M3 [T, 768] + UE8M0 scales [T, 24] ONCE before top-10 routing!
 // Grid: T blocks, 128 threads (4 warps); each warp handles 6 blocks of 32 (24 blocks total).
-__global__ void moe_quantize_x_mxfp8_perm_kernel(
+__global__ void moe_quantize_x_mxfp8_perm_kernel_cutlass(
     const __nv_bfloat16* __restrict__ x_in,   // [T, L]
     uint8_t* __restrict__ x_fp8_perm,         // [T, L]
     uint8_t* __restrict__ x_scale,            // [T, L/32]
@@ -2086,7 +2086,7 @@ __global__ void moe_quantize_x_mxfp8_perm_kernel(
 }
 
 // Gather pre-quantized permuted E4M3 [T, L] + UE8M0 scales [T, L/32] into contiguous expert-sorted slots!
-__global__ void moe_gather_mxfp8_perm_kernel(
+__global__ void moe_gather_mxfp8_perm_kernel_cutlass(
     const uint8_t* __restrict__ x_fp8_in,     // [T, L]
     const uint8_t* __restrict__ x_sc_in,      // [T, L/32]
     const int32_t* __restrict__ gather_tok,   // [valid_slots]
@@ -2116,7 +2116,7 @@ __global__ void moe_gather_mxfp8_perm_kernel(
 //   IS_W1=true : fused ClampedReLU2(16) -> permuted E4M3 + UE8M0 epilogue (zero extra pass!)
 //   IS_W1=false: direct BF16x2 store to o_grouped!
 template <int BM, int BN, int WARPS_N, bool IS_W1>
-__global__ __launch_bounds__(256, 2) void moe_mxfp4_qmma_kernel(
+__global__ __launch_bounds__(256, 2) void moe_mxfp4_qmma_kernel_cutlass(
     const uint8_t* __restrict__ A_fp8_perm,      // [valid_slots, K] permuted E4M3
     const uint8_t* __restrict__ A_scale,         // [valid_slots, K/32] UE8M0
     const int32_t* __restrict__ d_num_tc,        // [1]
@@ -2413,7 +2413,7 @@ struct MoeCohortTile {
     int32_t m_cnt;      // 1..BM
 };
 
-__global__ void moe_prefill_bucket_cohort_kernel(
+__global__ void moe_prefill_bucket_cohort_kernel_cutlass(
     const int32_t* __restrict__ topk_ids, // [total_slots]
     int total_slots, int E, int small_max, int bm, int cohort_rows, int n_cohorts,
     int32_t* __restrict__ d_cur,          // [E]
@@ -2478,7 +2478,7 @@ __global__ void moe_prefill_bucket_cohort_kernel(
 
 // Track A Compact-Tile / Cohort Direct BF16 TC Kernel (bitwise-exact vs moe_mxfp4_tc_v2_kernel!)
 template <int BM, int BN, int WARPS_N, bool IS_W1>
-__global__ __launch_bounds__(256, 2) void moe_mxfp4_tc_v2_tiles_kernel(
+__global__ __launch_bounds__(256, 2) void moe_mxfp4_tc_v2_tiles_kernel_cutlass(
     const __nv_bfloat16* __restrict__ A_in,
     const int32_t* __restrict__ d_tile_start,
     const int32_t* __restrict__ d_tile_cnt,
@@ -2729,7 +2729,7 @@ __global__ __launch_bounds__(256, 2) void moe_mxfp4_tc_v2_tiles_kernel(
 
 // Track B Compact-Tile / Cohort Native Blackwell QMMA.SF.16832 Kernel with Bet 2A Paired-Warp 2-Barrier Epilogue!
 template <int BM, int BN, int WARPS_N, bool IS_W1, bool PAIR_EPI>
-__global__ __launch_bounds__(WARPS_N * 32, 2) void moe_mxfp4_qmma_tiles_kernel(
+__global__ __launch_bounds__(WARPS_N * 32, 2) void moe_mxfp4_qmma_tiles_kernel_cutlass(
     const uint8_t* __restrict__ A_fp8_perm,
     const uint8_t* __restrict__ A_scale,
     const int32_t* __restrict__ d_tile_start,
@@ -3150,7 +3150,7 @@ __device__ __forceinline__ void ldmatrix_m16n16_x2_trans_b8(
 //   - ZERO s_live_k barrier (predicated directly on live bitmask; iterates set bits via __ffs!)
 //   - Exact power-of-2 UE8M0 pre-scale eliminates blk_acc!
 template <int L2_BYTES = 256>
-__global__ void moe_w2_kmajor_sparse_t1_kernel(
+__global__ void moe_w2_kmajor_sparse_t1_kernel_cutlass(
     const __nv_bfloat16* __restrict__ inter_in,   // [T * 10, 4096]
     const uint32_t* __restrict__ act_mask,        // [T * 10, 128]
     const int32_t* __restrict__ topk_ids,         // [T, 10]
@@ -3266,7 +3266,7 @@ __global__ void moe_w2_kmajor_sparse_t1_kernel(
 //   - Eliminates s_live_k & 3rd barrier inside issue_stage (2 barriers/k_blk, 0 prefix scans!)
 //   - Exact power-of-2 UE8M0 pre-scale eliminates blk_acc[M_CAP] (high occupancy at M_CAP=32!)
 template <int M_CAP, int L2_BYTES = 256>
-__global__ void moe_w2_kmajor_sparse_dedup_kernel(
+__global__ void moe_w2_kmajor_sparse_dedup_kernel_cutlass(
     const __nv_bfloat16* __restrict__ inter_in,   // [total_slots, 4096]
     const uint32_t* __restrict__ act_mask,        // [total_slots, 128]
     const int32_t* __restrict__ d_num_uniq,       // [1]
@@ -3440,7 +3440,7 @@ __global__ void moe_w2_kmajor_sparse_dedup_kernel(
 //   - Exact aligned 128B coalesced warp loads (`ld.global.cs.u32`), 4-deep register lookahead, SK=14 (4 K32-blks/CTA),
 //     64 regs, 0 bytes stack/spills, handles all T=2..32 via 4-token tiles!
 template <int N_WARPS = 6, int SK = 14, int PIPE = 4>
-__global__ void moe_w2_kmajor_sparse_dedup_direct_8out_kernel(
+__global__ void moe_w2_kmajor_sparse_dedup_direct_8out_kernel_cutlass(
     const __nv_bfloat16* __restrict__ inter_in,   // [total_slots, 1792]
     const uint32_t* __restrict__ act_mask,        // [total_slots, 56]
     const int32_t* __restrict__ d_num_tiles,      // [1]
@@ -3619,7 +3619,7 @@ __global__ void moe_w2_kmajor_sparse_dedup_direct_8out_kernel(
 
 // Round 7 Bet A (low-register 40-reg variant, NC_FLASH_V7_W2_DIRECT=2): 6 warps x 3 stripes (4 outputs/lane)
 template <int N_WARPS = 6, int SK = 14, int PIPE = 4>
-__global__ void moe_w2_kmajor_sparse_dedup_direct_4out_kernel(
+__global__ void moe_w2_kmajor_sparse_dedup_direct_4out_kernel_cutlass(
     const __nv_bfloat16* __restrict__ inter_in,
     const uint32_t* __restrict__ act_mask,
     const int32_t* __restrict__ d_num_tiles,
@@ -3767,7 +3767,7 @@ __global__ void moe_w2_kmajor_sparse_dedup_direct_4out_kernel(
 }
 
 // Prefill small-count experts (cnt <= 8) v3: 2-stage cp.async 16B, zero s_live_k barrier, zero blk_acc!
-__global__ void moe_w2_kmajor_prefill_small_kernel(
+__global__ void moe_w2_kmajor_prefill_small_kernel_cutlass(
     const __nv_bfloat16* __restrict__ inter_in,
     const int32_t* __restrict__ d_num_small,
     const int32_t* __restrict__ small_ids,
@@ -3885,7 +3885,7 @@ __global__ void moe_w2_kmajor_prefill_small_kernel(
 //   - Half-stripe BN=128 (6 N-tiles) + BK=64 (2 live K32-blocks/stage): 2x occupancy (2 CTAs/SM),
 //     2x fewer barriers, 0 wave tails, 1-insn HMUL2 LUT decode, and ~40.5% exact-zero DRAM skip!
 template <int BM>
-__global__ __launch_bounds__(256, 2) void moe_w2_kmajor_bf16_tc_tiles_kernel(
+__global__ __launch_bounds__(256, 2) void moe_w2_kmajor_bf16_tc_tiles_kernel_cutlass(
     const __nv_bfloat16* __restrict__ A_inter,    // [inter_cap, 4096]
     const int32_t* __restrict__ d_tile_start,     // optional [1]
     const int32_t* __restrict__ d_tile_cnt,       // [1]
@@ -4129,7 +4129,7 @@ __global__ __launch_bounds__(256, 2) void moe_w2_kmajor_bf16_tc_tiles_kernel(
 //   - Quarter-stripe BN=64 (12 N-tiles -> zero GB10 wave tails!) + BK=128 (4 live K32-blocks/stage):
 //     4x fewer barriers (64 vs 256), 2 CTAs/SM, ~40.5% exact-zero DRAM skip!
 template <int BM>
-__global__ __launch_bounds__(128, 2) void moe_w2_kmajor_qmma_tiles_kernel(
+__global__ __launch_bounds__(128, 2) void moe_w2_kmajor_qmma_tiles_kernel_cutlass(
     const uint8_t* __restrict__ A_fp8,            // [inter_cap, 4096] (permuted E4M3 per 32-blk)
     const uint8_t* __restrict__ A_scale,          // [inter_cap, 128]  (UE8M0)
     const int32_t* __restrict__ d_tile_start,     // optional [1]
@@ -4372,7 +4372,7 @@ __global__ __launch_bounds__(128, 2) void moe_w2_kmajor_qmma_tiles_kernel(
 
 // Exhaustive single-warp impulse test verifying BOTH BF16 & QMMA ldmatrix.m16n16.x2.trans.b8 paths
 // across every k in [0..31], every n in [0..31], every FP4 code 0..15, and UE8M0 scales!
-__global__ void test_w2_kmajor_impulse_kernel(int32_t* mismatches) {
+__global__ void test_w2_kmajor_impulse_kernel_cutlass(int32_t* mismatches) {
     __align__(16) __shared__ uint8_t s_W[32][16];
     __align__(16) __shared__ __nv_bfloat16 s_A_bf16[16][32];
     __align__(16) __shared__ uint8_t s_A_fp8[16][32];
@@ -4583,23 +4583,23 @@ struct GpuPrefillCohortBuf {
             NC_CUDA_CHECK(cudaMalloc(&d_small_ids,  512 * sizeof(int32_t)));
             NC_CUDA_CHECK(cudaMalloc(&d_small_offs, 512 * sizeof(int32_t)));
             NC_CUDA_CHECK(cudaMalloc(&d_small_cnts, 512 * sizeof(int32_t)));
-            cudaFuncSetAttribute(moe_mxfp4_tc_v2_tiles_kernel<64, 128, 8, true>,        cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-            cudaFuncSetAttribute(moe_mxfp4_tc_v2_tiles_kernel<64, 128, 8, false>,       cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-            cudaFuncSetAttribute(moe_mxfp4_tc_v2_tiles_kernel<96, 128, 8, true>,        cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-            cudaFuncSetAttribute(moe_mxfp4_tc_v2_tiles_kernel<96, 128, 8, false>,       cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-            cudaFuncSetAttribute(moe_mxfp4_tc_v2_tiles_kernel<96, 64,  4, false>,       cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-            cudaFuncSetAttribute(moe_mxfp4_qmma_tiles_kernel<64, 128, 8, true,  false>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-            cudaFuncSetAttribute(moe_mxfp4_qmma_tiles_kernel<64, 128, 8, true,  true>,  cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-            cudaFuncSetAttribute(moe_mxfp4_qmma_tiles_kernel<64, 128, 8, false, false>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-            cudaFuncSetAttribute(moe_mxfp4_qmma_tiles_kernel<64, 64,  4, false, false>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-            cudaFuncSetAttribute(moe_mxfp4_qmma_tiles_kernel<96, 128, 8, true,  false>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-            cudaFuncSetAttribute(moe_mxfp4_qmma_tiles_kernel<96, 128, 8, true,  true>,  cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-            cudaFuncSetAttribute(moe_mxfp4_qmma_tiles_kernel<96, 128, 8, false, false>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-            cudaFuncSetAttribute(moe_mxfp4_qmma_tiles_kernel<96, 64,  4, false, false>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-            cudaFuncSetAttribute(moe_w2_kmajor_bf16_tc_tiles_kernel<64>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-            cudaFuncSetAttribute(moe_w2_kmajor_bf16_tc_tiles_kernel<96>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-            cudaFuncSetAttribute(moe_w2_kmajor_qmma_tiles_kernel<64>,    cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-            cudaFuncSetAttribute(moe_w2_kmajor_qmma_tiles_kernel<96>,    cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+            cudaFuncSetAttribute(moe_mxfp4_tc_v2_tiles_kernel_cutlass<64, 128, 8, true>,        cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+            cudaFuncSetAttribute(moe_mxfp4_tc_v2_tiles_kernel_cutlass<64, 128, 8, false>,       cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+            cudaFuncSetAttribute(moe_mxfp4_tc_v2_tiles_kernel_cutlass<96, 128, 8, true>,        cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+            cudaFuncSetAttribute(moe_mxfp4_tc_v2_tiles_kernel_cutlass<96, 128, 8, false>,       cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+            cudaFuncSetAttribute(moe_mxfp4_tc_v2_tiles_kernel_cutlass<96, 64,  4, false>,       cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+            cudaFuncSetAttribute(moe_mxfp4_qmma_tiles_kernel_cutlass<64, 128, 8, true,  false>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+            cudaFuncSetAttribute(moe_mxfp4_qmma_tiles_kernel_cutlass<64, 128, 8, true,  true>,  cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+            cudaFuncSetAttribute(moe_mxfp4_qmma_tiles_kernel_cutlass<64, 128, 8, false, false>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+            cudaFuncSetAttribute(moe_mxfp4_qmma_tiles_kernel_cutlass<64, 64,  4, false, false>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+            cudaFuncSetAttribute(moe_mxfp4_qmma_tiles_kernel_cutlass<96, 128, 8, true,  false>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+            cudaFuncSetAttribute(moe_mxfp4_qmma_tiles_kernel_cutlass<96, 128, 8, true,  true>,  cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+            cudaFuncSetAttribute(moe_mxfp4_qmma_tiles_kernel_cutlass<96, 128, 8, false, false>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+            cudaFuncSetAttribute(moe_mxfp4_qmma_tiles_kernel_cutlass<96, 64,  4, false, false>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+            cudaFuncSetAttribute(moe_w2_kmajor_bf16_tc_tiles_kernel_cutlass<64>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+            cudaFuncSetAttribute(moe_w2_kmajor_bf16_tc_tiles_kernel_cutlass<96>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+            cudaFuncSetAttribute(moe_w2_kmajor_qmma_tiles_kernel_cutlass<64>,    cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+            cudaFuncSetAttribute(moe_w2_kmajor_qmma_tiles_kernel_cutlass<96>,    cudaFuncAttributePreferredSharedMemoryCarveout, 100);
         }
         if (slots > cap_slots) {
             if (d_slot_to_pos) cudaFree(d_slot_to_pos);
@@ -4672,14 +4672,14 @@ void dispatch_moe_prefill_v4_impl(
     g_cbuf.ensure(total_slots, n_cohorts);
 
     const int small_max = qmma_mode ? 0 : MOE_SMALL_MAX_M;
-    moe_prefill_bucket_cohort_kernel<<<1, 256, 0, stream>>>(
+    moe_prefill_bucket_cohort_kernel_cutlass<<<1, 256, 0, stream>>>(
         topk_ids, total_slots, E, small_max, bm_sel, cohort_rows, n_cohorts,
         g_cbuf.d_cur, g_cbuf.d_counts,
         g_cbuf.d_small_ids, g_cbuf.d_small_offs, g_cbuf.d_small_cnts,
         g_cbuf.d_tiles, g_cbuf.d_cohort_start, g_cbuf.d_cohort_cnt);
 
     // v4 reads topk_weights directly in moe_combine_grouped_kernel -> pass nullptr to skip unused gather_wt writes!
-    moe_prefill_scatter_kernel<<<(total_slots + 255) / 256, 256, 0, stream>>>(
+    moe_prefill_scatter_kernel_cutlass<<<(total_slots + 255) / 256, 256, 0, stream>>>(
         topk_ids, topk_weights, total_slots, TOP_K, E,
         g_cbuf.d_cur, gather_idx_scratch, nullptr, g_cbuf.d_slot_to_pos);
 
@@ -4694,8 +4694,8 @@ void dispatch_moe_prefill_v4_impl(
         uint8_t* x_pre_fp8 = x_grp_fp8 + pre_fp8_off;
         uint8_t* x_pre_sc  = x_grp_fp8 + pre_sc_off;
 
-        moe_quantize_x_mxfp8_perm_kernel<<<T, 128, 0, stream>>>(x_latent, x_pre_fp8, x_pre_sc, T, L);
-        moe_gather_mxfp8_perm_kernel<<<total_slots, 128, 0, stream>>>(
+        moe_quantize_x_mxfp8_perm_kernel_cutlass<<<T, 128, 0, stream>>>(x_latent, x_pre_fp8, x_pre_sc, T, L);
+        moe_gather_mxfp8_perm_kernel_cutlass<<<total_slots, 128, 0, stream>>>(
             x_pre_fp8, x_pre_sc, gather_idx_scratch, x_grp_fp8, x_grp_sc, total_slots, L);
 
         const int inter_rows_cap = (cohort_rows > 0) ? (cohort_rows + bm_sel) : total_slots;
@@ -4737,51 +4737,51 @@ void dispatch_moe_prefill_v4_impl(
             const int32_t* d_cnt   = (cohort_rows > 0) ? (g_cbuf.d_cohort_cnt + cid)   : (g_cbuf.d_counts + 1);
             if (use_bm96) {
                 if (pair_epi) {
-                    moe_mxfp4_qmma_tiles_kernel<96, 128, 8, true, true><<<dim3(w1_nb, w1_ty), 256, 0, stream>>>(
+                    moe_mxfp4_qmma_tiles_kernel_cutlass<96, 128, 8, true, true><<<dim3(w1_nb, w1_ty), 256, 0, stream>>>(
                         x_grp_fp8, x_grp_sc, d_start, d_cnt, g_cbuf.d_tiles,
                         experts.w1_data, experts.w1_scale, inter_fp8, inter_sc, H, L, clamp_scale, 1.0f / clamp_scale,
                         tmask_ptr);
                 } else {
-                    moe_mxfp4_qmma_tiles_kernel<96, 128, 8, true, false><<<dim3(w1_nb, w1_ty), 256, 0, stream>>>(
+                    moe_mxfp4_qmma_tiles_kernel_cutlass<96, 128, 8, true, false><<<dim3(w1_nb, w1_ty), 256, 0, stream>>>(
                         x_grp_fp8, x_grp_sc, d_start, d_cnt, g_cbuf.d_tiles,
                         experts.w1_data, experts.w1_scale, inter_fp8, inter_sc, H, L, clamp_scale, 1.0f / clamp_scale,
                         tmask_ptr);
                 }
                 if (use_kmajor_w2) {
-                    moe_w2_kmajor_qmma_tiles_kernel<96><<<dim3(L / 64, w2_ty), 128, 0, stream>>>(
+                    moe_w2_kmajor_qmma_tiles_kernel_cutlass<96><<<dim3(L / 64, w2_ty), 128, 0, stream>>>(
                         inter_fp8, inter_sc, d_start, d_cnt, g_cbuf.d_tiles,
                         experts.w2_kmajor, o_grouped_scratch, L, H, tmask_ptr);
                 } else if (use_qmma_w2_bn64) {
-                    moe_mxfp4_qmma_tiles_kernel<96, 64, 4, false, false><<<dim3(w2_nb_q, w2_ty), 128, 0, stream>>>(
+                    moe_mxfp4_qmma_tiles_kernel_cutlass<96, 64, 4, false, false><<<dim3(w2_nb_q, w2_ty), 128, 0, stream>>>(
                         inter_fp8, inter_sc, d_start, d_cnt, g_cbuf.d_tiles,
                         experts.w2_data, experts.w2_scale, o_grouped_scratch, nullptr, L, H, 0.0f, 0.0f);
                 } else {
-                    moe_mxfp4_qmma_tiles_kernel<96, 128, 8, false, false><<<dim3(w2_nb, w2_ty), 256, 0, stream>>>(
+                    moe_mxfp4_qmma_tiles_kernel_cutlass<96, 128, 8, false, false><<<dim3(w2_nb, w2_ty), 256, 0, stream>>>(
                         inter_fp8, inter_sc, d_start, d_cnt, g_cbuf.d_tiles,
                         experts.w2_data, experts.w2_scale, o_grouped_scratch, nullptr, L, H, 0.0f, 0.0f);
                 }
             } else {
                 if (pair_epi) {
-                    moe_mxfp4_qmma_tiles_kernel<64, 128, 8, true, true><<<dim3(w1_nb, w1_ty), 256, 0, stream>>>(
+                    moe_mxfp4_qmma_tiles_kernel_cutlass<64, 128, 8, true, true><<<dim3(w1_nb, w1_ty), 256, 0, stream>>>(
                         x_grp_fp8, x_grp_sc, d_start, d_cnt, g_cbuf.d_tiles,
                         experts.w1_data, experts.w1_scale, inter_fp8, inter_sc, H, L, clamp_scale, 1.0f / clamp_scale,
                         tmask_ptr);
                 } else {
-                    moe_mxfp4_qmma_tiles_kernel<64, 128, 8, true, false><<<dim3(w1_nb, w1_ty), 256, 0, stream>>>(
+                    moe_mxfp4_qmma_tiles_kernel_cutlass<64, 128, 8, true, false><<<dim3(w1_nb, w1_ty), 256, 0, stream>>>(
                         x_grp_fp8, x_grp_sc, d_start, d_cnt, g_cbuf.d_tiles,
                         experts.w1_data, experts.w1_scale, inter_fp8, inter_sc, H, L, clamp_scale, 1.0f / clamp_scale,
                         tmask_ptr);
                 }
                 if (use_kmajor_w2) {
-                    moe_w2_kmajor_qmma_tiles_kernel<64><<<dim3(L / 64, w2_ty), 128, 0, stream>>>(
+                    moe_w2_kmajor_qmma_tiles_kernel_cutlass<64><<<dim3(L / 64, w2_ty), 128, 0, stream>>>(
                         inter_fp8, inter_sc, d_start, d_cnt, g_cbuf.d_tiles,
                         experts.w2_kmajor, o_grouped_scratch, L, H, tmask_ptr);
                 } else if (use_qmma_w2_bn64) {
-                    moe_mxfp4_qmma_tiles_kernel<64, 64, 4, false, false><<<dim3(w2_nb_q, w2_ty), 128, 0, stream>>>(
+                    moe_mxfp4_qmma_tiles_kernel_cutlass<64, 64, 4, false, false><<<dim3(w2_nb_q, w2_ty), 128, 0, stream>>>(
                         inter_fp8, inter_sc, d_start, d_cnt, g_cbuf.d_tiles,
                         experts.w2_data, experts.w2_scale, o_grouped_scratch, nullptr, L, H, 0.0f, 0.0f);
                 } else {
-                    moe_mxfp4_qmma_tiles_kernel<64, 128, 8, false, false><<<dim3(w2_nb, w2_ty), 256, 0, stream>>>(
+                    moe_mxfp4_qmma_tiles_kernel_cutlass<64, 128, 8, false, false><<<dim3(w2_nb, w2_ty), 256, 0, stream>>>(
                         inter_fp8, inter_sc, d_start, d_cnt, g_cbuf.d_tiles,
                         experts.w2_data, experts.w2_scale, o_grouped_scratch, nullptr, L, H, 0.0f, 0.0f);
                 }
@@ -4801,7 +4801,7 @@ void dispatch_moe_prefill_v4_impl(
         const __nv_bfloat16* w1_in = env_direct_w1_gather ? x_latent : x_grouped_scratch;
         const int32_t* w1_gidx     = env_direct_w1_gather ? gather_idx_scratch : nullptr;
         if (!env_direct_w1_gather) {
-            moe_gather_latent_kernel<<<total_slots, 128, 0, stream>>>(
+            moe_gather_latent_kernel_cutlass<<<total_slots, 128, 0, stream>>>(
                 x_latent, gather_idx_scratch, x_grouped_scratch, total_slots, L);
         }
 
@@ -4812,7 +4812,7 @@ void dispatch_moe_prefill_v4_impl(
             // Compact small-W1 grid (gridDim.y <= 32) avoids launching 229,376 empty CTAs per layer at T=4K/8K!
             const int small_gy = (T >= 1024) ? std::min(max_small, 32) : max_small;
             dim3 gw1((H + WARPS_S - 1) / WARPS_S, small_gy);
-            moe_grouped_mxfp4_w1_small_dev_kernel<<<gw1, WARPS_S * 32, 0, stream>>>(
+            moe_grouped_mxfp4_w1_small_dev_kernel_cutlass<<<gw1, WARPS_S * 32, 0, stream>>>(
                 w1_in, g_cbuf.d_counts + 0,
                 g_cbuf.d_small_ids, g_cbuf.d_small_offs, g_cbuf.d_small_cnts,
                 experts.w1_data, experts.w1_scale, inter_scratch,
@@ -4820,13 +4820,13 @@ void dispatch_moe_prefill_v4_impl(
 
             if (experts.w2_kmajor != nullptr && (L % 256 == 0)) {
                 dim3 gw2_k(L / 256, max_small);
-                moe_w2_kmajor_prefill_small_kernel<<<gw2_k, 256, 0, stream>>>(
+                moe_w2_kmajor_prefill_small_kernel_cutlass<<<gw2_k, 256, 0, stream>>>(
                     inter_scratch, g_cbuf.d_counts + 0,
                     g_cbuf.d_small_ids, g_cbuf.d_small_offs, g_cbuf.d_small_cnts,
                     experts.w2_kmajor, o_grouped_scratch, H, L);
             } else {
                 dim3 gw2((L + WARPS_S - 1) / WARPS_S, max_small);
-                moe_grouped_mxfp4_w2_small_dev_kernel<<<gw2, WARPS_S * 32, 0, stream>>>(
+                moe_grouped_mxfp4_w2_small_dev_kernel_cutlass<<<gw2, WARPS_S * 32, 0, stream>>>(
                     inter_scratch, g_cbuf.d_counts + 0,
                     g_cbuf.d_small_ids, g_cbuf.d_small_offs, g_cbuf.d_small_cnts,
                     experts.w2_data, experts.w2_scale, o_grouped_scratch,
@@ -4866,34 +4866,34 @@ void dispatch_moe_prefill_v4_impl(
             const int32_t* d_start = (cohort_rows > 0) ? (g_cbuf.d_cohort_start + cid) : nullptr;
             const int32_t* d_cnt   = (cohort_rows > 0) ? (g_cbuf.d_cohort_cnt + cid)   : (g_cbuf.d_counts + 1);
             if (use_bm96) {
-                moe_mxfp4_tc_v2_tiles_kernel<96, 128, 8, true><<<dim3(w1_nb, w1_ty), 256, 0, stream>>>(
+                moe_mxfp4_tc_v2_tiles_kernel_cutlass<96, 128, 8, true><<<dim3(w1_nb, w1_ty), 256, 0, stream>>>(
                     w1_in, d_start, d_cnt, g_cbuf.d_tiles,
                     experts.w1_data, experts.w1_scale, inter_scratch, H, L, clamp_scale, 1.0f / clamp_scale,
                     tmask_ptr, w1_gidx);
                 if (use_kmajor_w2) {
-                    moe_w2_kmajor_bf16_tc_tiles_kernel<96><<<dim3(L / 128, w2_ty), 256, 0, stream>>>(
+                    moe_w2_kmajor_bf16_tc_tiles_kernel_cutlass<96><<<dim3(L / 128, w2_ty), 256, 0, stream>>>(
                         inter_scratch, d_start, d_cnt, g_cbuf.d_tiles,
                         experts.w2_kmajor, o_grouped_scratch, L, H, tmask_ptr);
                 } else if (use_w2_bn64) {
-                    moe_mxfp4_tc_v2_tiles_kernel<96, 64, 4, false><<<dim3(w2_nb_eff, w2_ty), 128, 0, stream>>>(
+                    moe_mxfp4_tc_v2_tiles_kernel_cutlass<96, 64, 4, false><<<dim3(w2_nb_eff, w2_ty), 128, 0, stream>>>(
                         inter_scratch, d_start, d_cnt, g_cbuf.d_tiles,
                         experts.w2_data, experts.w2_scale, o_grouped_scratch, L, H, 0.0f, 0.0f);
                 } else {
-                    moe_mxfp4_tc_v2_tiles_kernel<96, 128, 8, false><<<dim3(w2_nb, w2_ty), 256, 0, stream>>>(
+                    moe_mxfp4_tc_v2_tiles_kernel_cutlass<96, 128, 8, false><<<dim3(w2_nb, w2_ty), 256, 0, stream>>>(
                         inter_scratch, d_start, d_cnt, g_cbuf.d_tiles,
                         experts.w2_data, experts.w2_scale, o_grouped_scratch, L, H, 0.0f, 0.0f);
                 }
             } else {
-                moe_mxfp4_tc_v2_tiles_kernel<64, 128, 8, true><<<dim3(w1_nb, w1_ty), 256, 0, stream>>>(
+                moe_mxfp4_tc_v2_tiles_kernel_cutlass<64, 128, 8, true><<<dim3(w1_nb, w1_ty), 256, 0, stream>>>(
                     w1_in, d_start, d_cnt, g_cbuf.d_tiles,
                     experts.w1_data, experts.w1_scale, inter_scratch, H, L, clamp_scale, 1.0f / clamp_scale,
                     tmask_ptr, w1_gidx);
                 if (use_kmajor_w2) {
-                    moe_w2_kmajor_bf16_tc_tiles_kernel<64><<<dim3(L / 128, w2_ty), 256, 0, stream>>>(
+                    moe_w2_kmajor_bf16_tc_tiles_kernel_cutlass<64><<<dim3(L / 128, w2_ty), 256, 0, stream>>>(
                         inter_scratch, d_start, d_cnt, g_cbuf.d_tiles,
                         experts.w2_kmajor, o_grouped_scratch, L, H, tmask_ptr);
                 } else {
-                    moe_mxfp4_tc_v2_tiles_kernel<64, 128, 8, false><<<dim3(w2_nb, w2_ty), 256, 0, stream>>>(
+                    moe_mxfp4_tc_v2_tiles_kernel_cutlass<64, 128, 8, false><<<dim3(w2_nb, w2_ty), 256, 0, stream>>>(
                         inter_scratch, d_start, d_cnt, g_cbuf.d_tiles,
                         experts.w2_data, experts.w2_scale, o_grouped_scratch, L, H, 0.0f, 0.0f);
                 }
@@ -4907,7 +4907,7 @@ void dispatch_moe_prefill_v4_impl(
         }
     }
 
-    moe_combine_grouped_kernel<<<T, 192, 0, stream>>>(
+    moe_combine_grouped_kernel_cutlass<<<T, 192, 0, stream>>>(
         o_grouped_scratch, g_cbuf.d_slot_to_pos, topk_weights, out_latent, T, TOP_K, L);
 }
 } // namespace
@@ -4943,7 +4943,7 @@ void launch_sigmoid_bias_topk(
     bool bias_in_logit_space)
 {
     if (T <= 0) return;
-    sigmoid_bias_topk_kernel<<<T, 128, 0, stream>>>(
+    sigmoid_bias_topk_kernel_cutlass<<<T, 128, 0, stream>>>(
         logits, router_bias, topk_ids, topk_weights, T, num_experts, top_k, routed_scale, bias_in_logit_space);
 }
 
@@ -5011,7 +5011,7 @@ void launch_moe_mxfp4_latent(
         const bool want_v7_t8 = is_flash_1536_1792 && env_v7_moe_tile4 && (T > 8);
 
         // 1. 1-block GPU dedup + zero out_accum_f32 (~2 us parallel warp-scan, ZERO CPU syncs!)
-        moe_dedup_small_batch_kernel<<<1, 256, 0, stream>>>(
+        moe_dedup_small_batch_kernel_cutlass<<<1, 256, 0, stream>>>(
             topk_ids, topk_weights,
             g_dedup.d_num_uniq, g_dedup.d_ids, g_dedup.d_offs, g_dedup.d_cnts,
             gtok, gwt, out_accum_f32, g_moe_small_uniq_counter,
@@ -5035,13 +5035,13 @@ void launch_moe_mxfp4_latent(
             dim3 grid_w1(experts.hidden_dim >> 5, total_slots);
             if (T <= 4) {
                 size_t smem_w1 = static_cast<size_t>(T) * 1536 * sizeof(__nv_bfloat16);
-                moe_grouped_mxfp4_w1_dedup_flash1536_kernel<4><<<grid_w1, 256, smem_w1, stream>>>(
+                moe_grouped_mxfp4_w1_dedup_flash1536_kernel_cutlass<4><<<grid_w1, 256, smem_w1, stream>>>(
                     x_latent, g_dedup.d_num_uniq, g_dedup.d_ids, g_dedup.d_offs, g_dedup.d_cnts,
                     gtok, experts.w1_data, experts.w1_scale, inter_scratch,
                     experts.hidden_dim, clamp_scale, 1.0f / clamp_scale, act_mask);
             } else if (T <= 8 || want_v7_t8) {
                 size_t smem_w1 = static_cast<size_t>(std::min(T, 8)) * 1536 * sizeof(__nv_bfloat16);
-                moe_grouped_mxfp4_w1_dedup_flash1536_kernel<8><<<grid_w1, 256, smem_w1, stream>>>(
+                moe_grouped_mxfp4_w1_dedup_flash1536_kernel_cutlass<8><<<grid_w1, 256, smem_w1, stream>>>(
                     x_latent,
                     want_v7_t8 ? g_dedup.d_num_t8  : g_dedup.d_num_uniq,
                     want_v7_t8 ? g_dedup.d_t8_ids  : g_dedup.d_ids,
@@ -5053,13 +5053,13 @@ void launch_moe_mxfp4_latent(
                 size_t smem_w1 = static_cast<size_t>(T) * 1536 * sizeof(__nv_bfloat16);
                 static bool s_m16_attr = false;
                 if (!s_m16_attr) {
-                    cudaFuncSetAttribute(moe_grouped_mxfp4_w1_dedup_flash1536_kernel<16>,
+                    cudaFuncSetAttribute(moe_grouped_mxfp4_w1_dedup_flash1536_kernel_cutlass<16>,
                         cudaFuncAttributeMaxDynamicSharedMemorySize, 65536);
-                    cudaFuncSetAttribute(moe_grouped_mxfp4_w1_dedup_flash1536_kernel<16>,
+                    cudaFuncSetAttribute(moe_grouped_mxfp4_w1_dedup_flash1536_kernel_cutlass<16>,
                         cudaFuncAttributePreferredSharedMemoryCarveout, 100);
                     s_m16_attr = true;
                 }
-                moe_grouped_mxfp4_w1_dedup_flash1536_kernel<16><<<grid_w1, 256, smem_w1, stream>>>(
+                moe_grouped_mxfp4_w1_dedup_flash1536_kernel_cutlass<16><<<grid_w1, 256, smem_w1, stream>>>(
                     x_latent, g_dedup.d_num_uniq, g_dedup.d_ids, g_dedup.d_offs, g_dedup.d_cnts,
                     gtok, experts.w1_data, experts.w1_scale, inter_scratch,
                     experts.hidden_dim, clamp_scale, 1.0f / clamp_scale, act_mask);
@@ -5070,8 +5070,8 @@ void launch_moe_mxfp4_latent(
             const bool single_pass_k = (experts.latent_dim <= 1024);
             const int m_chunk_w1 = single_pass_k ? 16 : 8;
             size_t smem_w1 = static_cast<size_t>(std::min(T, m_chunk_w1)) * experts.latent_dim * sizeof(__nv_bfloat16);
-            auto* w1_kernel = single_pass_k ? moe_grouped_mxfp4_w1_dedup_kernel<true>
-                                            : moe_grouped_mxfp4_w1_dedup_kernel<false>;
+            auto* w1_kernel = single_pass_k ? moe_grouped_mxfp4_w1_dedup_kernel_cutlass<true>
+                                            : moe_grouped_mxfp4_w1_dedup_kernel_cutlass<false>;
             w1_kernel<<<grid_w1, WARPS_W1 * 32, smem_w1, stream>>>(
                 x_latent, g_dedup.d_num_uniq, g_dedup.d_ids, g_dedup.d_offs, g_dedup.d_cnts,
                 gtok, experts.w1_data, experts.w1_scale, inter_scratch,
@@ -5087,13 +5087,13 @@ void launch_moe_mxfp4_latent(
             const int32_t* w2_cnts = want_v7_t4 ? g_dedup.d_t4_cnts : g_dedup.d_cnts;
             if (env_v7_w2_direct == 2) {
                 dim3 grid_w2(28, total_slots);
-                moe_w2_kmajor_sparse_dedup_direct_4out_kernel<6, 14, 4><<<grid_w2, 192, 0, stream>>>(
+                moe_w2_kmajor_sparse_dedup_direct_4out_kernel_cutlass<6, 14, 4><<<grid_w2, 192, 0, stream>>>(
                     inter_scratch, act_mask, w2_nu, w2_ids, w2_offs, w2_cnts,
                     gtok, gwt, experts.w2_kmajor, out_accum_f32,
                     experts.hidden_dim, experts.latent_dim);
             } else {
                 dim3 grid_w2(14, total_slots);
-                moe_w2_kmajor_sparse_dedup_direct_8out_kernel<6, 14, 4><<<grid_w2, 192, 0, stream>>>(
+                moe_w2_kmajor_sparse_dedup_direct_8out_kernel_cutlass<6, 14, 4><<<grid_w2, 192, 0, stream>>>(
                     inter_scratch, act_mask, w2_nu, w2_ids, w2_offs, w2_cnts,
                     gtok, gwt, experts.w2_kmajor, out_accum_f32,
                     experts.hidden_dim, experts.latent_dim);
@@ -5104,17 +5104,17 @@ void launch_moe_mxfp4_latent(
             const int split_k = 4;
             dim3 grid_w2(num_stripes * split_k, total_slots);
             if (T <= 4) {
-                moe_w2_kmajor_sparse_dedup_kernel<4, 256><<<grid_w2, 256, 0, stream>>>(
+                moe_w2_kmajor_sparse_dedup_kernel_cutlass<4, 256><<<grid_w2, 256, 0, stream>>>(
                     inter_scratch, act_mask, g_dedup.d_num_uniq, g_dedup.d_ids, g_dedup.d_offs, g_dedup.d_cnts,
                     gtok, gwt, experts.w2_kmajor, out_accum_f32,
                     experts.hidden_dim, experts.latent_dim, split_k);
             } else if (T <= 16) {
-                moe_w2_kmajor_sparse_dedup_kernel<16, 256><<<grid_w2, 256, 0, stream>>>(
+                moe_w2_kmajor_sparse_dedup_kernel_cutlass<16, 256><<<grid_w2, 256, 0, stream>>>(
                     inter_scratch, act_mask, g_dedup.d_num_uniq, g_dedup.d_ids, g_dedup.d_offs, g_dedup.d_cnts,
                     gtok, gwt, experts.w2_kmajor, out_accum_f32,
                     experts.hidden_dim, experts.latent_dim, split_k);
             } else {
-                moe_w2_kmajor_sparse_dedup_kernel<32, 256><<<grid_w2, 256, 0, stream>>>(
+                moe_w2_kmajor_sparse_dedup_kernel_cutlass<32, 256><<<grid_w2, 256, 0, stream>>>(
                     inter_scratch, act_mask, g_dedup.d_num_uniq, g_dedup.d_ids, g_dedup.d_offs, g_dedup.d_cnts,
                     gtok, gwt, experts.w2_kmajor, out_accum_f32,
                     experts.hidden_dim, experts.latent_dim, split_k);
@@ -5122,14 +5122,14 @@ void launch_moe_mxfp4_latent(
         } else {
             constexpr int WARPS_W2 = 8;
             dim3 grid_w2((experts.latent_dim + WARPS_W2 - 1) / WARPS_W2, total_slots);
-            moe_grouped_mxfp4_w2_dedup_accum_kernel<<<grid_w2, WARPS_W2 * 32, 0, stream>>>(
+            moe_grouped_mxfp4_w2_dedup_accum_kernel_cutlass<<<grid_w2, WARPS_W2 * 32, 0, stream>>>(
                 inter_scratch, g_dedup.d_num_uniq, g_dedup.d_ids, g_dedup.d_offs, g_dedup.d_cnts,
                 gtok, gwt, experts.w2_data, experts.w2_scale, out_accum_f32,
                 experts.hidden_dim, experts.latent_dim);
         }
 
         int64_t out_numel = static_cast<int64_t>(T) * experts.latent_dim;
-        f32_to_bf16_kernel<<<static_cast<int>((out_numel + 255) / 256), 256, 0, stream>>>(
+        f32_to_bf16_kernel_cutlass<<<static_cast<int>((out_numel + 255) / 256), 256, 0, stream>>>(
             out_accum_f32, out_latent, out_numel);
         return;
     }
@@ -5241,13 +5241,13 @@ void launch_moe_mxfp4_latent(
         if (env_moe_qmma && (L % 128 == 0) && (H % 128 == 0)) {
             // Bet 1B Experimental Path: Native Blackwell QMMA.SF.16832 (E4M3 x E2M1)
             // Zero extra VRAM: reuses x_grouped_scratch and inter_scratch for FP8 + UE8M0 scales!
-            moe_prefill_bucket_v2_kernel<<<1, 256, 0, stream>>>(
+            moe_prefill_bucket_v2_kernel_cutlass<<<1, 256, 0, stream>>>(
                 topk_ids, total_slots, E, 0,
                 g_pbuf.d_cur, g_pbuf.d_counts,
                 g_pbuf.d_small_ids, g_pbuf.d_small_offs, g_pbuf.d_small_cnts,
                 g_pbuf.d_tc_spans);
 
-            moe_prefill_scatter_kernel<<<(total_slots + 255) / 256, 256, 0, stream>>>(
+            moe_prefill_scatter_kernel_cutlass<<<(total_slots + 255) / 256, 256, 0, stream>>>(
                 topk_ids, topk_weights, total_slots, TOP_K, E,
                 g_pbuf.d_cur, gather_idx_scratch, gather_wt_scratch, g_pbuf.d_slot_to_pos);
 
@@ -5266,8 +5266,8 @@ void launch_moe_mxfp4_latent(
             uint8_t* x_pre_sc  = x_grp_fp8 + pre_sc_off;
 
             // Quantize & permute x_latent [T, L] ONCE before top-10 routing!
-            moe_quantize_x_mxfp8_perm_kernel<<<T, 128, 0, stream>>>(x_latent, x_pre_fp8, x_pre_sc, T, L);
-            moe_gather_mxfp8_perm_kernel<<<total_slots, 128, 0, stream>>>(
+            moe_quantize_x_mxfp8_perm_kernel_cutlass<<<T, 128, 0, stream>>>(x_latent, x_pre_fp8, x_pre_sc, T, L);
+            moe_gather_mxfp8_perm_kernel_cutlass<<<total_slots, 128, 0, stream>>>(
                 x_pre_fp8, x_pre_sc, gather_idx_scratch, x_grp_fp8, x_grp_sc, total_slots, L);
 
             // Layout inside inter_scratch (size = total_slots * H * 2 bytes):
@@ -5289,13 +5289,13 @@ void launch_moe_mxfp4_latent(
             // Let's do that cleanly by checking d_counts[0] == 0 via passing small_max = 0? We'll make bucket_v2 take `small_max`!
             static bool s_qmma_carveout = false;
             if (!s_qmma_carveout) {
-                cudaFuncSetAttribute(moe_mxfp4_qmma_kernel<64, 128, 8, true>,
+                cudaFuncSetAttribute(moe_mxfp4_qmma_kernel_cutlass<64, 128, 8, true>,
                     cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-                cudaFuncSetAttribute(moe_mxfp4_qmma_kernel<64, 128, 8, false>,
+                cudaFuncSetAttribute(moe_mxfp4_qmma_kernel_cutlass<64, 128, 8, false>,
                     cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-                cudaFuncSetAttribute(moe_mxfp4_qmma_kernel<96, 128, 8, true>,
+                cudaFuncSetAttribute(moe_mxfp4_qmma_kernel_cutlass<96, 128, 8, true>,
                     cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-                cudaFuncSetAttribute(moe_mxfp4_qmma_kernel<96, 128, 8, false>,
+                cudaFuncSetAttribute(moe_mxfp4_qmma_kernel_cutlass<96, 128, 8, false>,
                     cudaFuncAttributePreferredSharedMemoryCarveout, 100);
                 s_qmma_carveout = true;
             }
@@ -5307,39 +5307,39 @@ void launch_moe_mxfp4_latent(
             const int m_sub_grid = std::max(1, std::min(4, ((total_slots / std::max(1, E)) * 2 + bm_sel - 1) / bm_sel));
 
             if (use_bm96) {
-                moe_mxfp4_qmma_kernel<96, 128, 8, true><<<dim3(m_sub_grid, w1_nb, max_tc_e), 256, 0, stream>>>(
+                moe_mxfp4_qmma_kernel_cutlass<96, 128, 8, true><<<dim3(m_sub_grid, w1_nb, max_tc_e), 256, 0, stream>>>(
                     x_grp_fp8, x_grp_sc, g_pbuf.d_counts + 1, g_pbuf.d_tc_spans,
                     experts.w1_data, experts.w1_scale, inter_fp8, inter_sc, H, L, clamp_scale, 1.0f / clamp_scale);
-                moe_mxfp4_qmma_kernel<96, 128, 8, false><<<dim3(m_sub_grid, w2_nb, max_tc_e), 256, 0, stream>>>(
+                moe_mxfp4_qmma_kernel_cutlass<96, 128, 8, false><<<dim3(m_sub_grid, w2_nb, max_tc_e), 256, 0, stream>>>(
                     inter_fp8, inter_sc, g_pbuf.d_counts + 1, g_pbuf.d_tc_spans,
                     experts.w2_data, experts.w2_scale, o_grouped_scratch, nullptr, L, H, 0.0f, 0.0f);
             } else {
-                moe_mxfp4_qmma_kernel<64, 128, 8, true><<<dim3(m_sub_grid, w1_nb, max_tc_e), 256, 0, stream>>>(
+                moe_mxfp4_qmma_kernel_cutlass<64, 128, 8, true><<<dim3(m_sub_grid, w1_nb, max_tc_e), 256, 0, stream>>>(
                     x_grp_fp8, x_grp_sc, g_pbuf.d_counts + 1, g_pbuf.d_tc_spans,
                     experts.w1_data, experts.w1_scale, inter_fp8, inter_sc, H, L, clamp_scale, 1.0f / clamp_scale);
-                moe_mxfp4_qmma_kernel<64, 128, 8, false><<<dim3(m_sub_grid, w2_nb, max_tc_e), 256, 0, stream>>>(
+                moe_mxfp4_qmma_kernel_cutlass<64, 128, 8, false><<<dim3(m_sub_grid, w2_nb, max_tc_e), 256, 0, stream>>>(
                     inter_fp8, inter_sc, g_pbuf.d_counts + 1, g_pbuf.d_tc_spans,
                     experts.w2_data, experts.w2_scale, o_grouped_scratch, nullptr, L, H, 0.0f, 0.0f);
             }
-            moe_combine_grouped_kernel<<<T, 192, 0, stream>>>(
+            moe_combine_grouped_kernel_cutlass<<<T, 192, 0, stream>>>(
                 o_grouped_scratch, g_pbuf.d_slot_to_pos, topk_weights, out_latent, T, TOP_K, L);
             return;
         }
 
         if (env_moe_v2 >= 1) {
             // 1. Unified 2-bucket histogram (small <= 8 vs TC > 8)
-            moe_prefill_bucket_v2_kernel<<<1, 256, 0, stream>>>(
+            moe_prefill_bucket_v2_kernel_cutlass<<<1, 256, 0, stream>>>(
                 topk_ids, total_slots, E, MOE_SMALL_MAX_M,
                 g_pbuf.d_cur, g_pbuf.d_counts,
                 g_pbuf.d_small_ids, g_pbuf.d_small_offs, g_pbuf.d_small_cnts,
                 g_pbuf.d_tc_spans);
 
             // 2. Parallel scatter + contiguous gather of x_latent
-            moe_prefill_scatter_kernel<<<(total_slots + 255) / 256, 256, 0, stream>>>(
+            moe_prefill_scatter_kernel_cutlass<<<(total_slots + 255) / 256, 256, 0, stream>>>(
                 topk_ids, topk_weights, total_slots, TOP_K, E,
                 g_pbuf.d_cur, gather_idx_scratch, gather_wt_scratch, g_pbuf.d_slot_to_pos);
 
-            moe_gather_latent_kernel<<<total_slots, 128, 0, stream>>>(
+            moe_gather_latent_kernel_cutlass<<<total_slots, 128, 0, stream>>>(
                 x_latent, gather_idx_scratch, x_grouped_scratch, total_slots, L);
 
             // 3. Small-count experts (cnt <= 8)
@@ -5347,14 +5347,14 @@ void launch_moe_mxfp4_latent(
             {
                 constexpr int WARPS_S = 4;
                 dim3 gw1((H + WARPS_S - 1) / WARPS_S, max_small);
-                moe_grouped_mxfp4_w1_small_dev_kernel<<<gw1, WARPS_S * 32, 0, stream>>>(
+                moe_grouped_mxfp4_w1_small_dev_kernel_cutlass<<<gw1, WARPS_S * 32, 0, stream>>>(
                     x_grouped_scratch, g_pbuf.d_counts + 0,
                     g_pbuf.d_small_ids, g_pbuf.d_small_offs, g_pbuf.d_small_cnts,
                     experts.w1_data, experts.w1_scale, inter_scratch,
                     H, L, clamp_scale, 1.0f / clamp_scale);
 
                 dim3 gw2((L + WARPS_S - 1) / WARPS_S, max_small);
-                moe_grouped_mxfp4_w2_small_dev_kernel<<<gw2, WARPS_S * 32, 0, stream>>>(
+                moe_grouped_mxfp4_w2_small_dev_kernel_cutlass<<<gw2, WARPS_S * 32, 0, stream>>>(
                     inter_scratch, g_pbuf.d_counts + 0,
                     g_pbuf.d_small_ids, g_pbuf.d_small_offs, g_pbuf.d_small_cnts,
                     experts.w2_data, experts.w2_scale, o_grouped_scratch,
@@ -5364,17 +5364,17 @@ void launch_moe_mxfp4_latent(
             // 4. Unified Expert-Major 2-Stage cp.async BK_W=128 LUT+HMUL2 Direct TC (1 launch each for W1 & W2!)
             static bool s_v2_carveout = false;
             if (!s_v2_carveout) {
-                cudaFuncSetAttribute(moe_mxfp4_tc_v2_kernel<64, 128, 8, true>,
+                cudaFuncSetAttribute(moe_mxfp4_tc_v2_kernel_cutlass<64, 128, 8, true>,
                     cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-                cudaFuncSetAttribute(moe_mxfp4_tc_v2_kernel<64, 128, 8, false>,
+                cudaFuncSetAttribute(moe_mxfp4_tc_v2_kernel_cutlass<64, 128, 8, false>,
                     cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-                cudaFuncSetAttribute(moe_mxfp4_tc_v2_kernel<80, 128, 8, true>,
+                cudaFuncSetAttribute(moe_mxfp4_tc_v2_kernel_cutlass<80, 128, 8, true>,
                     cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-                cudaFuncSetAttribute(moe_mxfp4_tc_v2_kernel<80, 128, 8, false>,
+                cudaFuncSetAttribute(moe_mxfp4_tc_v2_kernel_cutlass<80, 128, 8, false>,
                     cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-                cudaFuncSetAttribute(moe_mxfp4_tc_v2_kernel<96, 128, 8, true>,
+                cudaFuncSetAttribute(moe_mxfp4_tc_v2_kernel_cutlass<96, 128, 8, true>,
                     cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-                cudaFuncSetAttribute(moe_mxfp4_tc_v2_kernel<96, 128, 8, false>,
+                cudaFuncSetAttribute(moe_mxfp4_tc_v2_kernel_cutlass<96, 128, 8, false>,
                     cudaFuncAttributePreferredSharedMemoryCarveout, 100);
                 s_v2_carveout = true;
             }
@@ -5386,47 +5386,47 @@ void launch_moe_mxfp4_latent(
             const int m_sub_grid = std::max(1, std::min(4, ((total_slots / std::max(1, E)) * 2 + bm_sel - 1) / bm_sel));
 
             if (eff_mode >= 3) {
-                moe_mxfp4_tc_v2_kernel<96, 128, 8, true><<<dim3(m_sub_grid, w1_nb, max_tc_e), 256, 0, stream>>>(
+                moe_mxfp4_tc_v2_kernel_cutlass<96, 128, 8, true><<<dim3(m_sub_grid, w1_nb, max_tc_e), 256, 0, stream>>>(
                     x_grouped_scratch, g_pbuf.d_counts + 1, g_pbuf.d_tc_spans,
                     experts.w1_data, experts.w1_scale, inter_scratch, H, L, clamp_scale, 1.0f / clamp_scale);
-                moe_mxfp4_tc_v2_kernel<96, 128, 8, false><<<dim3(m_sub_grid, w2_nb, max_tc_e), 256, 0, stream>>>(
+                moe_mxfp4_tc_v2_kernel_cutlass<96, 128, 8, false><<<dim3(m_sub_grid, w2_nb, max_tc_e), 256, 0, stream>>>(
                     inter_scratch, g_pbuf.d_counts + 1, g_pbuf.d_tc_spans,
                     experts.w2_data, experts.w2_scale, o_grouped_scratch, L, H, 0.0f, 0.0f);
             } else if (eff_mode == 2) {
-                moe_mxfp4_tc_v2_kernel<80, 128, 8, true><<<dim3(m_sub_grid, w1_nb, max_tc_e), 256, 0, stream>>>(
+                moe_mxfp4_tc_v2_kernel_cutlass<80, 128, 8, true><<<dim3(m_sub_grid, w1_nb, max_tc_e), 256, 0, stream>>>(
                     x_grouped_scratch, g_pbuf.d_counts + 1, g_pbuf.d_tc_spans,
                     experts.w1_data, experts.w1_scale, inter_scratch, H, L, clamp_scale, 1.0f / clamp_scale);
-                moe_mxfp4_tc_v2_kernel<80, 128, 8, false><<<dim3(m_sub_grid, w2_nb, max_tc_e), 256, 0, stream>>>(
+                moe_mxfp4_tc_v2_kernel_cutlass<80, 128, 8, false><<<dim3(m_sub_grid, w2_nb, max_tc_e), 256, 0, stream>>>(
                     inter_scratch, g_pbuf.d_counts + 1, g_pbuf.d_tc_spans,
                     experts.w2_data, experts.w2_scale, o_grouped_scratch, L, H, 0.0f, 0.0f);
             } else {
-                moe_mxfp4_tc_v2_kernel<64, 128, 8, true><<<dim3(m_sub_grid, w1_nb, max_tc_e), 256, 0, stream>>>(
+                moe_mxfp4_tc_v2_kernel_cutlass<64, 128, 8, true><<<dim3(m_sub_grid, w1_nb, max_tc_e), 256, 0, stream>>>(
                     x_grouped_scratch, g_pbuf.d_counts + 1, g_pbuf.d_tc_spans,
                     experts.w1_data, experts.w1_scale, inter_scratch, H, L, clamp_scale, 1.0f / clamp_scale);
-                moe_mxfp4_tc_v2_kernel<64, 128, 8, false><<<dim3(m_sub_grid, w2_nb, max_tc_e), 256, 0, stream>>>(
+                moe_mxfp4_tc_v2_kernel_cutlass<64, 128, 8, false><<<dim3(m_sub_grid, w2_nb, max_tc_e), 256, 0, stream>>>(
                     inter_scratch, g_pbuf.d_counts + 1, g_pbuf.d_tc_spans,
                     experts.w2_data, experts.w2_scale, o_grouped_scratch, L, H, 0.0f, 0.0f);
             }
 
             // 5. Zero-atomic deterministic FP32 weighted top-10 combine directly into out_latent [T, 768]!
-            moe_combine_grouped_kernel<<<T, 192, 0, stream>>>(
+            moe_combine_grouped_kernel_cutlass<<<T, 192, 0, stream>>>(
                 o_grouped_scratch, g_pbuf.d_slot_to_pos, topk_weights, out_latent, T, TOP_K, L);
             return;
         }
 
         // 1. GPU-only 512-bin histogram + prefix scan + mixed-tile (small/64/32/16) emission (ZERO CPU sync!)
-        moe_prefill_bucket_tiles_kernel<<<1, 256, 0, stream>>>(
+        moe_prefill_bucket_tiles_kernel_cutlass<<<1, 256, 0, stream>>>(
             topk_ids, total_slots, E,
             g_pbuf.d_cur, g_pbuf.d_counts,
             g_pbuf.d_small_ids, g_pbuf.d_small_offs, g_pbuf.d_small_cnts,
             g_pbuf.d_t64, g_pbuf.d_t32, g_pbuf.d_t16);
 
         // 2. Parallel scatter + contiguous gather of x_latent
-        moe_prefill_scatter_kernel<<<(total_slots + 255) / 256, 256, 0, stream>>>(
+        moe_prefill_scatter_kernel_cutlass<<<(total_slots + 255) / 256, 256, 0, stream>>>(
             topk_ids, topk_weights, total_slots, TOP_K, E,
             g_pbuf.d_cur, gather_idx_scratch, gather_wt_scratch, g_pbuf.d_slot_to_pos);
 
-        moe_gather_latent_kernel<<<total_slots, 128, 0, stream>>>(
+        moe_gather_latent_kernel_cutlass<<<total_slots, 128, 0, stream>>>(
             x_latent, gather_idx_scratch, x_grouped_scratch, total_slots, L);
 
         // 3. Small-count experts (cnt <= 8): register-resident MXFP4 GEMV -> o_grouped
@@ -5436,14 +5436,14 @@ void launch_moe_mxfp4_latent(
             // Compact small-W1 grid (gridDim.y <= 32) avoids launching 229,376 empty CTAs per layer at T=4K/8K!
             const int small_gy = (T >= 1024) ? std::min(max_small, 32) : max_small;
             dim3 gw1((H + WARPS_S - 1) / WARPS_S, small_gy);
-            moe_grouped_mxfp4_w1_small_dev_kernel<<<gw1, WARPS_S * 32, 0, stream>>>(
+            moe_grouped_mxfp4_w1_small_dev_kernel_cutlass<<<gw1, WARPS_S * 32, 0, stream>>>(
                 x_grouped_scratch, g_pbuf.d_counts + 0,
                 g_pbuf.d_small_ids, g_pbuf.d_small_offs, g_pbuf.d_small_cnts,
                 experts.w1_data, experts.w1_scale, inter_scratch,
                 H, L, clamp_scale, 1.0f / clamp_scale);
 
             dim3 gw2((L + WARPS_S - 1) / WARPS_S, max_small);
-            moe_grouped_mxfp4_w2_small_dev_kernel<<<gw2, WARPS_S * 32, 0, stream>>>(
+            moe_grouped_mxfp4_w2_small_dev_kernel_cutlass<<<gw2, WARPS_S * 32, 0, stream>>>(
                 inter_scratch, g_pbuf.d_counts + 0,
                 g_pbuf.d_small_ids, g_pbuf.d_small_offs, g_pbuf.d_small_cnts,
                 experts.w2_data, experts.w2_scale, o_grouped_scratch,
@@ -5454,13 +5454,13 @@ void launch_moe_mxfp4_latent(
         //    Using BN=128 for W2 cuts inter_scratch [40960, 4096] (335 MB) L2/DRAM reads in half (6 vs 12 N-tiles)!
         static bool s_carveout_set = false;
         if (!s_carveout_set) {
-            cudaFuncSetAttribute(moe_mxfp4_tc_pipelined_kernel<64, 128, 8, true>,
+            cudaFuncSetAttribute(moe_mxfp4_tc_pipelined_kernel_cutlass<64, 128, 8, true>,
                 cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-            cudaFuncSetAttribute(moe_mxfp4_tc_pipelined_kernel<64, 128, 8, false>,
+            cudaFuncSetAttribute(moe_mxfp4_tc_pipelined_kernel_cutlass<64, 128, 8, false>,
                 cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-            cudaFuncSetAttribute(moe_mxfp4_tc_pipelined_kernel<32, 128, 8, true>,
+            cudaFuncSetAttribute(moe_mxfp4_tc_pipelined_kernel_cutlass<32, 128, 8, true>,
                 cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-            cudaFuncSetAttribute(moe_mxfp4_tc_pipelined_kernel<32, 128, 8, false>,
+            cudaFuncSetAttribute(moe_mxfp4_tc_pipelined_kernel_cutlass<32, 128, 8, false>,
                 cudaFuncAttributePreferredSharedMemoryCarveout, 100);
             s_carveout_set = true;
         }
@@ -5471,31 +5471,31 @@ void launch_moe_mxfp4_latent(
         const int w2_nb = (L + 127) / 128;
 
         // BM=64 main tiles (4x FP4 decode reuse!)
-        moe_mxfp4_tc_pipelined_kernel<64, 128, 8, true><<<dim3(w1_nb, max_t64), 256, 0, stream>>>(
+        moe_mxfp4_tc_pipelined_kernel_cutlass<64, 128, 8, true><<<dim3(w1_nb, max_t64), 256, 0, stream>>>(
             x_grouped_scratch, g_pbuf.d_counts + 1, g_pbuf.d_t64,
             experts.w1_data, experts.w1_scale, inter_scratch, H, L, clamp_scale, 1.0f / clamp_scale);
-        moe_mxfp4_tc_pipelined_kernel<64, 128, 8, false><<<dim3(w2_nb, max_t64), 256, 0, stream>>>(
+        moe_mxfp4_tc_pipelined_kernel_cutlass<64, 128, 8, false><<<dim3(w2_nb, max_t64), 256, 0, stream>>>(
             inter_scratch, g_pbuf.d_counts + 1, g_pbuf.d_t64,
             experts.w2_data, experts.w2_scale, o_grouped_scratch, L, H, 0.0f, 0.0f);
 
         // BM=32 medium tiles
-        moe_mxfp4_tc_pipelined_kernel<32, 128, 8, true><<<dim3(w1_nb, max_t32), 256, 0, stream>>>(
+        moe_mxfp4_tc_pipelined_kernel_cutlass<32, 128, 8, true><<<dim3(w1_nb, max_t32), 256, 0, stream>>>(
             x_grouped_scratch, g_pbuf.d_counts + 2, g_pbuf.d_t32,
             experts.w1_data, experts.w1_scale, inter_scratch, H, L, clamp_scale, 1.0f / clamp_scale);
-        moe_mxfp4_tc_pipelined_kernel<32, 128, 8, false><<<dim3(w2_nb, max_t32), 256, 0, stream>>>(
+        moe_mxfp4_tc_pipelined_kernel_cutlass<32, 128, 8, false><<<dim3(w2_nb, max_t32), 256, 0, stream>>>(
             inter_scratch, g_pbuf.d_counts + 2, g_pbuf.d_t32,
             experts.w2_data, experts.w2_scale, o_grouped_scratch, L, H, 0.0f, 0.0f);
 
         // BM=16 tail tiles (zero padding waste for remainder rows!)
-        moe_mxfp4_tc_pipelined_kernel<16, 128, 8, true><<<dim3(w1_nb, max_t16), 256, 0, stream>>>(
+        moe_mxfp4_tc_pipelined_kernel_cutlass<16, 128, 8, true><<<dim3(w1_nb, max_t16), 256, 0, stream>>>(
             x_grouped_scratch, g_pbuf.d_counts + 3, g_pbuf.d_t16,
             experts.w1_data, experts.w1_scale, inter_scratch, H, L, clamp_scale, 1.0f / clamp_scale);
-        moe_mxfp4_tc_pipelined_kernel<16, 128, 8, false><<<dim3(w2_nb, max_t16), 256, 0, stream>>>(
+        moe_mxfp4_tc_pipelined_kernel_cutlass<16, 128, 8, false><<<dim3(w2_nb, max_t16), 256, 0, stream>>>(
             inter_scratch, g_pbuf.d_counts + 3, g_pbuf.d_t16,
             experts.w2_data, experts.w2_scale, o_grouped_scratch, L, H, 0.0f, 0.0f);
 
         // 5. Zero-atomic deterministic FP32 weighted top-10 combine directly into out_latent [T, 768]!
-        moe_combine_grouped_kernel<<<T, 192, 0, stream>>>(
+        moe_combine_grouped_kernel_cutlass<<<T, 192, 0, stream>>>(
             o_grouped_scratch, g_pbuf.d_slot_to_pos, topk_weights, out_latent, T, TOP_K, L);
         return;
     }
@@ -5524,13 +5524,13 @@ void launch_moe_mxfp4_latent(
     }();
     if (env_w1_t1_flash1536 && experts.latent_dim == 1536 && (experts.hidden_dim & 31) == 0) {
         dim3 grid_w1(experts.hidden_dim >> 5, total_slots);
-        moe_mxfp4_w1_clamped_relu2_flash1536_kernel<<<grid_w1, 256, 0, stream>>>(
+        moe_mxfp4_w1_clamped_relu2_flash1536_kernel_cutlass<<<grid_w1, 256, 0, stream>>>(
             x_latent, topk_ids, experts.w1_data, experts.w1_scale, inter_scratch,
             TOP_K, experts.num_experts, experts.hidden_dim, clamp_scale, 1.0f / clamp_scale, act_mask_t1);
     } else {
         constexpr int WARPS_W1 = 8; // 8 output rows per block -> 512 blocks along N=4096
         dim3 grid_w1((experts.hidden_dim + WARPS_W1 - 1) / WARPS_W1, total_slots);
-        moe_mxfp4_w1_clamped_relu2_kernel<<<grid_w1, WARPS_W1 * 32, 0, stream>>>(
+        moe_mxfp4_w1_clamped_relu2_kernel_cutlass<<<grid_w1, WARPS_W1 * 32, 0, stream>>>(
             x_latent, topk_ids, experts.w1_data, experts.w1_scale, inter_scratch,
             T, TOP_K, experts.num_experts, experts.hidden_dim, experts.latent_dim, clamp_scale, 1.0f / clamp_scale,
             act_mask_t1_u8);
@@ -5540,28 +5540,28 @@ void launch_moe_mxfp4_latent(
         const int num_stripes = experts.latent_dim >> 8; // 3 on Nano (768), 6 on Flash (1536)
         const int split_k = 8; // 10 experts * 3 stripes * 8 = 240 CTAs -> saturates GB10 & RTX!
         dim3 grid_w2(num_stripes * split_k, total_slots);
-        moe_w2_kmajor_sparse_t1_kernel<256><<<grid_w2, 256, 0, stream>>>(
+        moe_w2_kmajor_sparse_t1_kernel_cutlass<256><<<grid_w2, 256, 0, stream>>>(
             inter_scratch, act_mask_t1, topk_ids, topk_weights,
             experts.w2_kmajor, out_accum_f32,
             TOP_K, experts.num_experts, experts.hidden_dim, experts.latent_dim, split_k);
     } else {
         constexpr int WARPS_W2 = 4; // 4 output rows per block -> 192 blocks along N=768
         dim3 grid_w2((experts.latent_dim + WARPS_W2 - 1) / WARPS_W2, total_slots);
-        moe_mxfp4_w2_accum_kernel<<<grid_w2, WARPS_W2 * 32, 0, stream>>>(
+        moe_mxfp4_w2_accum_kernel_cutlass<<<grid_w2, WARPS_W2 * 32, 0, stream>>>(
             inter_scratch, topk_ids, topk_weights, experts.w2_data, experts.w2_scale,
             out_accum_f32, T, TOP_K, experts.num_experts, experts.hidden_dim, experts.latent_dim);
     }
 
     int64_t out_numel = static_cast<int64_t>(T) * experts.latent_dim;
     int blocks = static_cast<int>((out_numel + 255) / 256);
-    f32_to_bf16_kernel<<<blocks, 256, 0, stream>>>(out_accum_f32, out_latent, out_numel);
+    f32_to_bf16_kernel_cutlass<<<blocks, 256, 0, stream>>>(out_accum_f32, out_latent, out_numel);
 }
 
 int launch_test_fp4_bf16_lut_parity(cudaStream_t stream) {
     int32_t* d_mm = nullptr;
     NC_CUDA_CHECK(cudaMalloc(&d_mm, sizeof(int32_t)));
     NC_CUDA_CHECK(cudaMemsetAsync(d_mm, 0, sizeof(int32_t), stream));
-    test_fp4_lut_parity_kernel<<<256, 256, 0, stream>>>(d_mm);
+    test_fp4_lut_parity_kernel_cutlass<<<256, 256, 0, stream>>>(d_mm);
     int32_t h_mm = 0;
     NC_CUDA_CHECK(cudaMemcpyAsync(&h_mm, d_mm, sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
     NC_CUDA_CHECK(cudaStreamSynchronize(stream));
@@ -5573,7 +5573,7 @@ int launch_test_qmma_mxf8f4_impulse(cudaStream_t stream) {
     int32_t* d_mm = nullptr;
     NC_CUDA_CHECK(cudaMalloc(&d_mm, sizeof(int32_t)));
     NC_CUDA_CHECK(cudaMemsetAsync(d_mm, 0, sizeof(int32_t), stream));
-    test_qmma_mxf8f4_impulse_kernel<<<1, 32, 0, stream>>>(d_mm);
+    test_qmma_mxf8f4_impulse_kernel_cutlass<<<1, 32, 0, stream>>>(d_mm);
     int32_t h_mm = 0;
     NC_CUDA_CHECK(cudaMemcpyAsync(&h_mm, d_mm, sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
     NC_CUDA_CHECK(cudaStreamSynchronize(stream));
@@ -5619,7 +5619,7 @@ int launch_test_w2_kmajor_impulse(cudaStream_t stream) {
     int32_t* d_mm = nullptr;
     NC_CUDA_CHECK(cudaMalloc(&d_mm, sizeof(int32_t)));
     NC_CUDA_CHECK(cudaMemsetAsync(d_mm, 0, sizeof(int32_t), stream));
-    test_w2_kmajor_impulse_kernel<<<1, 32, 0, stream>>>(d_mm);
+    test_w2_kmajor_impulse_kernel_cutlass<<<1, 32, 0, stream>>>(d_mm);
     int32_t h_mm = 0;
     NC_CUDA_CHECK(cudaMemcpyAsync(&h_mm, d_mm, sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
     NC_CUDA_CHECK(cudaStreamSynchronize(stream));
@@ -5660,11 +5660,11 @@ void launch_moe_mxfp4_prefill_v4_explicit(
         static MoeExpertSpan* d_leg_spans = nullptr;
         if (!d_leg_spans) NC_CUDA_CHECK(cudaMalloc(&d_leg_spans, 512 * sizeof(MoeExpertSpan)));
         const int small_max = qmma_mode ? 0 : MOE_SMALL_MAX_M;
-        moe_prefill_bucket_v2_kernel<<<1, 256, 0, stream>>>(
+        moe_prefill_bucket_v2_kernel_cutlass<<<1, 256, 0, stream>>>(
             topk_ids, total_slots, E, small_max,
             g_cbuf.d_cur, g_cbuf.d_counts,
             g_cbuf.d_small_ids, g_cbuf.d_small_offs, g_cbuf.d_small_cnts, d_leg_spans);
-        moe_prefill_scatter_kernel<<<(total_slots + 255) / 256, 256, 0, stream>>>(
+        moe_prefill_scatter_kernel_cutlass<<<(total_slots + 255) / 256, 256, 0, stream>>>(
             topk_ids, topk_weights, total_slots, TOP_K, E,
             g_cbuf.d_cur, gather_idx_scratch, gather_wt_scratch, g_cbuf.d_slot_to_pos);
         const int w1_nb = (H + 127) / 128;
@@ -5680,56 +5680,56 @@ void launch_moe_mxfp4_prefill_v4_explicit(
             uint8_t* x_grp_sc  = x_grp_fp8 + grp_sc_off;
             uint8_t* x_pre_fp8 = x_grp_fp8 + pre_fp8_off;
             uint8_t* x_pre_sc  = x_grp_fp8 + pre_sc_off;
-            moe_quantize_x_mxfp8_perm_kernel<<<T, 128, 0, stream>>>(x_latent, x_pre_fp8, x_pre_sc, T, L);
-            moe_gather_mxfp8_perm_kernel<<<total_slots, 128, 0, stream>>>(
+            moe_quantize_x_mxfp8_perm_kernel_cutlass<<<T, 128, 0, stream>>>(x_latent, x_pre_fp8, x_pre_sc, T, L);
+            moe_gather_mxfp8_perm_kernel_cutlass<<<total_slots, 128, 0, stream>>>(
                 x_pre_fp8, x_pre_sc, gather_idx_scratch, x_grp_fp8, x_grp_sc, total_slots, L);
             uint8_t* inter_fp8 = reinterpret_cast<uint8_t*>(inter_scratch);
             uint8_t* inter_sc  = inter_fp8 + ((static_cast<size_t>(total_slots) * H + 255) & ~size_t(255));
             const int max_tc_e = std::min(E, total_slots);
             if (use_bm96) {
-                moe_mxfp4_qmma_kernel<96, 128, 8, true><<<dim3(m_sub_grid, w1_nb, max_tc_e), 256, 0, stream>>>(
+                moe_mxfp4_qmma_kernel_cutlass<96, 128, 8, true><<<dim3(m_sub_grid, w1_nb, max_tc_e), 256, 0, stream>>>(
                     x_grp_fp8, x_grp_sc, g_cbuf.d_counts + 1, d_leg_spans,
                     experts.w1_data, experts.w1_scale, inter_fp8, inter_sc, H, L, clamp_scale, 1.0f / clamp_scale);
-                moe_mxfp4_qmma_kernel<96, 128, 8, false><<<dim3(m_sub_grid, w2_nb, max_tc_e), 256, 0, stream>>>(
+                moe_mxfp4_qmma_kernel_cutlass<96, 128, 8, false><<<dim3(m_sub_grid, w2_nb, max_tc_e), 256, 0, stream>>>(
                     inter_fp8, inter_sc, g_cbuf.d_counts + 1, d_leg_spans,
                     experts.w2_data, experts.w2_scale, o_grouped_scratch, nullptr, L, H, 0.0f, 0.0f);
             } else {
-                moe_mxfp4_qmma_kernel<64, 128, 8, true><<<dim3(m_sub_grid, w1_nb, max_tc_e), 256, 0, stream>>>(
+                moe_mxfp4_qmma_kernel_cutlass<64, 128, 8, true><<<dim3(m_sub_grid, w1_nb, max_tc_e), 256, 0, stream>>>(
                     x_grp_fp8, x_grp_sc, g_cbuf.d_counts + 1, d_leg_spans,
                     experts.w1_data, experts.w1_scale, inter_fp8, inter_sc, H, L, clamp_scale, 1.0f / clamp_scale);
-                moe_mxfp4_qmma_kernel<64, 128, 8, false><<<dim3(m_sub_grid, w2_nb, max_tc_e), 256, 0, stream>>>(
+                moe_mxfp4_qmma_kernel_cutlass<64, 128, 8, false><<<dim3(m_sub_grid, w2_nb, max_tc_e), 256, 0, stream>>>(
                     inter_fp8, inter_sc, g_cbuf.d_counts + 1, d_leg_spans,
                     experts.w2_data, experts.w2_scale, o_grouped_scratch, nullptr, L, H, 0.0f, 0.0f);
             }
         } else {
-            moe_gather_latent_kernel<<<total_slots, 128, 0, stream>>>(
+            moe_gather_latent_kernel_cutlass<<<total_slots, 128, 0, stream>>>(
                 x_latent, gather_idx_scratch, x_grouped_scratch, total_slots, L);
             const int max_small = std::min(E, total_slots);
             constexpr int WARPS_S = 4;
-            moe_grouped_mxfp4_w1_small_dev_kernel<<<dim3((H + WARPS_S - 1) / WARPS_S, max_small), WARPS_S * 32, 0, stream>>>(
+            moe_grouped_mxfp4_w1_small_dev_kernel_cutlass<<<dim3((H + WARPS_S - 1) / WARPS_S, max_small), WARPS_S * 32, 0, stream>>>(
                 x_grouped_scratch, g_cbuf.d_counts + 0, g_cbuf.d_small_ids, g_cbuf.d_small_offs, g_cbuf.d_small_cnts,
                 experts.w1_data, experts.w1_scale, inter_scratch, H, L, clamp_scale, 1.0f / clamp_scale);
-            moe_grouped_mxfp4_w2_small_dev_kernel<<<dim3((L + WARPS_S - 1) / WARPS_S, max_small), WARPS_S * 32, 0, stream>>>(
+            moe_grouped_mxfp4_w2_small_dev_kernel_cutlass<<<dim3((L + WARPS_S - 1) / WARPS_S, max_small), WARPS_S * 32, 0, stream>>>(
                 inter_scratch, g_cbuf.d_counts + 0, g_cbuf.d_small_ids, g_cbuf.d_small_offs, g_cbuf.d_small_cnts,
                 experts.w2_data, experts.w2_scale, o_grouped_scratch, H, L);
             const int max_tc_e = std::min(E, (total_slots / (MOE_SMALL_MAX_M + 1)) + 1);
             if (use_bm96) {
-                moe_mxfp4_tc_v2_kernel<96, 128, 8, true><<<dim3(m_sub_grid, w1_nb, max_tc_e), 256, 0, stream>>>(
+                moe_mxfp4_tc_v2_kernel_cutlass<96, 128, 8, true><<<dim3(m_sub_grid, w1_nb, max_tc_e), 256, 0, stream>>>(
                     x_grouped_scratch, g_cbuf.d_counts + 1, d_leg_spans,
                     experts.w1_data, experts.w1_scale, inter_scratch, H, L, clamp_scale, 1.0f / clamp_scale);
-                moe_mxfp4_tc_v2_kernel<96, 128, 8, false><<<dim3(m_sub_grid, w2_nb, max_tc_e), 256, 0, stream>>>(
+                moe_mxfp4_tc_v2_kernel_cutlass<96, 128, 8, false><<<dim3(m_sub_grid, w2_nb, max_tc_e), 256, 0, stream>>>(
                     inter_scratch, g_cbuf.d_counts + 1, d_leg_spans,
                     experts.w2_data, experts.w2_scale, o_grouped_scratch, L, H, 0.0f, 0.0f);
             } else {
-                moe_mxfp4_tc_v2_kernel<64, 128, 8, true><<<dim3(m_sub_grid, w1_nb, max_tc_e), 256, 0, stream>>>(
+                moe_mxfp4_tc_v2_kernel_cutlass<64, 128, 8, true><<<dim3(m_sub_grid, w1_nb, max_tc_e), 256, 0, stream>>>(
                     x_grouped_scratch, g_cbuf.d_counts + 1, d_leg_spans,
                     experts.w1_data, experts.w1_scale, inter_scratch, H, L, clamp_scale, 1.0f / clamp_scale);
-                moe_mxfp4_tc_v2_kernel<64, 128, 8, false><<<dim3(m_sub_grid, w2_nb, max_tc_e), 256, 0, stream>>>(
+                moe_mxfp4_tc_v2_kernel_cutlass<64, 128, 8, false><<<dim3(m_sub_grid, w2_nb, max_tc_e), 256, 0, stream>>>(
                     inter_scratch, g_cbuf.d_counts + 1, d_leg_spans,
                     experts.w2_data, experts.w2_scale, o_grouped_scratch, L, H, 0.0f, 0.0f);
             }
         }
-        moe_combine_grouped_kernel<<<T, 192, 0, stream>>>(
+        moe_combine_grouped_kernel_cutlass<<<T, 192, 0, stream>>>(
             o_grouped_scratch, g_cbuf.d_slot_to_pos, topk_weights, out_latent, T, TOP_K, L);
         return;
     }

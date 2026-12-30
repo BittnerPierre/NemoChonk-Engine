@@ -147,7 +147,8 @@ void launch_rdma_allreduce_bf16_rs_ag_wide(
     cudaStream_t stream,
     size_t split_after_pairs = 0,
     cudaEvent_t split_event = nullptr,
-    __nv_bfloat16* out1_owned = nullptr);   // Round 20 Bet 2a: optional compact owner copy of out1_normed
+    __nv_bfloat16* out1_owned = nullptr,    // Round 20 Bet 2a: optional compact owner copy of out1_normed
+    const __nv_bfloat16* in_owned_b = nullptr); // Round 30 TP=2 Owned-Wide: optional owned routed_out summed into reduced in_partial
 
 // Round 20 Bet 1: Fused RS + WideResidual + Dual RMSNorm + bit-exact FITQ2 A8 rot-quant + A8 Row AG
 //   - Cuts AG wire by 48.3% (5,824 B/row vs 11,264 B/row BF16) and eliminates receiver fitq_rot_quant_a8_decode!
@@ -173,7 +174,11 @@ void launch_rdma_allreduce_bf16_rs_ag_wide_a8(
     int T, int D, int num_streams, float eps,
     cudaStream_t stream,
     size_t split_after_pairs = 0,
-    cudaEvent_t split_event = nullptr);
+    cudaEvent_t split_event = nullptr,
+    const __nv_bfloat16* in_owned_b = nullptr,
+    const int* stripe_end_pairs = nullptr,
+    int n_stripe_ends = 0,
+    cudaEvent_t* stripe_events = nullptr); // Round 30 TP=2 Owned-Wide: optional owned routed_out summed into reduced in_partial
 
 // Round 20 Bet 1: Tiny AllGather of owner-computed rank-grouped `w_decay_beta_full` ([N_owned_padded, 4*db_local])
 //   scatters each rank's `[rank*db_local .. (rank+1)*db_local)` slice directly into `db_out[global_t, db_local]`!
@@ -297,11 +302,48 @@ void launch_rdma_gdp_owner_wo_a8_rs(
     int T, float eps,
     cudaStream_t stream);
 
+// Round 31 P1 (FITQ2 TP=2 Owner Shared W2) & Round 32 Bet D (5C-PQ GDP wo_peer, K%128==0):
+// Peer-to-peer A8 intermediate swap (peer's owned rows -> contiguous dst)
+void launch_rdma_tp2_a8_peer_swap(
+    const RdmaDevChannel& ch,
+    const uint32_t* src_aq,
+    const float* src_asc,
+    const float* src_asum,
+    uint32_t* dst_aq,
+    float* dst_asc,
+    float* dst_asum,
+    int mb, int K,
+    cudaStream_t stream);
+
+// Round 32 Bet D (5C-PQ): Replicated-column BF16 row AllGather (e.g. idx_wk_wproj [N_owned, 136] -> [T, 136], cols%8==0)
+void launch_rdma_allgather_bf16_rows(
+    const RdmaDevChannel& ch,
+    const __nv_bfloat16* src_owned,
+    __nv_bfloat16* dst_full,
+    int T, int cols,
+    cudaStream_t stream);
+
+// Round 32 Bet D (5C-PQ): Prepared-Query DSA exchange (local keep + peer swap in <=1920-row packets < 2 MiB)
+void launch_rdma_tp2_dsa_pq_exchange(
+    const RdmaDevChannel& ch,
+    const uint8_t* src_q_fp8,      // [n_wide_long, dsa_h * 128]
+    const float* src_weights,      // [n_wide_long, dsa_h]
+    uint8_t* dst_q_fp8,            // [n_dsa_own, dsa_h * 128]
+    float* dst_weights,            // [n_dsa_own, dsa_h]
+    const int32_t* d_local_src,    // [n_local]
+    const int32_t* d_local_dst,    // [n_local]
+    int n_local,
+    const int32_t* d_send_src,     // [n_xfer] (-1 = pad)
+    const int32_t* d_recv_dst,     // [n_xfer] (-1 = pad)
+    int n_xfer,
+    int dsa_h,
+    cudaStream_t stream);
+
 // Round 20 Bet 2: Owner-FFN Local WideResidual + Pure A8 Row AG (ZERO shared_out RS!)
 void launch_rdma_wide_local_ag_a8(
     const RdmaDevChannel& ch,
     __nv_bfloat16* wide_streams,            // [T, 3, D]
-    const __nv_bfloat16* in_owned,          // [N_owned_padded, D] complete owner FFN output
+    const __nv_bfloat16* in_owned,          // [N_owned_padded, D] complete owner FFN output (or partial 0 if in_owned_c != nullptr)
     const __nv_bfloat16* write_logit,       // [3]
     const __nv_bfloat16* retention_logit,   // [3]
     float max_forget,
@@ -323,7 +365,10 @@ void launch_rdma_wide_local_ag_a8(
     cudaEvent_t* stripe_events = nullptr,
     int max_stripe_events = 0,
     cudaEvent_t last_pack_event = nullptr,
-    const __nv_bfloat16* in_owned_b = nullptr);
+    const __nv_bfloat16* in_owned_b = nullptr,
+    const __nv_bfloat16* in_owned_c = nullptr,
+    const int* stripe_end_macros = nullptr,
+    int n_stripe_ends = 0);
 
 // Round 20 Bet 2: Owner-FFN Local WideResidual + Pure BF16 Row AG (non-GDP next block / final block)
 void launch_rdma_wide_local_ag_bf16(
@@ -343,7 +388,8 @@ void launch_rdma_wide_local_ag_bf16(
     cudaStream_t stream,
     size_t split_after_macros = 0,
     cudaEvent_t split_event = nullptr,
-    const __nv_bfloat16* in_owned_b = nullptr);
+    const __nv_bfloat16* in_owned_b = nullptr,
+    const __nv_bfloat16* in_owned_c = nullptr);
 
 // Round 5 Bet 1 (P7B): Chunked Overlapped AllGather of owner-computed MoE shortcut outputs
 //   - Packs [latent_owned (L BF16) | topk_ids_owned (top_k i32) | topk_wt_owned (top_k f32)]

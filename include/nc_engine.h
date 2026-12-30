@@ -251,6 +251,19 @@ private:
         __nv_bfloat16* out,
         bool defer_allreduce = false);
 
+    // Round 32 Bet B & Bet D (FITQ2 TP=2): Optional scratch remap & precomputed 5C-PQ view for SMQA+MoE (0 B extra RAM).
+    struct SmqaScratchView {
+        __nv_bfloat16* smqa_attn_out  = nullptr;
+        __nv_bfloat16* idx_q_norm     = nullptr;
+        __nv_bfloat16* idx_q_raw      = nullptr;
+        uint8_t*       idx_q_fp8      = nullptr;
+        int32_t*       idx_topk       = nullptr;
+        bool           precomputed_pq = false;
+        cudaEvent_t    wait_idx_kw_ev = nullptr;
+        cudaEvent_t    wait_pq_ev     = nullptr;
+        cudaEvent_t    wait_wqkv_ev   = nullptr;
+    };
+
     void run_sparse_mqa_layer(
         const SparseMqaLayerWeights& smqa,
         int cache_layer_idx,
@@ -260,7 +273,8 @@ private:
         __nv_bfloat16* out,
         int slot_idx,
         bool defer_allreduce = false,
-        bool precomputed_qkv = false);
+        bool precomputed_qkv = false,
+        const SmqaScratchView* scratch_ovr = nullptr);
 
     // Round 20 Bet 3: Query-Parallel 32-head SMQA on compact RDMA owner rows (ZERO normed_a AG / topk AG / wo RS!)
     void run_sparse_mqa_layer_qp(
@@ -570,6 +584,7 @@ private:
         float* idx_weights           = nullptr; // [max_batch, 4]
         float* idx_scores            = nullptr; // [max_score_rows, max_seq_len]
         int32_t* idx_topk            = nullptr; // [max_batch, 2048]
+        int32_t* d_pq_map            = nullptr; // [4 * (max_batch/2)] 5C-PQ row permutation tables (0.125 MiB)
 
         // MoE & Dense FFN scratch (dedicated buffers so moe_stream never aliases main_stream!)
         float* moe_router_logits     = nullptr; // [max_batch, 512]

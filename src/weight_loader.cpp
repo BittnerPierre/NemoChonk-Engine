@@ -1131,6 +1131,19 @@ bool load_moe_layer_fitq2(
                            ls + ".in.shared_experts.w2.signs", D, SH_local, moe.shared_w2, stream))
         return false;
 
+    // Round 31 P1 (FITQ2 TP=2 Owner-Computed Shared W2):
+    // Load complementary packed shared_w2 K-shard (+433.94 MiB/rank; offset by Option-C shadow budget deduction in engine.cu).
+    static const bool env_tp2_owner_sh_w2 = []() {
+        const char* e = std::getenv("NC_FITQ2_TP2_OWNER_SHARED_W2");
+        return e ? (std::atoi(e) != 0) : true;
+    }();
+    if (env_tp2_owner_sh_w2 && tp == 2 && D == 5632 && has_wide_shortcut) {
+        const int peer_rank = 1 - rank;
+        if (!load_fitq2_pieces(arc, w, {{pfx + ".shared_experts.w2.weight", "", 0, D, peer_rank * SH_local, SH_local}},
+                               ls + ".in.shared_experts.w2.signs", D, SH_local, moe.shared_w2_peer, stream))
+            return false;
+    }
+
     // Round 20 Bet 2 (FITQ2 TP=4 main MoE layers only): Load-and-expand full shared.w1/w2 Option-C INT8 shadows
     // (+2.37 GiB net after zero-copy aliasing shared_w1.fitq_optc_shadow and adjusting sym_cap in engine.cu).
     static const bool env_owner_ffn_shadow = []() {
@@ -1877,9 +1890,9 @@ bool load_nemochonk_weights(const RuntimeConfig& rt, ModelWeights& w, cudaStream
                     cleanup_staging(); return false;
                 }
             }
-            if (is_fitq2 && tp == 4 && D == 5632) {
-                // Round 20 Bet 1: Load full rank-grouped w_decay_beta_full [160, 5632] BF16 (+54.1 MB net)
-                // and view rank-sharded w_decay_beta [40, 5632] directly inside it (0-copy, decode bit-identical!).
+            if (is_fitq2 && (tp == 2 || tp == 4) && D == 5632) {
+                // Round 20 Bet 1 (TP=4) + Round 30 Bet 2 (TP=2): Load full rank-grouped w_decay_beta_full [160, 5632] BF16
+                // (+34.4 MiB net on TP=2, +54.1 MiB on TP=4) and view rank-sharded w_decay_beta directly inside it (0-copy!).
                 std::vector<LinearPiece> db_full_pieces;
                 db_full_pieces.reserve(static_cast<size_t>(tp * 2));
                 for (int r = 0; r < tp; ++r) {
@@ -1934,6 +1947,22 @@ bool load_nemochonk_weights(const RuntimeConfig& rt, ModelWeights& w, cudaStream
                     if (!load_fitq2_pieces(arc, w, wo_full_pieces, ls + ".in.attention.wo.signs",
                                            D, gdp_o_full, blk.gdp.wo_full, stream,
                                            /*expand_optc_and_drop_streams=*/true)) {
+                        cleanup_staging(); return false;
+                    }
+                }
+                // Round 32 Bet D (FITQ2 TP=2, 12 pre-SMQA gdp_only blocks): Load complementary wo_peer [5632, 1280] FQ5
+                // (+51.83 MiB/rank; 100% funded by Bet A's -194.1 MiB FitqStreamWorkspace reclamation -> -142.3 MiB net!).
+                static const bool env_tp2_gdp_smqa_5cpq = []() {
+                    const char* e = std::getenv("NC_FITQ2_TP2_GDP_SMQA_5CPQ");
+                    return e ? (std::atoi(e) != 0) : true;
+                }();
+                if (env_tp2_gdp_smqa_5cpq && is_pre_qp_smqa && tp == 2 && D == 5632) {
+                    const int peer_rank = 1 - rank;
+                    std::vector<LinearPiece> wo_peer_pieces = {
+                        {mpfx + ".attention.wo.weight", "", 0, D, peer_rank * gdp_o_loc, gdp_o_loc},
+                    };
+                    if (!load_fitq2_pieces(arc, w, wo_peer_pieces, ls + ".in.attention.wo.signs",
+                                           D, gdp_o_loc, blk.gdp.wo_peer, stream)) {
                         cleanup_staging(); return false;
                     }
                 }

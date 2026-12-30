@@ -40,7 +40,7 @@ __device__ __forceinline__ float block_reduce_sum(float val, float* smem) {
     return res;
 }
 
-__global__ void embed_wide_init_kernel(
+__global__ void embed_wide_init_kernel_cutlass(
     const int* __restrict__ token_ids,
     const __nv_bfloat16* __restrict__ tok_embeddings,
     __nv_bfloat16* __restrict__ wide_streams,
@@ -76,7 +76,7 @@ __global__ void embed_wide_init_kernel(
 //   x_bf16         = bf16(mix)
 //   out            = bf16(float(x_bf16) * rsqrt(mean(float(x_bf16)^2) + eps) * float(weight))
 template <int BLOCK_THREADS, bool DO_WRITE, bool HAS_EXTRA, bool DO_READ1, bool DO_READ2>
-__global__ void wide_write_dual_read_rmsnorm_kernel(
+__global__ void wide_write_dual_read_rmsnorm_kernel_cutlass(
     __nv_bfloat16* __restrict__ wide_streams,
     const __nv_bfloat16* __restrict__ update,
     const __nv_bfloat16* __restrict__ extra_update,
@@ -205,7 +205,7 @@ __global__ void wide_write_dual_read_rmsnorm_kernel(
 // for Flash prefill (D=5632, T>16): lifts 52L wide_residual bandwidth from ~207 to ~223 GB/s (-15.6 ms / 4K chunk),
 // with 0-bit diff on wide_streams and cos >= 0.999999 on normed outputs.
 template <int BLOCK_THREADS, bool HAS_EXTRA, bool DO_READ1, bool DO_READ2>
-__global__ void wide_write_dual_read_rmsnorm_vec4_kernel(
+__global__ void wide_write_dual_read_rmsnorm_vec4_kernel_cutlass(
     __nv_bfloat16* __restrict__ wide_streams,
     const __nv_bfloat16* __restrict__ update,
     const __nv_bfloat16* __restrict__ extra_update,
@@ -348,7 +348,7 @@ __global__ void wide_write_dual_read_rmsnorm_vec4_kernel(
 }
 
 template <int BLOCK_THREADS, bool ADD_RESIDUAL>
-__global__ void rmsnorm_kernel(
+__global__ void rmsnorm_kernel_cutlass(
     const __nv_bfloat16* __restrict__ x,
     __nv_bfloat16* __restrict__ residual,
     const __nv_bfloat16* __restrict__ weight,
@@ -386,7 +386,7 @@ __global__ void rmsnorm_kernel(
 
 // Fused dual-update residual add + RMSNorm (eliminates dead double add_rmsnorm in MTP!)
 template <int BLOCK_THREADS>
-__global__ void add2_rmsnorm_kernel(
+__global__ void add2_rmsnorm_kernel_cutlass(
     const __nv_bfloat16* __restrict__ x1,
     const __nv_bfloat16* __restrict__ x2,
     __nv_bfloat16* __restrict__ residual,
@@ -423,7 +423,7 @@ __global__ void add2_rmsnorm_kernel(
 }
 
 template <int BLOCK_THREADS>
-__global__ void layernorm_kernel(
+__global__ void layernorm_kernel_cutlass(
     const __nv_bfloat16* __restrict__ x,
     const __nv_bfloat16* __restrict__ weight,
     const __nv_bfloat16* __restrict__ bias,
@@ -473,7 +473,7 @@ __device__ __forceinline__ size_t wr_mxfp8_lt_offset(int r, int g, int K) {
     return 512ULL * tile + 16ULL * (r & 31) + 4ULL * ((r >> 5) & 3) + (g & 3);
 }
 
-__global__ void clamped_relu2_kernel(
+__global__ void clamped_relu2_kernel_cutlass(
     const __nv_bfloat16* __restrict__ x,
     __nv_bfloat16* __restrict__ out,
     int64_t numel,
@@ -490,7 +490,7 @@ __global__ void clamped_relu2_kernel(
 
 // Round 3 Bet 1B Producer Fusion #1: Fused ClampedReLU2 -> exact BF16 round -> E4M3 + 128x4 UE8M0 scales!
 // Preserves exact unfused BF16 rounding point before amax/E4M3 quantization and zero-fills padded scale rows!
-__global__ void clamped_relu2_to_mxfp8_lt_kernel(
+__global__ void clamped_relu2_to_mxfp8_lt_kernel_cutlass(
     const __nv_bfloat16* __restrict__ x,
     uint8_t* __restrict__ dst_fp8,
     uint8_t* __restrict__ dst_scale_lt,
@@ -552,7 +552,7 @@ __global__ void clamped_relu2_to_mxfp8_lt_kernel(
 // Round 3 Bet 1B Producer Fusion #2 & #4: Wide-Residual Write + Read1 RMSNorm -> E4M3 + 128x4 UE8M0
 // Supports optional BF16 dual-emit for Read1 (when out1_bf16 != nullptr) and optional BF16 Read2!
 template <int BLOCK_THREADS, bool DO_WRITE, bool HAS_EXTRA, bool DUAL_BF16, bool DO_READ2>
-__global__ void wide_write_read_rmsnorm_to_mxfp8_lt_kernel(
+__global__ void wide_write_read_rmsnorm_to_mxfp8_lt_kernel_cutlass(
     __nv_bfloat16* __restrict__ wide_streams,
     const __nv_bfloat16* __restrict__ update,
     const __nv_bfloat16* __restrict__ extra_update,
@@ -695,7 +695,7 @@ void launch_embed_wide_init(
     cudaStream_t stream)
 {
     if (T <= 0) return;
-    embed_wide_init_kernel<<<T, 256, 0, stream>>>(
+    embed_wide_init_kernel_cutlass<<<T, 256, 0, stream>>>(
         token_ids, tok_embeddings, wide_streams, T, D, num_streams);
 }
 
@@ -708,7 +708,7 @@ void launch_wide_read_rmsnorm(
     cudaStream_t stream)
 {
     if (T <= 0) return;
-    wide_write_dual_read_rmsnorm_kernel<256, false, false, true, false><<<T, 256, 0, stream>>>(
+    wide_write_dual_read_rmsnorm_kernel_cutlass<256, false, false, true, false><<<T, 256, 0, stream>>>(
         const_cast<__nv_bfloat16*>(wide_streams),
         nullptr, nullptr, nullptr, nullptr, 0.0f,
         read_logit, norm_weight, out_normed,
@@ -745,27 +745,27 @@ void launch_wide_write_dual_read_rmsnorm(
 
     if (g_wide_vec4_fitq2_opt && T > 16 && D == 5632 && num_streams <= 3) {
         if (!has_extra && !has_r1 && !has_r2) {
-            wide_write_dual_read_rmsnorm_vec4_kernel<512, false, false, false><<<T, 512, 0, stream>>>(
+            wide_write_dual_read_rmsnorm_vec4_kernel_cutlass<512, false, false, false><<<T, 512, 0, stream>>>(
                 wide_streams, update, nullptr, write_logit, retention_logit, max_forget,
                 nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, T, D, num_streams, eps);
         } else if (!has_extra && has_r1 && !has_r2) {
-            wide_write_dual_read_rmsnorm_vec4_kernel<512, false, true, false><<<T, 512, 0, stream>>>(
+            wide_write_dual_read_rmsnorm_vec4_kernel_cutlass<512, false, true, false><<<T, 512, 0, stream>>>(
                 wide_streams, update, nullptr, write_logit, retention_logit, max_forget,
                 read1_logit, norm1_weight, out1_normed, nullptr, nullptr, nullptr, T, D, num_streams, eps);
         } else if (!has_extra && has_r1 && has_r2) {
-            wide_write_dual_read_rmsnorm_vec4_kernel<512, false, true, true><<<T, 512, 0, stream>>>(
+            wide_write_dual_read_rmsnorm_vec4_kernel_cutlass<512, false, true, true><<<T, 512, 0, stream>>>(
                 wide_streams, update, nullptr, write_logit, retention_logit, max_forget,
                 read1_logit, norm1_weight, out1_normed, read2_logit, norm2_weight, out2_normed, T, D, num_streams, eps);
         } else if (has_extra && !has_r1 && !has_r2) {
-            wide_write_dual_read_rmsnorm_vec4_kernel<512, true, false, false><<<T, 512, 0, stream>>>(
+            wide_write_dual_read_rmsnorm_vec4_kernel_cutlass<512, true, false, false><<<T, 512, 0, stream>>>(
                 wide_streams, update, extra_update, write_logit, retention_logit, max_forget,
                 nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, T, D, num_streams, eps);
         } else if (has_extra && has_r1 && !has_r2) {
-            wide_write_dual_read_rmsnorm_vec4_kernel<512, true, true, false><<<T, 512, 0, stream>>>(
+            wide_write_dual_read_rmsnorm_vec4_kernel_cutlass<512, true, true, false><<<T, 512, 0, stream>>>(
                 wide_streams, update, extra_update, write_logit, retention_logit, max_forget,
                 read1_logit, norm1_weight, out1_normed, nullptr, nullptr, nullptr, T, D, num_streams, eps);
         } else {
-            wide_write_dual_read_rmsnorm_vec4_kernel<512, true, true, true><<<T, 512, 0, stream>>>(
+            wide_write_dual_read_rmsnorm_vec4_kernel_cutlass<512, true, true, true><<<T, 512, 0, stream>>>(
                 wide_streams, update, extra_update, write_logit, retention_logit, max_forget,
                 read1_logit, norm1_weight, out1_normed, read2_logit, norm2_weight, out2_normed, T, D, num_streams, eps);
         }
@@ -773,27 +773,27 @@ void launch_wide_write_dual_read_rmsnorm(
     }
 
     if (!has_extra && !has_r1 && !has_r2) {
-        wide_write_dual_read_rmsnorm_kernel<256, true, false, false, false><<<T, 256, 0, stream>>>(
+        wide_write_dual_read_rmsnorm_kernel_cutlass<256, true, false, false, false><<<T, 256, 0, stream>>>(
             wide_streams, update, nullptr, write_logit, retention_logit, max_forget,
             nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, T, D, num_streams, eps);
     } else if (!has_extra && has_r1 && !has_r2) {
-        wide_write_dual_read_rmsnorm_kernel<256, true, false, true, false><<<T, 256, 0, stream>>>(
+        wide_write_dual_read_rmsnorm_kernel_cutlass<256, true, false, true, false><<<T, 256, 0, stream>>>(
             wide_streams, update, nullptr, write_logit, retention_logit, max_forget,
             read1_logit, norm1_weight, out1_normed, nullptr, nullptr, nullptr, T, D, num_streams, eps);
     } else if (!has_extra && has_r1 && has_r2) {
-        wide_write_dual_read_rmsnorm_kernel<256, true, false, true, true><<<T, 256, 0, stream>>>(
+        wide_write_dual_read_rmsnorm_kernel_cutlass<256, true, false, true, true><<<T, 256, 0, stream>>>(
             wide_streams, update, nullptr, write_logit, retention_logit, max_forget,
             read1_logit, norm1_weight, out1_normed, read2_logit, norm2_weight, out2_normed, T, D, num_streams, eps);
     } else if (has_extra && !has_r1 && !has_r2) {
-        wide_write_dual_read_rmsnorm_kernel<256, true, true, false, false><<<T, 256, 0, stream>>>(
+        wide_write_dual_read_rmsnorm_kernel_cutlass<256, true, true, false, false><<<T, 256, 0, stream>>>(
             wide_streams, update, extra_update, write_logit, retention_logit, max_forget,
             nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, T, D, num_streams, eps);
     } else if (has_extra && has_r1 && !has_r2) {
-        wide_write_dual_read_rmsnorm_kernel<256, true, true, true, false><<<T, 256, 0, stream>>>(
+        wide_write_dual_read_rmsnorm_kernel_cutlass<256, true, true, true, false><<<T, 256, 0, stream>>>(
             wide_streams, update, extra_update, write_logit, retention_logit, max_forget,
             read1_logit, norm1_weight, out1_normed, nullptr, nullptr, nullptr, T, D, num_streams, eps);
     } else {
-        wide_write_dual_read_rmsnorm_kernel<256, true, true, true, true><<<T, 256, 0, stream>>>(
+        wide_write_dual_read_rmsnorm_kernel_cutlass<256, true, true, true, true><<<T, 256, 0, stream>>>(
             wide_streams, update, extra_update, write_logit, retention_logit, max_forget,
             read1_logit, norm1_weight, out1_normed, read2_logit, norm2_weight, out2_normed, T, D, num_streams, eps);
     }
@@ -808,9 +808,9 @@ void launch_rmsnorm(
 {
     if (T <= 0) return;
     if (D <= 1024) {
-        rmsnorm_kernel<128, false><<<T, 128, 0, stream>>>(x, nullptr, weight, out, T, D, eps);
+        rmsnorm_kernel_cutlass<128, false><<<T, 128, 0, stream>>>(x, nullptr, weight, out, T, D, eps);
     } else {
-        rmsnorm_kernel<256, false><<<T, 256, 0, stream>>>(x, nullptr, weight, out, T, D, eps);
+        rmsnorm_kernel_cutlass<256, false><<<T, 256, 0, stream>>>(x, nullptr, weight, out, T, D, eps);
     }
 }
 
@@ -823,7 +823,7 @@ void launch_add_rmsnorm(
     cudaStream_t stream)
 {
     if (T <= 0) return;
-    rmsnorm_kernel<256, true><<<T, 256, 0, stream>>>(x, residual, weight, out, T, D, eps);
+    rmsnorm_kernel_cutlass<256, true><<<T, 256, 0, stream>>>(x, residual, weight, out, T, D, eps);
 }
 
 void launch_add2_rmsnorm(
@@ -836,7 +836,7 @@ void launch_add2_rmsnorm(
     cudaStream_t stream)
 {
     if (T <= 0) return;
-    add2_rmsnorm_kernel<256><<<T, 256, 0, stream>>>(x1, x2, residual, weight, out, T, D, eps);
+    add2_rmsnorm_kernel_cutlass<256><<<T, 256, 0, stream>>>(x1, x2, residual, weight, out, T, D, eps);
 }
 
 void launch_layernorm(
@@ -851,9 +851,9 @@ void launch_layernorm(
     if (T <= 0) return;
     int eff_stride = (in_stride > 0) ? in_stride : D;
     if (D <= 256) {
-        layernorm_kernel<128><<<T, 128, 0, stream>>>(x, weight, bias, out, T, D, eff_stride, eps);
+        layernorm_kernel_cutlass<128><<<T, 128, 0, stream>>>(x, weight, bias, out, T, D, eff_stride, eps);
     } else {
-        layernorm_kernel<256><<<T, 256, 0, stream>>>(x, weight, bias, out, T, D, eff_stride, eps);
+        layernorm_kernel_cutlass<256><<<T, 256, 0, stream>>>(x, weight, bias, out, T, D, eff_stride, eps);
     }
 }
 
@@ -867,7 +867,7 @@ void launch_clamped_relu2(
     if (numel <= 0) return;
     int threads = 256;
     int blocks = static_cast<int>((numel + threads - 1) / threads);
-    clamped_relu2_kernel<<<blocks, threads, 0, stream>>>(
+    clamped_relu2_kernel_cutlass<<<blocks, threads, 0, stream>>>(
         x, out, numel, clamp_scale, 1.0f / clamp_scale);
 }
 
@@ -884,7 +884,7 @@ void launch_clamped_relu2_to_mxfp8_lt(
     int64_t total_blks = static_cast<int64_t>(sf_rows) * (K / 32);
     constexpr int BLKS_PER_CTA = 64;
     int blocks = static_cast<int>((total_blks + BLKS_PER_CTA - 1) / BLKS_PER_CTA);
-    clamped_relu2_to_mxfp8_lt_kernel<<<blocks, 256, 0, stream>>>(
+    clamped_relu2_to_mxfp8_lt_kernel_cutlass<<<blocks, 256, 0, stream>>>(
         x, dst_fp8, dst_scale_lt, M, K, sf_rows, clamp_scale, 1.0f / clamp_scale);
 }
 
@@ -914,7 +914,7 @@ void launch_wide_write_read_rmsnorm_to_mxfp8_lt(
     const bool do_read2  = (read2_logit != nullptr && out2_normed != nullptr);
 
     #define LAUNCH_WWR_MX8(DW, HE, DB, R2) \
-        wide_write_read_rmsnorm_to_mxfp8_lt_kernel<256, DW, HE, DB, R2><<<sf_rows, 256, 0, stream>>>( \
+        wide_write_read_rmsnorm_to_mxfp8_lt_kernel_cutlass<256, DW, HE, DB, R2><<<sf_rows, 256, 0, stream>>>( \
             wide_streams, update, extra_update, write_logit, retention_logit, max_forget, \
             read1_logit, norm1_weight, out1_bf16, out1_fp8, out1_scale_lt, \
             read2_logit, norm2_weight, out2_normed, T, D, sf_rows, num_streams, eps)

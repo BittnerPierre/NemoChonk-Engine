@@ -16233,6 +16233,176 @@ static void test_round2_nano_opts(cudaStream_t stream) {
     }
 }
 
+static void test_fitq2_wave2_ragged_ldsm_and_d2(cudaStream_t stream) {
+    std::printf("\n--- Suite 69: Wave 1 P4 + Wave 2 D2/P2 Ragged Mixed-Code MoE Parity ---\n");
+    const int E = 12;
+    const int L = 256;
+    const int TOP_K = 4;
+    const int H_max = 512;
+    const int T = 1056; // >= 1024 triggers M128; mixes full (>64) & partial (<=64) expert chunks
+    const float clamp_scale = 10.0f;
+
+    // Cover ALL hot low-word (<=32) AND high-word (>32) codes, with both cr==0 and cr!=0!
+    const uint8_t w1_codes[E] = {10, 1, 11, 9, 8, 3, 7, 12, 2, 6, 10, 11};
+    const uint8_t w2_codes[E] = {9,  1, 8, 10, 3, 9, 1, 11, 7, 2, 12, 9};
+    const uint32_t h_locals[E] = {512, 384, 512, 256, 384, 128, 256, 512, 384, 256, 512, 384};
+
+    std::vector<FitqExpertMeta> h_meta(E);
+    uint64_t w1_off = 0, w2_off = 0;
+    uint32_t h_off  = 0;
+    for (int e = 0; e < E; ++e) {
+        const uint32_t he = h_locals[e];
+        const int ww1 = fitq_tile_words(static_cast<FitqCode>(w1_codes[e]));
+        const int ww2 = fitq_tile_words(static_cast<FitqCode>(w2_codes[e]));
+        h_meta[e].w1_stream_off = w1_off;
+        h_meta[e].w2_stream_off = w2_off;
+        h_meta[e].h_off         = h_off;
+        h_meta[e].h_local       = he;
+        h_meta[e].w1_code       = w1_codes[e];
+        h_meta[e].w2_code       = w2_codes[e];
+        w1_off += static_cast<uint64_t>(he >> 4) * (L >> 4) * ww1;
+        w2_off += static_cast<uint64_t>(L >> 4) * (he >> 4) * ww2;
+        h_off  += he;
+    }
+
+    std::mt19937 rng(4242);
+    std::uniform_real_distribution<float> dist_x(-1.5f, 1.5f);
+    std::uniform_real_distribution<float> dist_s(0.02f, 0.08f);
+    std::uniform_real_distribution<float> dist_w(0.1f, 0.9f);
+
+    std::vector<uint32_t> h_w1_st(w1_off), h_w2_st(w2_off);
+    for (auto& v : h_w1_st) v = rng();
+    for (auto& v : h_w2_st) v = rng();
+    std::vector<float> h_w1_sr(h_off), h_w2_sr(static_cast<size_t>(E) * L);
+    for (auto& v : h_w1_sr) v = dist_s(rng);
+    for (auto& v : h_w2_sr) v = dist_s(rng);
+    std::vector<uint32_t> h_w1_sin(L >> 5), h_w1_sout(h_off >> 5), h_w2_sin(h_off >> 5), h_w2_sout(static_cast<size_t>(E) * (L >> 5));
+    for (auto& v : h_w1_sin)  v = rng();
+    for (auto& v : h_w1_sout) v = rng();
+    for (auto& v : h_w2_sin)  v = rng();
+    for (auto& v : h_w2_sout) v = rng();
+
+    std::vector<__nv_bfloat16> h_x(static_cast<size_t>(T) * L);
+    for (auto& v : h_x) v = __float2bfloat16(dist_x(rng));
+    std::vector<int32_t> h_ids(static_cast<size_t>(T) * TOP_K);
+    std::vector<float>   h_wts(static_cast<size_t>(T) * TOP_K);
+    for (int t = 0; t < T; ++t) {
+        int base_e = (t < 800) ? (t % 8) : (t % E);
+        for (int k = 0; k < TOP_K; ++k) {
+            h_ids[t * TOP_K + k] = (base_e + k * 3) % E;
+            h_wts[t * TOP_K + k] = dist_w(rng);
+        }
+    }
+
+    MoeRoutedWeights moe{};
+    moe.is_fitq2    = true;
+    moe.num_experts = E;
+    moe.hidden_dim  = H_max;
+    moe.latent_dim  = L;
+    moe.top_k       = TOP_K;
+    auto upload = [&](const auto& vec) {
+        using T_el = typename std::remove_reference<decltype(vec)>::type::value_type;
+        T_el* p = nullptr;
+        NC_CUDA_CHECK(cudaMalloc(&p, vec.size() * sizeof(T_el)));
+        NC_CUDA_CHECK(cudaMemcpy(p, vec.data(), vec.size() * sizeof(T_el), cudaMemcpyHostToDevice));
+        return p;
+    };
+    moe.fitq_expert_meta = upload(h_meta);
+    moe.fitq_w1_streams  = upload(h_w1_st);
+    moe.fitq_w2_streams  = upload(h_w2_st);
+    moe.fitq_w1_srow     = upload(h_w1_sr);
+    moe.fitq_w2_srow     = upload(h_w2_sr);
+    moe.fitq_w1_sign_in  = upload(h_w1_sin);
+    moe.fitq_w1_sign_out = upload(h_w1_sout);
+    moe.fitq_w2_sign_in  = upload(h_w2_sin);
+    moe.fitq_w2_sign_out = upload(h_w2_sout);
+
+    __nv_bfloat16* d_x = upload(h_x);
+    int32_t* d_ids     = upload(h_ids);
+    float*   d_wts     = upload(h_wts);
+
+    const size_t total_slots = static_cast<size_t>(T) * TOP_K;
+    __nv_bfloat16 *d_inter = nullptr, *d_xg = nullptr, *d_og = nullptr, *d_out_ref = nullptr, *d_out_ldsm = nullptr, *d_out_def = nullptr;
+    float *d_accum = nullptr, *d_gwt = nullptr;
+    int32_t *d_gidx = nullptr;
+    NC_CUDA_CHECK(cudaMalloc(&d_inter,    total_slots * H_max * sizeof(__nv_bfloat16)));
+    NC_CUDA_CHECK(cudaMalloc(&d_xg,       total_slots * sizeof(int32_t)));
+    NC_CUDA_CHECK(cudaMalloc(&d_og,       total_slots * L * sizeof(__nv_bfloat16)));
+    NC_CUDA_CHECK(cudaMalloc(&d_out_ref,  static_cast<size_t>(T) * L * sizeof(__nv_bfloat16)));
+    NC_CUDA_CHECK(cudaMalloc(&d_out_ldsm, static_cast<size_t>(T) * L * sizeof(__nv_bfloat16)));
+    NC_CUDA_CHECK(cudaMalloc(&d_out_def,  static_cast<size_t>(T) * L * sizeof(__nv_bfloat16)));
+    NC_CUDA_CHECK(cudaMalloc(&d_accum,    static_cast<size_t>(T) * L * sizeof(float)));
+    NC_CUDA_CHECK(cudaMalloc(&d_gidx,     total_slots * sizeof(int32_t)));
+    NC_CUDA_CHECK(cudaMalloc(&d_gwt,      total_slots * sizeof(float)));
+
+    // 1. Reference: legacy 512-thread ragged prefill128 (ldsm=0)
+    set_fitq_ragged_ldsm_override(0);
+    launch_moe_fitq2_latent(d_x, d_ids, d_wts, moe, d_inter, d_accum, d_out_ref, T, clamp_scale, stream,
+                            d_xg, d_og, d_gidx, d_gwt, false, nullptr);
+    // 2. Wave 2 P2: 2-CTA/SM LDSM (w_words <= 32) + ONLY_HI_WORDS fallback (>32), immediate reduce
+    set_fitq_ragged_ldsm_override(1);
+    launch_moe_fitq2_latent(d_x, d_ids, d_wts, moe, d_inter, d_accum, d_out_ldsm, T, clamp_scale, stream,
+                            d_xg, d_og, d_gidx, d_gwt, false, nullptr);
+    // 3. Wave 1 P4 + Wave 2 P2: deferred exact BF16 reduce via launch_moe_fitq2_reduce_og10
+    bool deferred = false;
+    launch_moe_fitq2_latent(d_x, d_ids, d_wts, moe, d_inter, d_accum, d_out_def, T, clamp_scale, stream,
+                            d_xg, d_og, d_gidx, d_gwt, false, &deferred);
+    if (deferred) {
+        launch_moe_fitq2_reduce_og10(d_og, reinterpret_cast<const int32_t*>(d_xg), d_ids, moe, d_out_def, T, 0, stream);
+    }
+    set_fitq_ragged_ldsm_override(-1);
+    NC_CUDA_CHECK(cudaStreamSynchronize(stream));
+
+    std::vector<uint16_t> h_ref(static_cast<size_t>(T) * L), h_ldsm(h_ref.size()), h_def(h_ref.size());
+    NC_CUDA_CHECK(cudaMemcpy(h_ref.data(),  d_out_ref,  h_ref.size() * 2, cudaMemcpyDeviceToHost));
+    NC_CUDA_CHECK(cudaMemcpy(h_ldsm.data(), d_out_ldsm, h_ref.size() * 2, cudaMemcpyDeviceToHost));
+    NC_CUDA_CHECK(cudaMemcpy(h_def.data(),  d_out_def,  h_ref.size() * 2, cudaMemcpyDeviceToHost));
+    int diff_ldsm = 0, diff_def = 0, nans = 0;
+    for (size_t i = 0; i < h_ref.size(); ++i) {
+        float fv = __bfloat162float(*reinterpret_cast<const __nv_bfloat16*>(&h_ldsm[i]));
+        if (std::isnan(fv) || std::isinf(fv)) nans++;
+        if (h_ref[i] != h_ldsm[i]) diff_ldsm++;
+        if (h_ref[i] != h_def[i])  diff_def++;
+    }
+    check_pass("69A: Ragged M128 LDSM+hi vs 512t (all codes + cr==0 skip, T=1056)", diff_ldsm == 0 && nans == 0,
+               static_cast<double>(diff_ldsm), "bit_diffs");
+    check_pass("69B: Ragged deferred BF16 reduce parity (P4 + P2)", deferred && diff_def == 0,
+               static_cast<double>(diff_def), "bit_diffs");
+
+    // 4. Wave 2 D2: Ragged decode parity (atomic vs no-atomic on fq4p5/fq6/fq4/fq3/fq3p5/fq2p5, T=4 & T=17)
+    set_fitq_decode_moe_max_t(32);
+    int d2_bad = 0;
+    for (int td : {4, 17}) {
+        set_fitq_moe_w2_noatomic_override(0);
+        launch_moe_fitq2_latent(d_x, d_ids, d_wts, moe, d_inter, d_accum, d_out_ref, td, clamp_scale, stream,
+                                d_xg, d_og, d_gidx, d_gwt, false, nullptr);
+        set_fitq_moe_w2_noatomic_override(1);
+        launch_moe_fitq2_latent(d_x, d_ids, d_wts, moe, d_inter, d_accum, d_out_ldsm, td, clamp_scale, stream,
+                                d_xg, d_og, d_gidx, d_gwt, false, nullptr);
+        NC_CUDA_CHECK(cudaStreamSynchronize(stream));
+        std::vector<__nv_bfloat16> hr(static_cast<size_t>(td) * L), hl(static_cast<size_t>(td) * L);
+        NC_CUDA_CHECK(cudaMemcpy(hr.data(), d_out_ref,  hr.size() * 2, cudaMemcpyDeviceToHost));
+        NC_CUDA_CHECK(cudaMemcpy(hl.data(), d_out_ldsm, hl.size() * 2, cudaMemcpyDeviceToHost));
+        for (size_t i = 0; i < hr.size(); ++i) {
+            float a = __bfloat162float(hr[i]), b = __bfloat162float(hl[i]);
+            if (std::isnan(a) || std::isnan(b) || std::fabs(a - b) > 1e-2f * (1.0f + std::fabs(a))) d2_bad++;
+        }
+    }
+    set_fitq_moe_w2_noatomic_override(-1);
+    set_fitq_decode_moe_max_t(16);
+    check_pass("69C: Ragged decode D2 (fq4p5/fq6 spec + cr2==0 skip, T=4 & T=17)", d2_bad == 0,
+               static_cast<double>(d2_bad), "mismatches");
+
+    cudaFree(moe.fitq_expert_meta); cudaFree(moe.fitq_w1_streams); cudaFree(moe.fitq_w2_streams);
+    cudaFree(moe.fitq_w1_srow); cudaFree(moe.fitq_w2_srow);
+    cudaFree(moe.fitq_w1_sign_in); cudaFree(moe.fitq_w1_sign_out);
+    cudaFree(moe.fitq_w2_sign_in); cudaFree(moe.fitq_w2_sign_out);
+    cudaFree(d_x); cudaFree(d_ids); cudaFree(d_wts);
+    cudaFree(d_inter); cudaFree(d_xg); cudaFree(d_og);
+    cudaFree(d_out_ref); cudaFree(d_out_ldsm); cudaFree(d_out_def);
+    cudaFree(d_accum); cudaFree(d_gidx); cudaFree(d_gwt);
+}
+
 int main(int argc, char** argv) {
     bool only_r6 = false;
     bool only_r7 = false;
@@ -16390,6 +16560,7 @@ int main(int argc, char** argv) {
     test_fitq2_round30_tp2_owned_wide(stream);
     test_fitq2_round31_p1_owner_shared_w2(stream);
     test_fitq2_round32_5cpq(stream);
+    test_fitq2_wave2_ragged_ldsm_and_d2(stream);
     }
 
     test_round1_nano_opts(stream, run_bench);

@@ -873,6 +873,7 @@ void set_fitq_moe_m64_ldsm_override(int w1_mode, int w2_mode); // Round 26 Bet 1
 void set_fitq_moe_w2_noatomic_override(int mode); // -1=env(default 0), 0=atomicAdd, 1=no-atomic slot partial + reduce
 void set_fitq_moe_w2_noatomic_default(bool enable); // Round 29: profile default when NC_FITQ2_MOE_W2_NOATOMIC is unset
 void set_fitq_moe_m128_override(int mode); // 128-row 2-stage 1x8 LDSM MoE prefill: -1=auto/env, 0=M64, 1=M128
+void set_fitq_ragged_ldsm_override(int mode); // Wave 2 P2: 2-CTA/SM ragged M128 LDSM: -1=auto/env, 0=512t, 1=ldsm+hi
 void set_fitq_moe_m128_min_t_default(int min_t); // Round 29: profile default when NC_FITQ2_MOE_M128_MIN_T is unset
 void set_fitq_decode_moe_max_t(int max_t); // Round 29: decode FP32 MoE T cutoff (32 on FITQ2 TP=2, 16 on others)
 

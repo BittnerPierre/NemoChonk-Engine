@@ -1370,8 +1370,8 @@ bool load_moe_layer_fitq2(
     const int E     = cfg.moe_num_experts;
     const int SH_local = cfg.local_moe_shared_hidden(tp);
 
-    moe.is_mtp = false;
-    moe.experts.top_k = cfg.moe_top_k_trunk;
+    moe.is_mtp = (layer_id < 0);
+    moe.experts.top_k = moe.is_mtp ? cfg.moe_top_k : cfg.moe_top_k_trunk;
     if (has_wide_shortcut) {
         moe.shortcut_read_logit = upload_tensor<__nv_bfloat16>(arc, w, pfx + ".shortcut_moe_reader.read_logit", stream);
     }
@@ -1413,17 +1413,13 @@ bool load_moe_layer_fitq2(
                            sign_pfx + "shared_experts.w2.signs", D, SH_local, moe.shared_w2, stream))
         return false;
 
-    // Round 31 P1 (FITQ2 TP=2 Owner-Computed Shared W2):
-    // Load complementary packed shared_w2 K-shard (+433.94 MiB/rank; offset by Option-C shadow budget deduction in engine.cu).
+    // Round 31 P1 + Wave 1 P3 (FITQ2 TP=2 Owner-Computed Shared W2):
+    // Load complementary shared_w2 K-shard for all trunk MoE layers (both packed FITQ2 and native PLAIN8).
     static const bool env_tp2_owner_sh_w2 = []() {
         const char* e = std::getenv("NC_FITQ2_TP2_OWNER_SHARED_W2");
         return e ? (std::atoi(e) != 0) : true;
     }();
-    if (env_tp2_owner_sh_w2 && tp == 2 && D == 5632 && has_wide_shortcut &&
-        moe.routed_down_proj.mode == WeightQuantMode::FITQ2 &&
-        moe.routed_up_proj.mode == WeightQuantMode::FITQ2 &&
-        moe.shared_w1.fitq_code != FitqCode::PLAIN8 &&
-        moe.shared_w2.fitq_code != FitqCode::PLAIN8) {
+    if (env_tp2_owner_sh_w2 && tp == 2 && D == 5632 && has_wide_shortcut) {
         const int peer_rank = 1 - rank;
         if (!load_fitq2_pieces(arc, w, {{pfx + ".shared_experts.w2.weight", "", 0, D, peer_rank * SH_local, SH_local}},
                                sign_pfx + "shared_experts.w2.signs", D, SH_local, moe.shared_w2_peer, stream))

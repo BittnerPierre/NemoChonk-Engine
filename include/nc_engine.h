@@ -280,6 +280,8 @@ private:
         cudaEvent_t    wait_idx_kw_ev = nullptr;
         cudaEvent_t    wait_pq_ev     = nullptr;
         cudaEvent_t    wait_wqkv_ev   = nullptr;
+        const __nv_bfloat16* pre_q_buf  = nullptr;
+        const __nv_bfloat16* pre_kv_buf = nullptr;
     };
 
     void run_smqa_qkv_proj(
@@ -287,7 +289,8 @@ private:
         const __nv_bfloat16* normed_in,
         int rows,
         bool is_prefill,
-        cudaStream_t stream);
+        cudaStream_t stream,
+        const SmqaScratchView* scratch_ovr = nullptr);
 
     void run_sparse_mqa_layer(
         const SparseMqaLayerWeights& smqa,

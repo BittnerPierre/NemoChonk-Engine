@@ -13,10 +13,13 @@
 #include "nc_config.h"
 #include "nc_kernels.cuh"
 #include "nc_think_budget.h"
+#include "nc_time_accounting.h"
 #include "nc_tool_choice.h"
+#include "nc_json_constraint.h"
 #include "nc_tp.h"
 #include "nc_types.h"
 #include "nc_prefill_chunk.h"
+#include "nc_upload_ring.h"
 #include "nc_vision.h"
 
 namespace nc {
@@ -66,6 +69,18 @@ struct EngineMetricsSnapshot {
     uint64_t mtp_drafted_total       = 0;
     uint64_t mtp_accepted_total      = 0;
     uint64_t copy_draft_accepted     = 0;
+    uint64_t gpu_prefill_us_total    = 0;
+    uint64_t gpu_decode_us_by_b[GPU_DECODE_BUCKETS] = {};
+    uint64_t gpu_idle_us_total       = 0;
+    uint64_t gpu_overhead_us_total   = 0;
+    uint64_t graph_capture_us_total  = 0;
+    uint64_t graph_capture_count_total = 0;
+    uint64_t mtp_cycles_total        = 0;
+    uint64_t copy_draft_proposed     = 0;
+    uint64_t decode_steps_total      = 0;
+    uint64_t decode_rows_total       = 0;
+    uint64_t decode_gpu_us_total     = 0;
+    uint64_t decode_step_us_total    = 0;
 };
 
 struct SpecLane {
@@ -78,6 +93,7 @@ struct SpecLane {
 struct ConcurrentRequest {
     ToolHeader tool_header;
     ThinkBudget think_budget;
+    JsonConstraint json_constraint;
     std::vector<int> prompt_ids;
     std::vector<int> prediction_ids; // Optional OpenAI "prediction" tokens for instant copy-drafting!
     std::vector<ImageInput> images;
@@ -238,7 +254,9 @@ private:
         int slot_idx,
         bool defer_allreduce = false,
         bool precomputed_qkv_db = false,
-        bool skip_wo = false);
+        bool skip_wo = false,
+        const uint8_t* opt_normed_fp8 = nullptr,
+        const uint8_t* opt_normed_sf_lt = nullptr);
 
     void run_gdp_layer_lanes(
         const GdpLayerWeights& gdp,
@@ -274,6 +292,8 @@ private:
         int slot_idx,
         bool defer_allreduce = false,
         bool precomputed_qkv = false,
+        const uint8_t* opt_normed_fp8 = nullptr,
+        const uint8_t* opt_normed_sf_lt = nullptr,
         const SmqaScratchView* scratch_ovr = nullptr);
 
     // Round 20 Bet 3: Query-Parallel 32-head SMQA on compact RDMA owner rows (ZERO normed_a AG / topk AG / wo RS!)
@@ -454,6 +474,9 @@ private:
     void emit_mtp_cache_only_dev_kernels(int num_lanes, int max_rows, int total_rows,
                                          const SmqaLaneBatch* d_smqa_batch);
     void instantiate_fitq2_tp4_trunk_graph(cudaGraph_t graph, int total_rows, cudaGraphExec_t* out_exec);
+    void instantiate_nano_trunk_graph(cudaGraph_t graph, int total_rows, int prio_mode, cudaGraphExec_t* out_exec,
+                                      int w1_prio_hi = 0, int w2_prio_hi = 0,
+                                      int main_prio_ovr = 0, int moe_chain_hi = 0);
     void build_dsa_shared_plan(const SmqaLaneBatch& sb, const int* lane_slot_ids,
                                int topk, DsaSharedPlan& out) const;
 
@@ -517,10 +540,30 @@ private:
     std::atomic<uint64_t> mtp_drafted_total_{0};
     std::atomic<uint64_t> mtp_accepted_total_{0};
     std::atomic<uint64_t> copy_draft_accepted_total_{0};
+    std::atomic<uint64_t> gpu_prefill_us_total_{0};
+    std::atomic<uint64_t> gpu_decode_us_by_b_[GPU_DECODE_BUCKETS] = {};
+    std::atomic<uint64_t> gpu_idle_us_total_{0};
+    std::atomic<uint64_t> gpu_overhead_us_total_{0};
+    std::atomic<uint64_t> graph_capture_us_total_{0};
+    std::atomic<uint64_t> graph_capture_count_total_{0};
+    std::atomic<uint64_t> mtp_cycles_total_{0};
+    std::atomic<uint64_t> copy_draft_proposed_total_{0};
+    std::atomic<uint64_t> decode_steps_total_{0};
+    std::atomic<uint64_t> decode_rows_total_{0};
+    std::atomic<uint64_t> decode_gpu_us_total_{0};
+    std::atomic<uint64_t> decode_step_us_total_{0};
 
     cudaStream_t main_stream_ = nullptr;
     cudaStream_t moe_stream_  = nullptr;
     cudaStream_t rdma_stream_ = nullptr;
+    PinnedUploadRing upload_ring_;
+    JsonVocab json_vocab_;
+    std::string model_dir_;
+    uint32_t* d_json_mask_ = nullptr;
+    size_t d_json_mask_words_ = 0;
+    std::vector<uint32_t> h_json_mask_;
+    bool ensure_json_vocab();
+    void constrain_json_row(const JsonConstraint& jc, float* row, int vocab);
     cudaEvent_t shortcut_ready_ev_    = nullptr;
     cudaEvent_t moe_done_ev_          = nullptr;
     cudaEvent_t ffn_local_ready_ev_   = nullptr;
@@ -655,6 +698,8 @@ private:
         float* pca_approx            = nullptr; // [262144]
         int32_t* pca_short_ids       = nullptr; // [4096]
         float* pca_short_logits      = nullptr; // [4096]
+        uint32_t* dense_w2_mask      = nullptr; // [384] union-nz mask for sparse dense_w2
+        float* dense_w2_part         = nullptr; // [4 * 32 * 3072] FP32 partials for bit-exact sparse dense_w2
         int32_t* d_sampled_tok       = nullptr; // [max_logits_rows]
         int32_t* d_spec_accepted     = nullptr; // [max_logits_rows]
         float* d_sampled_prob        = nullptr; // [max_logits_rows]
@@ -697,6 +742,7 @@ private:
         int32_t* d_pv_next_tok                = nullptr; // [max_slots]
         float*   d_pv_sw                      = nullptr; // [max_props] exact per-lane s_w[0..5] keyed by logical b*6+d
         DraftRowStats* d_draft_stats          = nullptr; // [max_props] per-proposal stats keyed by logical prop_slot
+        float*   d_pv_sw_rb                   = nullptr; // [max_slots * 4] Round 7 exact Rao-Blackwellized E[w_{j+1}]=w_j-D_j
         FusedSpecCondCfg*    d_cond_cfg       = nullptr; // [1] Round 6 GPU conditional super-graph config
         int32_t*             d_chosen_k       = nullptr; // [MAX_LANES] Round 6/7 GPU-chosen K per lane
         FusedSpecCondCfg*    h_pin_cond_cfg   = nullptr; // pinned [1]
@@ -713,6 +759,7 @@ private:
         int32_t* h_pin_pv_next_tok            = nullptr; // pinned [max_slots]
         float*   h_pin_pv_sw                  = nullptr; // pinned [max_props]
         DraftRowStats* h_pin_draft_stats      = nullptr; // pinned [max_props]
+        float*   h_pin_pv_sw_rb               = nullptr; // pinned [max_slots * 4] Round 7 exact w_j-D_j
         PvOracleStats* h_pin_pv_oracle        = nullptr; // pinned [max_slots]
         int32_t* h_pin_moe_uniq_sum           = nullptr; // pinned [1]
         GdpRingLaneBatch* h_pin_gdp_lane_batch = nullptr; // pinned [1]

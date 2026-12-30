@@ -1,5 +1,6 @@
 #include "nc_config.h"
 #include "nc_engine.h"
+#include "nc_line_reader.h"
 #include "nc_shm_ring.h"
 #include "nc_weights.h"
 
@@ -57,6 +58,30 @@ std::string extract_json_str(const std::string& line, const std::string& key) {
     auto e = line.find('"', p + 1);
     if (e == std::string::npos) return "";
     return line.substr(p + 1, e - p - 1);
+}
+
+// Parse a JSON string value with full escape decoding (e.g. embedded JSON schema).
+bool extract_json_escaped_str(const std::string& line, const std::string& key, std::string& out) {
+    std::string pat = "\"" + key + "\"";
+    auto p = line.find(pat);
+    if (p == std::string::npos) return false;
+    p = line.find(':', p + pat.size());
+    if (p == std::string::npos) return false;
+    p = line.find('"', p + 1);
+    if (p == std::string::npos) return false;
+    size_t e = p + 1;
+    while (e < line.size()) {
+        if (line[e] == '\\') { e += 2; continue; }
+        if (line[e] == '"') break;
+        ++e;
+    }
+    if (e >= line.size()) return false;
+    nc::JVal v;
+    if (!nc::JParser::parse(std::string_view(line.data() + p, e - p + 1), v) || v.kind != nc::JVal::JStr) {
+        return false;
+    }
+    out = std::move(v.s);
+    return true;
 }
 
 double extract_json_num(const std::string& line, const std::string& key, double def) {
@@ -438,13 +463,7 @@ void run_unix_socket_server(nc::NemoChonkEngine& engine, const std::string& sock
             // Spawn lightweight reader thread so large prompt uploads never block accept() or /health!
             std::thread([&, cli]() {
                 std::string req;
-                char buf[8192];
-                while (true) {
-                    ssize_t n = read(cli, buf, sizeof(buf));
-                    if (n <= 0) break;
-                    req.append(buf, static_cast<size_t>(n));
-                    if (req.find('\n') != std::string::npos) break;
-                }
+                nc::read_request_line([cli](char* p, size_t n) { return read(cli, p, n); }, req);
 
                 if (req.empty()) {
                     close(cli);
@@ -474,6 +493,23 @@ void run_unix_socket_server(nc::NemoChonkEngine& engine, const std::string& sock
                        << ",\"mtp_drafted_total\":" << m.mtp_drafted_total
                        << ",\"mtp_accepted_total\":" << m.mtp_accepted_total
                        << ",\"copy_draft_accepted_total\":" << m.copy_draft_accepted
+                       << ",\"gpu_prefill_us_total\":" << m.gpu_prefill_us_total
+                       << ",\"gpu_decode_us_by_b\":[";
+                    for (int i = 0; i < nc::GPU_DECODE_BUCKETS; ++i) {
+                        if (i != 0) os << ',';
+                        os << m.gpu_decode_us_by_b[i];
+                    }
+                    os << "]"
+                       << ",\"gpu_idle_us_total\":" << m.gpu_idle_us_total
+                       << ",\"gpu_overhead_us_total\":" << m.gpu_overhead_us_total
+                       << ",\"graph_capture_us_total\":" << m.graph_capture_us_total
+                       << ",\"graph_capture_count_total\":" << m.graph_capture_count_total
+                       << ",\"mtp_cycles_total\":" << m.mtp_cycles_total
+                       << ",\"copy_draft_proposed_total\":" << m.copy_draft_proposed
+                       << ",\"decode_steps_total\":" << m.decode_steps_total
+                       << ",\"decode_rows_total\":" << m.decode_rows_total
+                       << ",\"decode_gpu_us_total\":" << m.decode_gpu_us_total
+                       << ",\"decode_step_us_total\":" << m.decode_step_us_total
                        << "}\n";
                     send_all(cli, os.str());
                     close(cli);
@@ -518,9 +554,20 @@ void run_unix_socket_server(nc::NemoChonkEngine& engine, const std::string& sock
                 creq.params.greedy      = (creq.params.temperature <= 1e-6f);
                 creq.params.stop_token_ids = extract_json_int_array(req, "stop_ids");
                 const std::vector<int> think_ids = extract_json_int_array(req, "think_ids");
+                const bool in_think_req = extract_json_num(req, "in_think", 0) != 0;
                 if (think_ids.size() == 2) {
                     creq.think_budget.init(static_cast<int>(extract_json_num(req, "thinking_budget", 0)),
-                                           think_ids[0], think_ids[1], extract_json_num(req, "in_think", 0) != 0);
+                                           think_ids[0], think_ids[1], in_think_req);
+                }
+                if (req.find("\"json_schema\"") != std::string::npos) {
+                    std::string schema_str;
+                    const int think_close_id = (think_ids.size() == 2) ? think_ids[1] : -1;
+                    if (!extract_json_escaped_str(req, "json_schema", schema_str) ||
+                        !creq.json_constraint.init(schema_str, in_think_req && think_close_id >= 0, think_close_id, 2)) {
+                        send_all(cli, "{\"error\":\"invalid or unsupported json_schema\"}\n");
+                        close(cli);
+                        return;
+                    }
                 }
 
                 if (use_async) {

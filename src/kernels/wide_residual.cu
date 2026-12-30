@@ -697,6 +697,338 @@ __global__ void wide_write_read_rmsnorm_to_mxfp8_lt_kernel_cutlass(
     }
 }
 
+// Vectorized 512-thread Wide-Residual Write + Read1 RMSNorm -> E4M3 + 128x4 UE8M0 for D=3072 (Nano Track B).
+// Bit-exact vs scalar wide_write_read_rmsnorm_to_mxfp8_lt_kernel_cutlass (identical BF16 rounding points).
+template <int BLOCK_THREADS, bool DO_WRITE, bool HAS_EXTRA, bool DUAL_BF16, bool DO_READ2, bool DEFER_WRITE = false>
+__global__ void wide_write_read_rmsnorm_to_mxfp8_lt_vec4_kernel_cutlass(
+    __nv_bfloat16* __restrict__ wide_streams,
+    const __nv_bfloat16* __restrict__ update,
+    const __nv_bfloat16* __restrict__ extra_update,
+    const __nv_bfloat16* __restrict__ write_logit,
+    const __nv_bfloat16* __restrict__ retention_logit,
+    float max_forget,
+    const __nv_bfloat16* __restrict__ read1_logit,
+    const __nv_bfloat16* __restrict__ norm1_weight,
+    __nv_bfloat16* __restrict__ out1_bf16,
+    uint8_t* __restrict__ out1_fp8,
+    uint8_t* __restrict__ out1_scale_lt,
+    const __nv_bfloat16* __restrict__ read2_logit,
+    const __nv_bfloat16* __restrict__ norm2_weight,
+    __nv_bfloat16* __restrict__ out2_normed,
+    int T, int D, int sf_rows, int num_streams, float eps)
+{
+    int t = blockIdx.x;
+    if (t >= sf_rows) return;
+    int G = D >> 5;
+    if (t >= T) {
+        for (int g = threadIdx.x; g < G; g += BLOCK_THREADS) {
+            out1_scale_lt[wr_mxfp8_lt_offset(t, g, D)] = 0u;
+        }
+        return;
+    }
+
+    __shared__ float smem[BLOCK_THREADS / 32];
+    __shared__ float s_write[4];
+    __shared__ float s_ret[4];
+    __shared__ float s_r1[4];
+    __shared__ float s_r2[4];
+    __shared__ __nv_bfloat16 s_mix1[6144];
+    __shared__ __nv_bfloat16 s_mix2[DO_READ2 ? 6144 : 1];
+
+    if (threadIdx.x < num_streams) {
+        int s = threadIdx.x;
+        if constexpr (DO_WRITE) {
+            s_write[s] = sigmoidf_fast(__bfloat162float(write_logit[s])) * 2.0f;
+            s_ret[s]   = 1.0f - max_forget * sigmoidf_fast(-__bfloat162float(retention_logit[s]));
+        }
+        s_r1[s] = __bfloat162float(__float2bfloat16(sigmoidf_fast(__bfloat162float(read1_logit[s]))));
+        if constexpr (DO_READ2) {
+            s_r2[s] = __bfloat162float(__float2bfloat16(sigmoidf_fast(__bfloat162float(read2_logit[s]))));
+        }
+    }
+    __syncthreads();
+
+    __nv_bfloat16* row_streams   = wide_streams + static_cast<int64_t>(t) * num_streams * D;
+    const __nv_bfloat16* row_upd = DO_WRITE ? (update + static_cast<int64_t>(t) * D) : nullptr;
+    const __nv_bfloat16* row_ext = (DO_WRITE && HAS_EXTRA) ? (extra_update + static_cast<int64_t>(t) * D) : nullptr;
+
+    float ss1 = 0.0f, ss2 = 0.0f;
+    const int d_vec = D >> 2;
+    for (int iv = threadIdx.x; iv < d_vec; iv += BLOCK_THREADS) {
+        int base = iv << 2;
+        float2 u01 = make_float2(0.0f, 0.0f), u23 = make_float2(0.0f, 0.0f);
+        if constexpr (DO_WRITE) {
+            uint2 ur = *reinterpret_cast<const uint2*>(row_upd + base);
+            u01 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&ur.x));
+            u23 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&ur.y));
+            if constexpr (HAS_EXTRA) {
+                uint2 er = *reinterpret_cast<const uint2*>(row_ext + base);
+                float2 e01 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&er.x));
+                float2 e23 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&er.y));
+                u01.x += e01.x; u01.y += e01.y; u23.x += e23.x; u23.y += e23.y;
+            }
+        }
+        float m10 = 0.0f, m11 = 0.0f, m12 = 0.0f, m13 = 0.0f;
+        float m20 = 0.0f, m21 = 0.0f, m22 = 0.0f, m23 = 0.0f;
+        #pragma unroll
+        for (int s = 0; s < 3; ++s) {
+            if (s < num_streams) {
+                uint2* sp = reinterpret_cast<uint2*>(row_streams + static_cast<int64_t>(s) * D + base);
+                uint2 sr  = *sp;
+                float2 x01 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&sr.x));
+                float2 x23 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&sr.y));
+                if constexpr (DO_WRITE) {
+                    float ws = s_write[s], rt = s_ret[s];
+                    __nv_bfloat162 b01 = __floats2bfloat162_rn(fmaf(u01.x, ws, x01.x * rt), fmaf(u01.y, ws, x01.y * rt));
+                    __nv_bfloat162 b23 = __floats2bfloat162_rn(fmaf(u23.x, ws, x23.x * rt), fmaf(u23.y, ws, x23.y * rt));
+                    if constexpr (!DEFER_WRITE) {
+                        uint2 stu;
+                        stu.x = *reinterpret_cast<const uint32_t*>(&b01);
+                        stu.y = *reinterpret_cast<const uint32_t*>(&b23);
+                        *sp = stu;
+                    }
+                    x01 = __bfloat1622float2(b01);
+                    x23 = __bfloat1622float2(b23);
+                }
+                float r1 = s_r1[s];
+                m10 = fmaf(r1, x01.x, m10); m11 = fmaf(r1, x01.y, m11);
+                m12 = fmaf(r1, x23.x, m12); m13 = fmaf(r1, x23.y, m13);
+                if constexpr (DO_READ2) {
+                    float r2 = s_r2[s];
+                    m20 = fmaf(r2, x01.x, m20); m21 = fmaf(r2, x01.y, m21);
+                    m22 = fmaf(r2, x23.x, m22); m23 = fmaf(r2, x23.y, m23);
+                }
+            }
+        }
+        __nv_bfloat162 mb101 = __floats2bfloat162_rn(m10, m11);
+        __nv_bfloat162 mb123 = __floats2bfloat162_rn(m12, m13);
+        uint2 mu1; mu1.x = *reinterpret_cast<const uint32_t*>(&mb101); mu1.y = *reinterpret_cast<const uint32_t*>(&mb123);
+        *reinterpret_cast<uint2*>(s_mix1 + base) = mu1;
+        if constexpr (DO_READ2) {
+            __nv_bfloat162 mb201 = __floats2bfloat162_rn(m20, m21);
+            __nv_bfloat162 mb223 = __floats2bfloat162_rn(m22, m23);
+            uint2 mu2; mu2.x = *reinterpret_cast<const uint32_t*>(&mb201); mu2.y = *reinterpret_cast<const uint32_t*>(&mb223);
+            *reinterpret_cast<uint2*>(s_mix2 + base) = mu2;
+        }
+    }
+    __syncthreads();
+    // Exact scalar 256-thread reduction order -> 0 bit diffs vs wide_write_read_rmsnorm_to_mxfp8_lt_kernel_cutlass!
+    for (int d = threadIdx.x; d < D; d += BLOCK_THREADS) {
+        float x1 = __bfloat162float(s_mix1[d]);
+        ss1 += x1 * x1;
+        if constexpr (DO_READ2) {
+            float x2 = __bfloat162float(s_mix2[d]);
+            ss2 += x2 * x2;
+        }
+    }
+
+    float inv_rms1 = rsqrtf(block_reduce_sum<BLOCK_THREADS>(ss1, smem) / static_cast<float>(D) + eps);
+    float inv_rms2 = 0.0f;
+    if constexpr (DO_READ2) {
+        inv_rms2 = rsqrtf(block_reduce_sum<BLOCK_THREADS>(ss2, smem) / static_cast<float>(D) + eps);
+    }
+
+    int warp = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    constexpr int NUM_WARPS = BLOCK_THREADS / 32;
+    uint8_t* out1_fp8_row = out1_fp8 + static_cast<int64_t>(t) * D;
+    __nv_bfloat16* out1_bf_row = DUAL_BF16 ? (out1_bf16 + static_cast<int64_t>(t) * D) : nullptr;
+    __nv_bfloat16* out2_row = DO_READ2 ? (out2_normed + static_cast<int64_t>(t) * D) : nullptr;
+
+    for (int g = warp; g < G; g += NUM_WARPS) {
+        int d = g * 32 + lane;
+        float w1 = __bfloat162float(norm1_weight[d]);
+        float x1 = __bfloat162float(s_mix1[d]);
+        __nv_bfloat16 ob1 = __float2bfloat16(x1 * inv_rms1 * w1);
+        if constexpr (DUAL_BF16) out1_bf_row[d] = ob1;
+        float v1 = __bfloat162float(ob1);
+        float amax = fabsf(v1);
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));
+        }
+        uint8_t e8m0 = wr_float_to_ue8m0_ceil(amax * (1.0f / 448.0f));
+        float inv_sc = (e8m0 == 0) ? 0.0f : __uint_as_float((254u - static_cast<uint32_t>(e8m0)) << 23);
+        __nv_fp8_e4m3 qv(fminf(fmaxf(v1 * inv_sc, -448.0f), 448.0f));
+        out1_fp8_row[d] = qv.__x;
+        if (lane == 0) {
+            out1_scale_lt[wr_mxfp8_lt_offset(t, g, D)] = e8m0;
+        }
+        if constexpr (DO_READ2) {
+            float w2 = __bfloat162float(norm2_weight[d]);
+            float x2 = __bfloat162float(s_mix2[d]);
+            out2_row[d] = __float2bfloat16(x2 * inv_rms2 * w2);
+        }
+    }
+}
+
+// Round 5 (Opus #5) + Round 8 (Opus #4): Apply deferred mixer wide-residual write then FFN write (exact BF16 rounding!)
+// and fused read1 (+ optional read2 + optional direct MXFP8 LT emit for next mixer) for D=3072, num_streams<=3.
+template <int BLOCK_THREADS, bool HAS_EXTRA, bool DO_READ1, bool DO_READ2, bool EMIT_MXFP8 = false>
+__global__ void wide_write_deferred_mixer_ffn_dual_read_rmsnorm_vec4_kernel_cutlass(
+    __nv_bfloat16* __restrict__ wide_streams,
+    const __nv_bfloat16* __restrict__ mix_update,
+    const __nv_bfloat16* __restrict__ mix_write_logit,
+    const __nv_bfloat16* __restrict__ mix_ret_logit,
+    const __nv_bfloat16* __restrict__ ffn_update,
+    const __nv_bfloat16* __restrict__ ffn_extra,
+    const __nv_bfloat16* __restrict__ ffn_write_logit,
+    const __nv_bfloat16* __restrict__ ffn_ret_logit,
+    float max_forget,
+    const __nv_bfloat16* __restrict__ read1_logit,
+    const __nv_bfloat16* __restrict__ norm1_weight,
+    __nv_bfloat16* __restrict__ out1_normed,
+    const __nv_bfloat16* __restrict__ read2_logit,
+    const __nv_bfloat16* __restrict__ norm2_weight,
+    __nv_bfloat16* __restrict__ out2_normed,
+    int T, int D, int num_streams, float eps,
+    uint8_t* __restrict__ out1_fp8 = nullptr,
+    uint8_t* __restrict__ out1_scale_lt = nullptr)
+{
+    int t = blockIdx.x;
+    if constexpr (EMIT_MXFP8) {
+        int sf_rows = ((T + 127) / 128) * 128;
+        if (t >= sf_rows) return;
+        if (t >= T) {
+            int G = D >> 5;
+            for (int g = threadIdx.x; g < G; g += BLOCK_THREADS) {
+                out1_scale_lt[wr_mxfp8_lt_offset(t, g, D)] = 0u;
+            }
+            return;
+        }
+    } else {
+        if (t >= T) return;
+    }
+
+    __shared__ float smem[BLOCK_THREADS / 32];
+    __shared__ float m_w[4], m_r[4], f_w[4], f_r[4], s_r1[4], s_r2[4];
+    __shared__ __align__(8) __nv_bfloat16 s_mix1[DO_READ1 ? 3072 : 1];
+    __shared__ __align__(8) __nv_bfloat16 s_mix2[DO_READ2 ? 3072 : 1];
+
+    if (threadIdx.x < num_streams) {
+        int s = threadIdx.x;
+        m_w[s] = sigmoidf_fast(__bfloat162float(mix_write_logit[s])) * 2.0f;
+        m_r[s] = 1.0f - max_forget * sigmoidf_fast(-__bfloat162float(mix_ret_logit[s]));
+        f_w[s] = sigmoidf_fast(__bfloat162float(ffn_write_logit[s])) * 2.0f;
+        f_r[s] = 1.0f - max_forget * sigmoidf_fast(-__bfloat162float(ffn_ret_logit[s]));
+        if constexpr (DO_READ1) s_r1[s] = __bfloat162float(__float2bfloat16(sigmoidf_fast(__bfloat162float(read1_logit[s]))));
+        if constexpr (DO_READ2) s_r2[s] = __bfloat162float(__float2bfloat16(sigmoidf_fast(__bfloat162float(read2_logit[s]))));
+    }
+    __syncthreads();
+
+    __nv_bfloat16* row_streams = wide_streams + static_cast<int64_t>(t) * num_streams * D;
+    const __nv_bfloat16* row_m = mix_update + static_cast<int64_t>(t) * D;
+    const __nv_bfloat16* row_f = ffn_update + static_cast<int64_t>(t) * D;
+    const __nv_bfloat16* row_e = HAS_EXTRA ? (ffn_extra + static_cast<int64_t>(t) * D) : nullptr;
+
+    const int d_vec = D >> 2;
+    for (int iv = threadIdx.x; iv < d_vec; iv += BLOCK_THREADS) {
+        int base = iv << 2;
+        uint2 mr = *reinterpret_cast<const uint2*>(row_m + base);
+        float2 mu01 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&mr.x));
+        float2 mu23 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&mr.y));
+
+        uint2 fr = *reinterpret_cast<const uint2*>(row_f + base);
+        float2 fu01 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&fr.x));
+        float2 fu23 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&fr.y));
+        if constexpr (HAS_EXTRA) {
+            uint2 er = *reinterpret_cast<const uint2*>(row_e + base);
+            float2 e01 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&er.x));
+            float2 e23 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&er.y));
+            fu01.x += e01.x; fu01.y += e01.y; fu23.x += e23.x; fu23.y += e23.y;
+        }
+
+        float m10 = 0.0f, m11 = 0.0f, m12 = 0.0f, m13 = 0.0f;
+        float m20 = 0.0f, m21 = 0.0f, m22 = 0.0f, m23 = 0.0f;
+        #pragma unroll
+        for (int s = 0; s < 3; ++s) {
+            if (s < num_streams) {
+                uint2* sp = reinterpret_cast<uint2*>(row_streams + static_cast<int64_t>(s) * D + base);
+                uint2 sr = *sp;
+                float2 x01 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&sr.x));
+                float2 x23 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&sr.y));
+                // Step 1: exact mixer BF16 update
+                __nv_bfloat162 t01 = __floats2bfloat162_rn(fmaf(mu01.x, m_w[s], x01.x * m_r[s]), fmaf(mu01.y, m_w[s], x01.y * m_r[s]));
+                __nv_bfloat162 t23 = __floats2bfloat162_rn(fmaf(mu23.x, m_w[s], x23.x * m_r[s]), fmaf(mu23.y, m_w[s], x23.y * m_r[s]));
+                x01 = __bfloat1622float2(t01);
+                x23 = __bfloat1622float2(t23);
+                // Step 2: exact FFN BF16 update + single global store!
+                __nv_bfloat162 b01 = __floats2bfloat162_rn(fmaf(fu01.x, f_w[s], x01.x * f_r[s]), fmaf(fu01.y, f_w[s], x01.y * f_r[s]));
+                __nv_bfloat162 b23 = __floats2bfloat162_rn(fmaf(fu23.x, f_w[s], x23.x * f_r[s]), fmaf(fu23.y, f_w[s], x23.y * f_r[s]));
+                uint2 stu;
+                stu.x = *reinterpret_cast<const uint32_t*>(&b01);
+                stu.y = *reinterpret_cast<const uint32_t*>(&b23);
+                *sp = stu;
+                x01 = __bfloat1622float2(b01);
+                x23 = __bfloat1622float2(b23);
+                if constexpr (DO_READ1) {
+                    float r1 = s_r1[s];
+                    m10 = fmaf(r1, x01.x, m10); m11 = fmaf(r1, x01.y, m11);
+                    m12 = fmaf(r1, x23.x, m12); m13 = fmaf(r1, x23.y, m13);
+                }
+                if constexpr (DO_READ2) {
+                    float r2 = s_r2[s];
+                    m20 = fmaf(r2, x01.x, m20); m21 = fmaf(r2, x01.y, m21);
+                    m22 = fmaf(r2, x23.x, m22); m23 = fmaf(r2, x23.y, m23);
+                }
+            }
+        }
+        if constexpr (DO_READ1) {
+            __nv_bfloat162 mb101 = __floats2bfloat162_rn(m10, m11);
+            __nv_bfloat162 mb123 = __floats2bfloat162_rn(m12, m13);
+            uint2 mu1; mu1.x = *reinterpret_cast<const uint32_t*>(&mb101); mu1.y = *reinterpret_cast<const uint32_t*>(&mb123);
+            *reinterpret_cast<uint2*>(s_mix1 + base) = mu1;
+        }
+        if constexpr (DO_READ2) {
+            __nv_bfloat162 mb201 = __floats2bfloat162_rn(m20, m21);
+            __nv_bfloat162 mb223 = __floats2bfloat162_rn(m22, m23);
+            uint2 mu2; mu2.x = *reinterpret_cast<const uint32_t*>(&mb201); mu2.y = *reinterpret_cast<const uint32_t*>(&mb223);
+            *reinterpret_cast<uint2*>(s_mix2 + base) = mu2;
+        }
+    }
+    if constexpr (!DO_READ1 && !DO_READ2) return;
+    __syncthreads();
+
+    float ss1 = 0.0f, ss2 = 0.0f;
+    for (int d = threadIdx.x; d < D; d += BLOCK_THREADS) {
+        if constexpr (DO_READ1) { float x1 = __bfloat162float(s_mix1[d]); ss1 += x1 * x1; }
+        if constexpr (DO_READ2) { float x2 = __bfloat162float(s_mix2[d]); ss2 += x2 * x2; }
+    }
+    float inv_rms1 = DO_READ1 ? rsqrtf(block_reduce_sum<BLOCK_THREADS>(ss1, smem) / static_cast<float>(D) + eps) : 0.0f;
+    float inv_rms2 = DO_READ2 ? rsqrtf(block_reduce_sum<BLOCK_THREADS>(ss2, smem) / static_cast<float>(D) + eps) : 0.0f;
+    __nv_bfloat16* o1 = DO_READ1 ? (out1_normed + static_cast<int64_t>(t) * D) : nullptr;
+    __nv_bfloat16* o2 = DO_READ2 ? (out2_normed + static_cast<int64_t>(t) * D) : nullptr;
+    if constexpr (EMIT_MXFP8 && DO_READ1) {
+        int warp = threadIdx.x >> 5;
+        int lane = threadIdx.x & 31;
+        constexpr int NUM_WARPS = BLOCK_THREADS / 32;
+        int G = D >> 5;
+        uint8_t* o1_fp8 = out1_fp8 + static_cast<int64_t>(t) * D;
+        for (int g = warp; g < G; g += NUM_WARPS) {
+            int d = g * 32 + lane;
+            __nv_bfloat16 ob1 = __float2bfloat16(__bfloat162float(s_mix1[d]) * inv_rms1 * __bfloat162float(norm1_weight[d]));
+            o1[d] = ob1;
+            float v1 = __bfloat162float(ob1);
+            float amax = fabsf(v1);
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));
+            uint8_t e8m0 = wr_float_to_ue8m0_ceil(amax * (1.0f / 448.0f));
+            float inv_sc = (e8m0 == 0) ? 0.0f : __uint_as_float((254u - static_cast<uint32_t>(e8m0)) << 23);
+            __nv_fp8_e4m3 qv(fminf(fmaxf(v1 * inv_sc, -448.0f), 448.0f));
+            o1_fp8[d] = qv.__x;
+            if (lane == 0) out1_scale_lt[wr_mxfp8_lt_offset(t, g, D)] = e8m0;
+            if constexpr (DO_READ2) {
+                o2[d] = __float2bfloat16(__bfloat162float(s_mix2[d]) * inv_rms2 * __bfloat162float(norm2_weight[d]));
+            }
+        }
+    } else {
+        for (int d = threadIdx.x; d < D; d += BLOCK_THREADS) {
+            if constexpr (DO_READ1) o1[d] = __float2bfloat16(__bfloat162float(s_mix1[d]) * inv_rms1 * __bfloat162float(norm1_weight[d]));
+            if constexpr (DO_READ2) o2[d] = __float2bfloat16(__bfloat162float(s_mix2[d]) * inv_rms2 * __bfloat162float(norm2_weight[d]));
+        }
+    }
+}
+
 } // namespace
 
 void launch_embed_wide_init(
@@ -729,9 +1061,23 @@ void launch_wide_read_rmsnorm(
 }
 
 static bool g_wide_vec4_fitq2_opt = false;
+static int  g_wide_vec4_nano_ovr  = -1;
 
 void set_wide_residual_vec4_opt(bool enable) {
     g_wide_vec4_fitq2_opt = enable;
+}
+
+void set_wide_residual_vec4_nano_override(int mode) {
+    g_wide_vec4_nano_ovr = mode;
+}
+
+static bool use_wide_vec4_nano() {
+    if (g_wide_vec4_nano_ovr >= 0) return g_wide_vec4_nano_ovr != 0;
+    static const bool v = []() {
+        const char* e = std::getenv("NC_WIDE_VEC4_NANO");
+        return e ? (std::atoi(e) != 0) : true;
+    }();
+    return v;
 }
 
 void launch_wide_write_dual_read_rmsnorm(
@@ -755,7 +1101,8 @@ void launch_wide_write_dual_read_rmsnorm(
     bool has_r1    = (read1_logit != nullptr);
     bool has_r2    = (read2_logit != nullptr);
 
-    if (g_wide_vec4_fitq2_opt && T > 16 && D == 5632 && num_streams <= 3) {
+    const bool use_vec4 = (g_wide_vec4_fitq2_opt && T > 16 && D == 5632 && num_streams <= 3);
+    if (use_vec4) {
         if (!has_extra && !has_r1 && !has_r2) {
             wide_write_dual_read_rmsnorm_vec4_kernel_cutlass<512, false, false, false><<<T, 512, 0, stream>>>(
                 wide_streams, update, nullptr, write_logit, retention_logit, max_forget,
@@ -895,6 +1242,61 @@ void launch_silu(
     silu_bf16_kernel_cutlass<<<blocks, threads, 0, stream>>>(x, out, numel);
 }
 
+// Round 3 Opus #1 diagnostic: count live union columns & per-row nonzeros after clamped_relu2
+//   d_stats4: [union_nz_sum, total_cols_sum, per_row_nz_sum, calls]
+__global__ void count_relu2_union_nz_kernel_cutlass(
+    const __nv_bfloat16* __restrict__ x,
+    int T, int K,
+    unsigned long long* __restrict__ d_stats4)
+{
+    int col = blockIdx.x * blockDim.x + threadIdx.x;
+    unsigned long long local_u = 0, local_r = 0;
+    if (col < K) {
+        int any = 0;
+        for (int t = 0; t < T; ++t) {
+            uint16_t bits = __bfloat16_as_ushort(x[static_cast<int64_t>(t) * K + col]);
+            if ((bits & 0x7FFFu) != 0u) {
+                any = 1;
+                local_r++;
+            }
+        }
+        local_u = static_cast<unsigned long long>(any);
+    }
+    // Warp reduce then block reduce
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        local_u += __shfl_xor_sync(0xffffffffu, local_u, off);
+        local_r += __shfl_xor_sync(0xffffffffu, local_r, off);
+    }
+    __shared__ unsigned long long s_u[8];
+    __shared__ unsigned long long s_r[8];
+    int lane = threadIdx.x & 31;
+    int warp = threadIdx.x >> 5;
+    if (lane == 0) { s_u[warp] = local_u; s_r[warp] = local_r; }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        unsigned long long tu = 0, tr = 0;
+        for (int w = 0; w < 8; ++w) { tu += s_u[w]; tr += s_r[w]; }
+        if (tu) atomicAdd(&d_stats4[0], tu);
+        if (tr) atomicAdd(&d_stats4[2], tr);
+        if (blockIdx.x == 0) {
+            atomicAdd(&d_stats4[1], static_cast<unsigned long long>(K));
+            atomicAdd(&d_stats4[3], 1ULL);
+        }
+    }
+}
+
+void launch_count_relu2_union_nz(
+    const __nv_bfloat16* x,
+    int T, int K,
+    unsigned long long* d_stats4,
+    cudaStream_t stream)
+{
+    if (T <= 0 || K <= 0 || d_stats4 == nullptr) return;
+    int blocks = (K + 255) / 256;
+    count_relu2_union_nz_kernel_cutlass<<<blocks, 256, 0, stream>>>(x, T, K, d_stats4);
+}
+
 void launch_clamped_relu2_to_mxfp8_lt(
     const __nv_bfloat16* x,
     uint8_t* dst_fp8,
@@ -928,7 +1330,8 @@ void launch_wide_write_read_rmsnorm_to_mxfp8_lt(
     const __nv_bfloat16* norm2_weight,
     __nv_bfloat16* out2_normed,
     int T, int D, int num_streams, float eps,
-    cudaStream_t stream)
+    cudaStream_t stream,
+    bool defer_write)
 {
     if (T <= 0 || D <= 0 || (D % 128) != 0) return;
     int sf_rows = ((T + 127) / 128) * 128;
@@ -936,6 +1339,40 @@ void launch_wide_write_read_rmsnorm_to_mxfp8_lt(
     const bool has_extra = (extra_update != nullptr);
     const bool dual_bf16 = (out1_bf16 != nullptr);
     const bool do_read2  = (read2_logit != nullptr && out2_normed != nullptr);
+
+    if (T > 16 && D == 3072 && num_streams <= 3 && (defer_write || use_wide_vec4_nano())) {
+        if (defer_write && do_write && !has_extra && !dual_bf16) {
+            if (do_read2) {
+                wide_write_read_rmsnorm_to_mxfp8_lt_vec4_kernel_cutlass<256, true, false, false, true, true><<<sf_rows, 256, 0, stream>>>(
+                    wide_streams, update, nullptr, write_logit, retention_logit, max_forget,
+                    read1_logit, norm1_weight, nullptr, out1_fp8, out1_scale_lt,
+                    read2_logit, norm2_weight, out2_normed, T, D, sf_rows, num_streams, eps);
+            } else {
+                wide_write_read_rmsnorm_to_mxfp8_lt_vec4_kernel_cutlass<256, true, false, false, false, true><<<sf_rows, 256, 0, stream>>>(
+                    wide_streams, update, nullptr, write_logit, retention_logit, max_forget,
+                    read1_logit, norm1_weight, nullptr, out1_fp8, out1_scale_lt,
+                    nullptr, nullptr, nullptr, T, D, sf_rows, num_streams, eps);
+            }
+            return;
+        }
+        #define LAUNCH_WWR_MX8(DW, HE, DB, R2) \
+            wide_write_read_rmsnorm_to_mxfp8_lt_vec4_kernel_cutlass<256, DW, HE, DB, R2><<<sf_rows, 256, 0, stream>>>( \
+                wide_streams, update, extra_update, write_logit, retention_logit, max_forget, \
+                read1_logit, norm1_weight, out1_bf16, out1_fp8, out1_scale_lt, \
+                read2_logit, norm2_weight, out2_normed, T, D, sf_rows, num_streams, eps)
+        if (!do_write) {
+            if (dual_bf16) { if (do_read2) LAUNCH_WWR_MX8(false, false, true, true);  else LAUNCH_WWR_MX8(false, false, true, false); }
+            else           { if (do_read2) LAUNCH_WWR_MX8(false, false, false, true); else LAUNCH_WWR_MX8(false, false, false, false); }
+        } else if (!has_extra) {
+            if (dual_bf16) { if (do_read2) LAUNCH_WWR_MX8(true, false, true, true);  else LAUNCH_WWR_MX8(true, false, true, false); }
+            else           { if (do_read2) LAUNCH_WWR_MX8(true, false, false, true); else LAUNCH_WWR_MX8(true, false, false, false); }
+        } else {
+            if (dual_bf16) { if (do_read2) LAUNCH_WWR_MX8(true, true, true, true);  else LAUNCH_WWR_MX8(true, true, true, false); }
+            else           { if (do_read2) LAUNCH_WWR_MX8(true, true, false, true); else LAUNCH_WWR_MX8(true, true, false, false); }
+        }
+        #undef LAUNCH_WWR_MX8
+        return;
+    }
 
     #define LAUNCH_WWR_MX8(DW, HE, DB, R2) \
         wide_write_read_rmsnorm_to_mxfp8_lt_kernel_cutlass<256, DW, HE, DB, R2><<<sf_rows, 256, 0, stream>>>( \
@@ -969,6 +1406,218 @@ void launch_wide_write_read_rmsnorm_to_mxfp8_lt(
         }
     }
     #undef LAUNCH_WWR_MX8
+}
+
+void launch_wide_write_deferred_mixer_ffn_dual_read_rmsnorm(
+    __nv_bfloat16* wide_streams,
+    const __nv_bfloat16* mixer_update,
+    const __nv_bfloat16* mixer_write_logit,
+    const __nv_bfloat16* mixer_retention_logit,
+    const __nv_bfloat16* ffn_update,
+    const __nv_bfloat16* ffn_extra_update,
+    const __nv_bfloat16* ffn_write_logit,
+    const __nv_bfloat16* ffn_retention_logit,
+    float max_forget,
+    const __nv_bfloat16* read1_logit,
+    const __nv_bfloat16* norm1_weight,
+    __nv_bfloat16* out1_normed,
+    const __nv_bfloat16* read2_logit,
+    const __nv_bfloat16* norm2_weight,
+    __nv_bfloat16* out2_normed,
+    int T, int D, int num_streams, float eps,
+    cudaStream_t stream,
+    uint8_t* out1_fp8,
+    uint8_t* out1_scale_lt)
+{
+    if (T <= 0 || D <= 0) return;
+    const bool has_extra = (ffn_extra_update != nullptr);
+    const bool do_r1 = (read1_logit != nullptr && out1_normed != nullptr);
+    const bool do_r2 = (read2_logit != nullptr && out2_normed != nullptr);
+    const bool emit_mx8 = do_r1 && (out1_fp8 != nullptr && out1_scale_lt != nullptr) && ((D % 128) == 0);
+    if (emit_mx8) {
+        int sf_rows = ((T + 127) / 128) * 128;
+        #define LAUNCH_WDM(HE, R2) \
+            wide_write_deferred_mixer_ffn_dual_read_rmsnorm_vec4_kernel_cutlass<256, HE, true, R2, true><<<sf_rows, 256, 0, stream>>>( \
+                wide_streams, mixer_update, mixer_write_logit, mixer_retention_logit, \
+                ffn_update, ffn_extra_update, ffn_write_logit, ffn_retention_logit, max_forget, \
+                read1_logit, norm1_weight, out1_normed, read2_logit, norm2_weight, out2_normed, \
+                T, D, num_streams, eps, out1_fp8, out1_scale_lt)
+        if (!has_extra) { if (!do_r2) LAUNCH_WDM(false, false); else LAUNCH_WDM(false, true); }
+        else            { if (!do_r2) LAUNCH_WDM(true,  false); else LAUNCH_WDM(true,  true); }
+        #undef LAUNCH_WDM
+        return;
+    }
+    #define LAUNCH_WD(HE, R1, R2) \
+        wide_write_deferred_mixer_ffn_dual_read_rmsnorm_vec4_kernel_cutlass<256, HE, R1, R2, false><<<T, 256, 0, stream>>>( \
+            wide_streams, mixer_update, mixer_write_logit, mixer_retention_logit, \
+            ffn_update, ffn_extra_update, ffn_write_logit, ffn_retention_logit, max_forget, \
+            read1_logit, norm1_weight, out1_normed, read2_logit, norm2_weight, out2_normed, \
+            T, D, num_streams, eps)
+    if (!has_extra) {
+        if (!do_r1 && !do_r2)      LAUNCH_WD(false, false, false);
+        else if (do_r1 && !do_r2)  LAUNCH_WD(false, true, false);
+        else                       LAUNCH_WD(false, true, true);
+    } else {
+        if (!do_r1 && !do_r2)      LAUNCH_WD(true, false, false);
+        else if (do_r1 && !do_r2)  LAUNCH_WD(true, true, false);
+        else                       LAUNCH_WD(true, true, true);
+    }
+    #undef LAUNCH_WD
+}
+
+int launch_test_r5_wide_defer_parity(cudaStream_t stream) {
+    constexpr int D = 3072, NS = 3;
+    int diffs = 0;
+    uint32_t rng = 0x55AA1234u;
+    auto nx = [&]() { rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5; return rng; };
+    auto rf = [&]() { return (static_cast<float>(nx() % 2001u) - 1000.0f) * 0.002f; };
+    for (int T : {33, 257}) {
+        int sf = ((T + 127) / 128) * 128;
+        std::vector<__nv_bfloat16> hw(size_t(T) * NS * D), hm(size_t(T) * D), hf(size_t(T) * D), he(size_t(T) * D);
+        std::vector<__nv_bfloat16> hl(6 * NS), hn(3 * D);
+        for (auto& v : hw) v = __float2bfloat16(rf());
+        for (auto& v : hm) v = __float2bfloat16(rf());
+        for (auto& v : hf) v = __float2bfloat16(rf());
+        for (auto& v : he) v = __float2bfloat16(rf());
+        for (auto& v : hl) v = __float2bfloat16(rf() * 2.0f);
+        for (auto& v : hn) v = __float2bfloat16(0.5f + rf() * 0.5f);
+
+        __nv_bfloat16 *dw0, *dw1, *dm, *df, *de, *dl, *dn, *do2a, *do2b, *dn1a, *dn1b, *dn2a, *dn2b;
+        uint8_t *dfp0, *dfp1, *dsc0, *dsc1;
+        NC_CUDA_CHECK(cudaMalloc(&dw0, hw.size() * 2)); NC_CUDA_CHECK(cudaMalloc(&dw1, hw.size() * 2));
+        NC_CUDA_CHECK(cudaMalloc(&dm, hm.size() * 2));  NC_CUDA_CHECK(cudaMalloc(&df, hf.size() * 2));
+        NC_CUDA_CHECK(cudaMalloc(&de, he.size() * 2));  NC_CUDA_CHECK(cudaMalloc(&dl, hl.size() * 2));
+        NC_CUDA_CHECK(cudaMalloc(&dn, hn.size() * 2));
+        NC_CUDA_CHECK(cudaMalloc(&do2a, size_t(T) * D * 2)); NC_CUDA_CHECK(cudaMalloc(&do2b, size_t(T) * D * 2));
+        NC_CUDA_CHECK(cudaMalloc(&dn1a, size_t(T) * D * 2)); NC_CUDA_CHECK(cudaMalloc(&dn1b, size_t(T) * D * 2));
+        NC_CUDA_CHECK(cudaMalloc(&dn2a, size_t(T) * D * 2)); NC_CUDA_CHECK(cudaMalloc(&dn2b, size_t(T) * D * 2));
+        NC_CUDA_CHECK(cudaMalloc(&dfp0, size_t(T) * D));     NC_CUDA_CHECK(cudaMalloc(&dfp1, size_t(T) * D));
+        NC_CUDA_CHECK(cudaMalloc(&dsc0, size_t(sf) * (D / 32))); NC_CUDA_CHECK(cudaMalloc(&dsc1, size_t(sf) * (D / 32)));
+        NC_CUDA_CHECK(cudaMemcpy(dm, hm.data(), hm.size() * 2, cudaMemcpyHostToDevice));
+        NC_CUDA_CHECK(cudaMemcpy(df, hf.data(), hf.size() * 2, cudaMemcpyHostToDevice));
+        NC_CUDA_CHECK(cudaMemcpy(de, he.data(), he.size() * 2, cudaMemcpyHostToDevice));
+        NC_CUDA_CHECK(cudaMemcpy(dl, hl.data(), hl.size() * 2, cudaMemcpyHostToDevice));
+        NC_CUDA_CHECK(cudaMemcpy(dn, hn.data(), hn.size() * 2, cudaMemcpyHostToDevice));
+
+        for (int is_moe = 0; is_moe <= 1; ++is_moe) {
+            NC_CUDA_CHECK(cudaMemcpy(dw0, hw.data(), hw.size() * 2, cudaMemcpyHostToDevice));
+            NC_CUDA_CHECK(cudaMemcpy(dw1, hw.data(), hw.size() * 2, cudaMemcpyHostToDevice));
+            const __nv_bfloat16* ext = is_moe ? de : nullptr;
+            const __nv_bfloat16* r2l = is_moe ? (dl + 3) : nullptr;
+            const __nv_bfloat16* n2w = is_moe ? (dn + D) : nullptr;
+            // Reference (non-deferred)
+            launch_wide_write_read_rmsnorm_to_mxfp8_lt(
+                dw0, dm, nullptr, dl, dl + 3, 0.9f, dl + 6, dn, nullptr, dfp0, dsc0, r2l, n2w, do2a, T, D, NS, 1e-5f, stream, false);
+            launch_wide_write_dual_read_rmsnorm(
+                dw0, df, ext, dl + 9, dl + 12, 0.9f, dl + 15, dn + 2 * D, dn1a, dl + 6, dn, dn2a, T, D, NS, 1e-5f, stream);
+            // Deferred
+            launch_wide_write_read_rmsnorm_to_mxfp8_lt(
+                dw1, dm, nullptr, dl, dl + 3, 0.9f, dl + 6, dn, nullptr, dfp1, dsc1, r2l, n2w, do2b, T, D, NS, 1e-5f, stream, true);
+            launch_wide_write_deferred_mixer_ffn_dual_read_rmsnorm(
+                dw1, dm, dl, dl + 3, df, ext, dl + 9, dl + 12, 0.9f, dl + 15, dn + 2 * D, dn1b, dl + 6, dn, dn2b, T, D, NS, 1e-5f, stream);
+            NC_CUDA_CHECK(cudaStreamSynchronize(stream));
+
+            auto cmp_u16 = [&](const __nv_bfloat16* a, const __nv_bfloat16* b, size_t n) {
+                std::vector<uint16_t> ha(n), hb(n);
+                NC_CUDA_CHECK(cudaMemcpy(ha.data(), a, n * 2, cudaMemcpyDeviceToHost));
+                NC_CUDA_CHECK(cudaMemcpy(hb.data(), b, n * 2, cudaMemcpyDeviceToHost));
+                for (size_t i = 0; i < n; ++i) if (ha[i] != hb[i]) ++diffs;
+            };
+            auto cmp_u8 = [&](const uint8_t* a, const uint8_t* b, size_t n) {
+                std::vector<uint8_t> ha(n), hb(n);
+                NC_CUDA_CHECK(cudaMemcpy(ha.data(), a, n, cudaMemcpyDeviceToHost));
+                NC_CUDA_CHECK(cudaMemcpy(hb.data(), b, n, cudaMemcpyDeviceToHost));
+                for (size_t i = 0; i < n; ++i) if (ha[i] != hb[i]) ++diffs;
+            };
+            cmp_u16(dw0, dw1, hw.size());
+            cmp_u8(dfp0, dfp1, size_t(T) * D);
+            cmp_u8(dsc0, dsc1, size_t(sf) * (D / 32));
+            if (is_moe) cmp_u16(do2a, do2b, size_t(T) * D);
+            cmp_u16(dn1a, dn1b, size_t(T) * D);
+            cmp_u16(dn2a, dn2b, size_t(T) * D);
+        }
+        cudaFree(dw0); cudaFree(dw1); cudaFree(dm); cudaFree(df); cudaFree(de); cudaFree(dl); cudaFree(dn);
+        cudaFree(do2a); cudaFree(do2b); cudaFree(dn1a); cudaFree(dn1b); cudaFree(dn2a); cudaFree(dn2b);
+        cudaFree(dfp0); cudaFree(dfp1); cudaFree(dsc0); cudaFree(dsc1);
+    }
+    return diffs;
+}
+
+int launch_test_r8_wide_mx8_parity(cudaStream_t stream) {
+    constexpr int D = 3072, NS = 3;
+    int diffs = 0;
+    uint32_t rng = 0x88BEEF11u;
+    auto nx = [&]() { rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5; return rng; };
+    auto rf = [&]() { return (static_cast<float>(nx() % 2001u) - 1000.0f) * 0.003f; };
+    for (int T : {33, 128, 257}) {
+        int sf = ((T + 127) / 128) * 128;
+        std::vector<__nv_bfloat16> hw(size_t(T) * NS * D), hm(size_t(T) * D), hf(size_t(T) * D), he(size_t(T) * D);
+        std::vector<__nv_bfloat16> hl(6 * NS), hn(2 * D);
+        for (auto& v : hw) v = __float2bfloat16(rf());
+        for (auto& v : hm) v = __float2bfloat16(rf());
+        for (auto& v : hf) v = __float2bfloat16(rf());
+        for (auto& v : he) v = __float2bfloat16(rf());
+        for (auto& v : hl) v = __float2bfloat16(rf() * 2.0f);
+        for (auto& v : hn) v = __float2bfloat16(0.5f + rf() * 0.5f);
+
+        __nv_bfloat16 *dw0, *dw1, *dm, *df, *de, *dl, *dn, *dn1a, *dn1b, *dn2a, *dn2b;
+        uint8_t *dfp0, *dfp1, *dsc0, *dsc1;
+        NC_CUDA_CHECK(cudaMalloc(&dw0, hw.size() * 2)); NC_CUDA_CHECK(cudaMalloc(&dw1, hw.size() * 2));
+        NC_CUDA_CHECK(cudaMalloc(&dm, hm.size() * 2));  NC_CUDA_CHECK(cudaMalloc(&df, hf.size() * 2));
+        NC_CUDA_CHECK(cudaMalloc(&de, he.size() * 2));  NC_CUDA_CHECK(cudaMalloc(&dl, hl.size() * 2));
+        NC_CUDA_CHECK(cudaMalloc(&dn, hn.size() * 2));
+        NC_CUDA_CHECK(cudaMalloc(&dn1a, size_t(T) * D * 2)); NC_CUDA_CHECK(cudaMalloc(&dn1b, size_t(T) * D * 2));
+        NC_CUDA_CHECK(cudaMalloc(&dn2a, size_t(T) * D * 2)); NC_CUDA_CHECK(cudaMalloc(&dn2b, size_t(T) * D * 2));
+        NC_CUDA_CHECK(cudaMalloc(&dfp0, size_t(T) * D));     NC_CUDA_CHECK(cudaMalloc(&dfp1, size_t(T) * D));
+        NC_CUDA_CHECK(cudaMalloc(&dsc0, size_t(sf) * (D / 32))); NC_CUDA_CHECK(cudaMalloc(&dsc1, size_t(sf) * (D / 32)));
+        NC_CUDA_CHECK(cudaMemcpy(dm, hm.data(), hm.size() * 2, cudaMemcpyHostToDevice));
+        NC_CUDA_CHECK(cudaMemcpy(df, hf.data(), hf.size() * 2, cudaMemcpyHostToDevice));
+        NC_CUDA_CHECK(cudaMemcpy(de, he.data(), he.size() * 2, cudaMemcpyHostToDevice));
+        NC_CUDA_CHECK(cudaMemcpy(dl, hl.data(), hl.size() * 2, cudaMemcpyHostToDevice));
+        NC_CUDA_CHECK(cudaMemcpy(dn, hn.data(), hn.size() * 2, cudaMemcpyHostToDevice));
+
+        for (int is_moe = 0; is_moe <= 1; ++is_moe) {
+            NC_CUDA_CHECK(cudaMemcpy(dw0, hw.data(), hw.size() * 2, cudaMemcpyHostToDevice));
+            NC_CUDA_CHECK(cudaMemcpy(dw1, hw.data(), hw.size() * 2, cudaMemcpyHostToDevice));
+            NC_CUDA_CHECK(cudaMemset(dsc0, 0xA5, size_t(sf) * (D / 32)));
+            NC_CUDA_CHECK(cudaMemset(dsc1, 0x5A, size_t(sf) * (D / 32)));
+            const __nv_bfloat16* ext = is_moe ? de : nullptr;
+            const __nv_bfloat16* r2l = is_moe ? (dl + 15) : nullptr;
+            const __nv_bfloat16* n2w = is_moe ? (dn + D) : nullptr;
+            __nv_bfloat16* o2a = is_moe ? dn2a : nullptr;
+            __nv_bfloat16* o2b = is_moe ? dn2b : nullptr;
+            // Reference: unfused deferred BF16 + quantize_bf16_to_mxfp8_lt
+            launch_wide_write_deferred_mixer_ffn_dual_read_rmsnorm(
+                dw0, dm, dl, dl + 3, df, ext, dl + 6, dl + 9, 0.9f, dl + 12, dn, dn1a, r2l, n2w, o2a, T, D, NS, 1e-5f, stream);
+            launch_quantize_bf16_to_mxfp8_lt(dn1a, dfp0, dsc0, T, D, stream);
+            // Fused: emit direct MXFP8 + LT scales
+            launch_wide_write_deferred_mixer_ffn_dual_read_rmsnorm(
+                dw1, dm, dl, dl + 3, df, ext, dl + 6, dl + 9, 0.9f, dl + 12, dn, dn1b, r2l, n2w, o2b, T, D, NS, 1e-5f, stream, dfp1, dsc1);
+            NC_CUDA_CHECK(cudaStreamSynchronize(stream));
+
+            auto cmp_u16 = [&](const __nv_bfloat16* a, const __nv_bfloat16* b, size_t n) {
+                std::vector<uint16_t> ha(n), hb(n);
+                NC_CUDA_CHECK(cudaMemcpy(ha.data(), a, n * 2, cudaMemcpyDeviceToHost));
+                NC_CUDA_CHECK(cudaMemcpy(hb.data(), b, n * 2, cudaMemcpyDeviceToHost));
+                for (size_t i = 0; i < n; ++i) if (ha[i] != hb[i]) ++diffs;
+            };
+            auto cmp_u8 = [&](const uint8_t* a, const uint8_t* b, size_t n) {
+                std::vector<uint8_t> ha(n), hb(n);
+                NC_CUDA_CHECK(cudaMemcpy(ha.data(), a, n, cudaMemcpyDeviceToHost));
+                NC_CUDA_CHECK(cudaMemcpy(hb.data(), b, n, cudaMemcpyDeviceToHost));
+                for (size_t i = 0; i < n; ++i) if (ha[i] != hb[i]) ++diffs;
+            };
+            cmp_u16(dw0, dw1, hw.size());
+            cmp_u16(dn1a, dn1b, size_t(T) * D);
+            if (is_moe) cmp_u16(dn2a, dn2b, size_t(T) * D);
+            cmp_u8(dfp0, dfp1, size_t(T) * D);
+            cmp_u8(dsc0, dsc1, size_t(sf) * (D / 32));
+        }
+        cudaFree(dw0); cudaFree(dw1); cudaFree(dm); cudaFree(df); cudaFree(de); cudaFree(dl); cudaFree(dn);
+        cudaFree(dn1a); cudaFree(dn1b); cudaFree(dn2a); cudaFree(dn2b);
+        cudaFree(dfp0); cudaFree(dfp1); cudaFree(dsc0); cudaFree(dsc1);
+    }
+    return diffs;
 }
 
 } // namespace nc

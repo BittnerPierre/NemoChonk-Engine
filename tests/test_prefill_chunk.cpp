@@ -159,6 +159,12 @@ static void test_kv_tokens_stay_within_the_window() {
             pos += len;
         }
     }
+    // Fallback sub-chunks near the window boundary must also clamp to `window`.
+    for (int fb : {2048, 1024, 512, 256}) {
+        const int pos = window - 1 - fb;
+        const int need = nc::prefill_kv_tokens(pos, fb, window);
+        assert(need == window);
+    }
 }
 
 // Checks that hold for any prompt. `max_checkpoints` includes the one at the end of the prompt.

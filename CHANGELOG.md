@@ -2,6 +2,26 @@
 
 All notable changes to **NemoChonk Nano for DGX & RTX Spark (`nemochonk-engine`)** are documented in this file.
 
+## v1.1 — 2026-12-30
+
+### Changed
+- **NemoChonk-Nano decode optimizations (10-round loop, `TV = 0`, strict MXFP8 default):**
+  - Rebuilt decode MoE W1 (`moe_w1_n768_2np_k`, `w1_pair_pref=1`, `w1_npw=2`, `w1_grid_y=24`, `w1_sc2=1`) and W2 (`lean128`, `w2_sc4=1`, SMEM-staged `w2_sx=1`) with lower register usage and 0 spills.
+  - Added lossless Stage B `SbTileK128` MXFP8 (`mx8_sb=1`, `sb_sc4=1`, lane-packed `sb_exc4=1`), lossless 12-bit BF16 SoA + fused dual `gate+down` (`bf16_p12=2`, `p12_up=1`, `−28` graph launches), sparse `dense_w2` (`T<=4`), fused `clamped_relu2`, and `shared_t32_ta=1` (`drv=56 → 0`).
+  - Enabled CUDA Graph `UseNodePriority` (`graph_node_prio=1`) with row-threshold W1 priority (`w1_prio_r_thr=15`), plus OLS allocator recalibration and `allow_k0=0` / `nano_copy_min_len=6`.
+  - Added covariance-weighted PCA-256 draft sidecar support (`nc_pca256_cov_r3.bin`, `pca_swz_xgrp=1`), per-concurrency entropy-gated speculative depth `K ∈ {1,2,3}` (`conf_gate_mode=2`, `conf_per_b=1`, zero-sync `K=1` at `B>=7`), and `NC_TUNE_FILE` hot-reload tuning.
+- **NemoChonk-Nano prefill optimizations (`cached=0`, `4k–256k`):**
+  - Raised default chunking to `MAX_BATCH=16384` with `pf_tail_absorb=2048` and `8K`/`16K` cuBLASLt MXFP8 buckets.
+  - Upgraded QMMA prefill MoE (`w2_qmma_ctg=1`, `w2_qmma_bn=128`, `w1_2x4=1`, `moe_w1_ind_a=1`, parallel `moe_pf_fast_glue=1`, `TRANS_SC` + all-bk-live `moe_pf_r10_fast=1`).
+  - Upgraded GDP prefill (`gdp_tf32=1`, `gdp_scan_2vt=1`, `gdp_scan_pipe=1`, `gdp_inv3=1`, `gdp_trim_tri=1`), deferred mixer wide-residual writes (`wide_defer=1`), and sparse MQA / DSA (`NC_SMQA_H16_V2=2` default, `dsa_dense_fast=1`, `dsa_r9_fast=1`).
+- **Updated `sparkDash` live benchmarks (`ctx=524288`, `slots=8`, `T=1.0`, thinking on):**
+  - Decode agg median **`+12.62%`** (`×1: 76.4`, `×2: 127.4`, `×4: 204.8`, `×8: 307.3 tok/s`).
+  - Prefill throughput median **`+47.37%`** (`4k: 5,334.4`, `8k: 5,650.2`, `16k: 5,420.3`, `32k: 5,295.7`, `64k: 5,175.6`, `128k: 5,057.1`, `256k: 4,852.5 tok/s`).
+
+### Fixed
+- Fixed `s_inv_z` normalization race across all 4 draft finalize kernels, `draft_temp_scale` bypass sites, Stage B `slice_linear_rows` offsets and `ckey` isolation (`mx8_sb`, `sb_exc4`), `thinking_budget` early-break `last_slot`, paged-KV promotion cap (`Suite 70A`), W1 graph-priority kernel name matching, `pf_shared_ms` profiling timer, and Suite `70C` deterministic W2 oracle.
+- Verified with `make test-host` (`4/4`) and `./build/test_kernels` (incl. Suites `62–70I`, `0 failures`, `0` register spills on new kernels).
+
 ## Unreleased — NemoChonk-Nano TP=2 on 2× DGX Spark
 
 ### Added

@@ -8,7 +8,7 @@
   <a href="https://x.com/MiaAI_lab" target="_blank" rel="noopener noreferrer"><img src="https://img.shields.io/badge/Follow%20me%20on%20X-000000?style=for-the-badge&logo=x&logoColor=white" alt="Follow Mia on X" height="42" /></a>
 </p>
 
-<p align="center"><strong><a href="CHANGELOG.md">v1.04+</a> · Powered by <code>nemochonk-engine</code> — created by <a href="https://github.com/MiaAI-Lab">MiaAI-Lab</a>.</strong></p>
+<p align="center"><strong><a href="CHANGELOG.md">v1.1</a> · Powered by <code>nemochonk-engine</code> — created by <a href="https://github.com/MiaAI-Lab">MiaAI-Lab</a>.</strong></p>
 
 A custom, bare-metal **C++17 / C11 / CUDA 13** inference engine built from scratch for **`mistralai/NemoChonk-Nano-95B-A7B-Preview`** (single GPU) and **`mistralai/NemoChonk-Flash-422B-A24B-Preview`** (multi-Spark TP=2 / TP=4 over ConnectX-7 RoCE v2 + NFSv4.2) on **NVIDIA DGX Spark (`SM121` / GB10)** and **NVIDIA RTX PRO 6000 Blackwell (`SM120`)**.
 
@@ -96,24 +96,22 @@ Default via `./start.sh` on DGX Spark: **Track B prefill** (MXFP8 cuBLASLt dense
 
 | Concurrency | Aggregate | Per-stream | TTFT |
 |---|---:|---:|---:|
-| **`×1`** | **`72.3 tok/s`** | `72.3 tok/s` | `47 ms` |
-| **`×2`** | **`109.8 tok/s`** | `55.4 tok/s` | `80 ms` |
-| **`×4`** | **`162.6 tok/s`** | `42.5 tok/s` | `273 ms` |
-| **`×8`** | **`281.4 tok/s`** | `37.3 tok/s` | `309 ms` |
+| **`×1`** | **`76.4 tok/s`** | `76.4 tok/s` | `46 ms` |
+| **`×2`** | **`127.4 tok/s`** | `64.3 tok/s` | `204 ms` |
+| **`×4`** | **`204.8 tok/s`** | `52.1 tok/s` | `210 ms` |
+| **`×8`** | **`307.3 tok/s`** | `40.0 tok/s` | `229 ms` |
 
 **Prefill**:
 
 | Context | Throughput | TTFT | Prompt tokens |
 |---|---:|---:|---:|
-| **`4k`** | **`3,901.7 tok/s`** | `1.27 s` | `4,126` |
-| **`8k`** | **`3,700.3 tok/s`** | `2.44 s` | `8,223` |
-| **`16k`** | **`3,596.8 tok/s`** | `4.78 s` | `16,414` |
-| **`32k`** | **`3,556.4 tok/s`** | `9.44 s` | `32,798` |
-| **`64k`** | **`3,512.0 tok/s`** | `18.89 s` | `65,567` |
-| **`128k`** | **`3,494.1 tok/s`** | `37.74 s` | `131,102` |
-| **`256k`** | **`3,440.1 tok/s`** | `76.43 s` | `262,172` |
-
-*The sparkDash prefill table above was measured with strict Track A; Track B prefill (launcher default on DGX Spark) is ~22% faster on GB10 (4,270–4,520 tok/s across 2K–64K prompts vs 3,040–3,520 tok/s for Track A).*
+| **`4k`** | **`5,334.4 tok/s`** | `876 ms` | `4,127` |
+| **`8k`** | **`5,650.2 tok/s`** | `1.56 s` | `8,222` |
+| **`16k`** | **`5,420.3 tok/s`** | `3.13 s` | `16,418` |
+| **`32k`** | **`5,295.7 tok/s`** | `6.30 s` | `32,799` |
+| **`64k`** | **`5,175.6 tok/s`** | `12.77 s` | `65,569` |
+| **`128k`** | **`5,057.1 tok/s`** | `26.03 s` | `131,105` |
+| **`256k`** | **`4,852.5 tok/s`** | `54.13 s` | `262,176` |
 
 *Track B prefill quantizes prefill activations to MXFP8 and runs the routed MoE via native QMMA (`E4M3 × E2M1`) instead of the bitwise-exact BF16 shadow path. On a 26-task greedy QA/needle suite both tracks scored 26/26 with identical answers, while open-ended greedy generations are not bit-identical to Track A. Set `NC_DENSE_PREFILL_MX8=0 NC_MOE_PREFILL_QMMA=0` to restore strict Track A. The engine/CLI default remains strict Track A (`33 / 33` kernel tests unchanged).*
 

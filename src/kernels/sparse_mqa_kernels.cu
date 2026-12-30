@@ -1,6 +1,8 @@
 #include "nc_kernels.cuh"
 
+#include <algorithm>
 #include <cmath>
+#include <vector>
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
@@ -2726,7 +2728,8 @@ __global__ void dsa_prefill_pilot_thresh_kernel_cutlass(
     float* __restrict__ d_tau,
     uint32_t* __restrict__ d_gt_cnt,
     uint32_t* __restrict__ d_eq_cnt,
-    uint32_t* __restrict__ d_repair_cnt)
+    uint32_t* __restrict__ d_repair_cnt,
+    int target_surv_ovr = 0)
 {
     int q = blockIdx.x;
     if (q >= T_macro) return;
@@ -2748,8 +2751,8 @@ __global__ void dsa_prefill_pilot_thresh_kernel_cutlass(
 
     int t_base = q & bq_mask;
     int n_common = start_pos + t_base + 1;
-    constexpr int TARGET_SURV = 5120;
-    int rank_r = static_cast<int>((static_cast<int64_t>(TARGET_SURV) * S_total) / n_common);
+    const int target_surv = (target_surv_ovr > 0) ? target_surv_ovr : 5120;
+    int rank_r = static_cast<int>((static_cast<int64_t>(target_surv) * S_total) / n_common);
     if (rank_r < 1) rank_r = 1;
     if (rank_r > S_total) rank_r = S_total;
 
@@ -3058,6 +3061,368 @@ __global__ void dsa_prefill_certify_topk_kernel_cutlass(
             if (pos < static_cast<uint32_t>(topk)) dst[pos] = static_cast<int32_t>(c.key);
         }
     }
+}
+
+// Round 9: 512-thread register-resident 3-pass radix for dense top-K (54-64 regs, 0 spills, 2 CTAs/SM!)
+//   <=4K: <8> | <=8K: <16> (-3.54 ms/8K/8L vs 256x32) | <=12K: <24> (-8.28 ms/8K/8L vs 256x48)!
+template <int MAX_ITEMS>
+__global__ void dsa_prefill_dense_radix_512_k(
+    const float* __restrict__ dense_scores,
+    int dense_stride,
+    int32_t* __restrict__ topk_indices,
+    int T_macro, int start_pos, int topk)
+{
+    int q = blockIdx.x;
+    if (q >= T_macro) return;
+    int valid_len = start_pos + q + 1;
+    int32_t* dst = topk_indices + static_cast<int64_t>(q) * topk;
+    if (valid_len <= topk) {
+        for (int i = threadIdx.x; i < topk; i += 512) dst[i] = (i < valid_len) ? i : -1;
+        return;
+    }
+    constexpr int WARPS = 16;
+    constexpr int N_VEC4 = MAX_ITEMS >> 2;
+    constexpr int VSTR = 512 * 4;
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+
+    __shared__ uint32_t hist[2048];
+    __shared__ uint32_t warp_sum[WARPS];
+    __shared__ uint32_t s_prefix, s_rem, s_win_warp, s_done, write_cnt;
+
+    uint32_t reg_ord[MAX_ITEMS];
+    const float* row = dense_scores + static_cast<int64_t>(q) * dense_stride;
+    #pragma unroll
+    for (int g = 0; g < N_VEC4; ++g) {
+        int base = g * VSTR + (tid << 2);
+        if (base + 3 < valid_len) {
+            float4 fv = *reinterpret_cast<const float4*>(row + base);
+            reg_ord[g * 4 + 0] = float_to_ord(fv.x);
+            reg_ord[g * 4 + 1] = float_to_ord(fv.y);
+            reg_ord[g * 4 + 2] = float_to_ord(fv.z);
+            reg_ord[g * 4 + 3] = float_to_ord(fv.w);
+        } else {
+            #pragma unroll
+            for (int c = 0; c < 4; ++c) {
+                reg_ord[g * 4 + c] = (base + c < valid_len) ? float_to_ord(row[base + c]) : 0u;
+            }
+        }
+    }
+    if (tid == 0) { s_prefix = 0u; s_rem = static_cast<uint32_t>(topk); s_done = 0u; }
+
+    auto select_bin = [&](int nbins, int shift) {
+        const int bpw = nbins / WARPS;
+        const int b_hi = nbins - 1 - warp * bpw;
+        const int per_lane = bpw >> 5;
+        const int l_hi = b_hi - lane * per_lane;
+        uint32_t ls = 0u;
+        for (int k = 0; k < per_lane; ++k) ls += hist[l_hi - k];
+        uint32_t ws = ls;
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) ws += __shfl_xor_sync(0xffffffffu, ws, off);
+        if (lane == 0) warp_sum[warp] = ws;
+        __syncthreads();
+        if (tid == 0) {
+            uint32_t rem = s_rem, ww = WARPS - 1;
+            for (int w = 0; w < WARPS; ++w) {
+                uint32_t c = warp_sum[w];
+                if (c >= rem) { ww = static_cast<uint32_t>(w); break; }
+                rem -= c;
+            }
+            s_win_warp = ww;
+            s_rem = rem;
+        }
+        __syncthreads();
+        if (warp == static_cast<int>(s_win_warp)) {
+            uint32_t pref = ls;
+            #pragma unroll
+            for (int off = 1; off < 32; off <<= 1) {
+                uint32_t v = __shfl_up_sync(0xffffffffu, pref, off);
+                if (lane >= off) pref += v;
+            }
+            uint32_t rem = s_rem, excl = pref - ls;
+            if (excl < rem && pref >= rem) {
+                uint32_t r = rem - excl, chosen = static_cast<uint32_t>(l_hi), cnt_c = 0u;
+                for (int k = 0; k < per_lane; ++k) {
+                    uint32_t c = hist[l_hi - k];
+                    if (c >= r) { chosen = static_cast<uint32_t>(l_hi - k); cnt_c = c; break; }
+                    r -= c;
+                }
+                s_prefix |= (chosen << shift);
+                s_rem = r;
+                if (cnt_c <= 1u) s_done = 1u;
+            }
+        }
+        __syncthreads();
+    };
+
+    for (int i = tid; i < 2048; i += 512) hist[i] = 0u;
+    __syncthreads();
+    #pragma unroll
+    for (int g = 0; g < N_VEC4; ++g) {
+        int base = g * VSTR + (tid << 2);
+        #pragma unroll
+        for (int c = 0; c < 4; ++c) hist_add_warp_agg(hist, reg_ord[g * 4 + c] >> 21, base + c < valid_len);
+    }
+    __syncthreads();
+    select_bin(2048, 21);
+
+    if (!s_done) {
+        for (int i = tid; i < 2048; i += 512) hist[i] = 0u;
+        __syncthreads();
+        const uint32_t pfx = s_prefix;
+        constexpr uint32_t M1 = ~((1u << 21) - 1u);
+        #pragma unroll
+        for (int g = 0; g < N_VEC4; ++g) {
+            int base = g * VSTR + (tid << 2);
+            #pragma unroll
+            for (int c = 0; c < 4; ++c) {
+                uint32_t o = reg_ord[g * 4 + c];
+                if ((base + c < valid_len) && ((o & M1) == pfx)) atomicAdd(&hist[(o >> 10) & 0x7FFu], 1u);
+            }
+        }
+        __syncthreads();
+        select_bin(2048, 10);
+    }
+    if (!s_done) {
+        for (int i = tid; i < 1024; i += 512) hist[i] = 0u;
+        __syncthreads();
+        const uint32_t pfx = s_prefix;
+        constexpr uint32_t M2 = ~((1u << 10) - 1u);
+        #pragma unroll
+        for (int g = 0; g < N_VEC4; ++g) {
+            int base = g * VSTR + (tid << 2);
+            #pragma unroll
+            for (int c = 0; c < 4; ++c) {
+                uint32_t o = reg_ord[g * 4 + c];
+                if ((base + c < valid_len) && ((o & M2) == pfx)) atomicAdd(&hist[o & 0x3FFu], 1u);
+            }
+        }
+        __syncthreads();
+        select_bin(1024, 0);
+    }
+
+    const uint32_t thresh = s_prefix;
+    const uint32_t lmlt = (1u << lane) - 1u;
+    if (tid == 0) write_cnt = 0u;
+    __syncthreads();
+    auto emit_pass = [&](int pass) {
+        #pragma unroll
+        for (int g = 0; g < N_VEC4; ++g) {
+            int base = g * VSTR + (tid << 2);
+            #pragma unroll
+            for (int c = 0; c < 4; ++c) {
+                uint32_t o = reg_ord[g * 4 + c];
+                bool ok = (base + c < valid_len) &&
+                          (pass == 2 ? (o >= thresh) : (pass == 0 ? (o > thresh) : (o == thresh)));
+                uint32_t mask = __ballot_sync(0xffffffffu, ok);
+                if (mask != 0u) {
+                    uint32_t wb = 0u;
+                    if (lane == 0) wb = atomicAdd(&write_cnt, static_cast<uint32_t>(__popc(mask)));
+                    wb = __shfl_sync(0xffffffffu, wb, 0);
+                    if (ok) {
+                        uint32_t pos = wb + static_cast<uint32_t>(__popc(mask & lmlt));
+                        if (pos < static_cast<uint32_t>(topk)) dst[pos] = base + c;
+                    }
+                }
+            }
+        }
+    };
+    if (s_done) { emit_pass(2); return; }
+    emit_pass(0);
+    __syncthreads();
+    if (write_cnt >= static_cast<uint32_t>(topk)) return;
+    emit_pass(1);
+}
+
+// Round 9: 512-thread register-resident certified top-K consumer on existing DsaCand[512][12288]!
+//   54 regs, 0 spills, 0 stack, 2 CTAs/SM -> 83.2 us vs 144.1 us legacy (-7.79 ms/8K/8L @ gt=5120, -10.31 ms @ 3584)!
+__global__ void dsa_prefill_certify_reg_512_k(
+    const DsaCand* __restrict__ cand_buf,
+    const uint32_t* __restrict__ eq_keys,
+    const uint32_t* __restrict__ gt_cnt,
+    const uint32_t* __restrict__ eq_cnt,
+    int32_t* __restrict__ topk_indices,
+    int32_t* __restrict__ repair_ids,
+    uint32_t* __restrict__ repair_cnt,
+    int T_macro, int start_pos, int topk)
+{
+    int q = blockIdx.x;
+    if (q >= T_macro) return;
+    int valid_len = start_pos + q + 1;
+    int32_t* dst = topk_indices + static_cast<int64_t>(q) * topk;
+    if (valid_len <= topk) {
+        for (int i = threadIdx.x; i < topk; i += 512) dst[i] = (i < valid_len) ? i : -1;
+        return;
+    }
+    uint32_t gt = gt_cnt[q], eq = eq_cnt[q];
+    if (gt > static_cast<uint32_t>(DSA_CAND_CAP) || gt + eq < static_cast<uint32_t>(topk)) {
+        if (threadIdx.x == 0) repair_ids[atomicAdd(repair_cnt, 1u)] = q;
+        return;
+    }
+    const DsaCand* rc = cand_buf + static_cast<size_t>(q) * DSA_CAND_CAP;
+    if (gt < static_cast<uint32_t>(topk)) {
+        for (uint32_t i = threadIdx.x; i < gt; i += 512) dst[i] = static_cast<int32_t>(rc[i].key);
+        const uint32_t* re = eq_keys + static_cast<size_t>(q) * topk;
+        uint32_t need = static_cast<uint32_t>(topk) - gt;
+        for (uint32_t i = threadIdx.x; i < need; i += 512) dst[gt + i] = static_cast<int32_t>(re[i]);
+        return;
+    }
+
+    constexpr int WARPS = 16, N_VEC2 = 12, VSTR = 512 * 2;
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    __shared__ uint32_t hist[2048];
+    __shared__ uint32_t warp_sum[WARPS];
+    __shared__ uint32_t s_prefix, s_rem, s_win_warp, s_done, write_cnt;
+
+    uint32_t reg_ord[24];
+    const int n_vec = static_cast<int>((gt + VSTR - 1u) / VSTR);
+    #pragma unroll
+    for (int g = 0; g < N_VEC2; ++g) {
+        int base = g * VSTR + (tid << 1);
+        if (g < n_vec) {
+            if (base + 1 < static_cast<int>(gt)) {
+                uint4 v = *reinterpret_cast<const uint4*>(rc + base);
+                reg_ord[g * 2 + 0] = float_to_ord(__uint_as_float(v.x));
+                reg_ord[g * 2 + 1] = float_to_ord(__uint_as_float(v.z));
+            } else if (base < static_cast<int>(gt)) {
+                reg_ord[g * 2 + 0] = float_to_ord(rc[base].score);
+                reg_ord[g * 2 + 1] = 0u;
+            } else {
+                reg_ord[g * 2 + 0] = reg_ord[g * 2 + 1] = 0u;
+            }
+        } else {
+            reg_ord[g * 2 + 0] = reg_ord[g * 2 + 1] = 0u;
+        }
+    }
+    if (tid == 0) { s_prefix = 0u; s_rem = static_cast<uint32_t>(topk); s_done = 0u; }
+
+    auto select_bin = [&](int nbins, int shift) {
+        const int bpw = nbins / WARPS;
+        const int b_hi = nbins - 1 - warp * bpw;
+        const int per_lane = bpw >> 5;
+        const int l_hi = b_hi - lane * per_lane;
+        uint32_t ls = 0u;
+        for (int k = 0; k < per_lane; ++k) ls += hist[l_hi - k];
+        uint32_t ws = ls;
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) ws += __shfl_xor_sync(0xffffffffu, ws, off);
+        if (lane == 0) warp_sum[warp] = ws;
+        __syncthreads();
+        if (tid == 0) {
+            uint32_t rem = s_rem, ww = WARPS - 1;
+            for (int w = 0; w < WARPS; ++w) {
+                uint32_t c = warp_sum[w];
+                if (c >= rem) { ww = static_cast<uint32_t>(w); break; }
+                rem -= c;
+            }
+            s_win_warp = ww;
+            s_rem = rem;
+        }
+        __syncthreads();
+        if (warp == static_cast<int>(s_win_warp)) {
+            uint32_t pref = ls;
+            #pragma unroll
+            for (int off = 1; off < 32; off <<= 1) {
+                uint32_t v = __shfl_up_sync(0xffffffffu, pref, off);
+                if (lane >= off) pref += v;
+            }
+            uint32_t rem = s_rem, excl = pref - ls;
+            if (excl < rem && pref >= rem) {
+                uint32_t r = rem - excl, chosen = static_cast<uint32_t>(l_hi), cnt_c = 0u;
+                for (int k = 0; k < per_lane; ++k) {
+                    uint32_t c = hist[l_hi - k];
+                    if (c >= r) { chosen = static_cast<uint32_t>(l_hi - k); cnt_c = c; break; }
+                    r -= c;
+                }
+                s_prefix |= (chosen << shift);
+                s_rem = r;
+                if (cnt_c <= 1u) s_done = 1u;
+            }
+        }
+        __syncthreads();
+    };
+
+    for (int i = tid; i < 2048; i += 512) hist[i] = 0u;
+    __syncthreads();
+    #pragma unroll
+    for (int g = 0; g < N_VEC2; ++g) {
+        if (g < n_vec) {
+            int base = g * VSTR + (tid << 1);
+            hist_add_warp_agg(hist, reg_ord[g * 2 + 0] >> 21, base < static_cast<int>(gt));
+            hist_add_warp_agg(hist, reg_ord[g * 2 + 1] >> 21, base + 1 < static_cast<int>(gt));
+        }
+    }
+    __syncthreads();
+    select_bin(2048, 21);
+
+    if (!s_done) {
+        for (int i = tid; i < 2048; i += 512) hist[i] = 0u;
+        __syncthreads();
+        const uint32_t pfx = s_prefix;
+        constexpr uint32_t M1 = ~((1u << 21) - 1u);
+        #pragma unroll
+        for (int g = 0; g < N_VEC2; ++g) {
+            if (g < n_vec) {
+                int base = g * VSTR + (tid << 1);
+                uint32_t o0 = reg_ord[g * 2 + 0], o1 = reg_ord[g * 2 + 1];
+                if (base < static_cast<int>(gt) && (o0 & M1) == pfx) atomicAdd(&hist[(o0 >> 10) & 0x7FFu], 1u);
+                if (base + 1 < static_cast<int>(gt) && (o1 & M1) == pfx) atomicAdd(&hist[(o1 >> 10) & 0x7FFu], 1u);
+            }
+        }
+        __syncthreads();
+        select_bin(2048, 10);
+    }
+    if (!s_done) {
+        for (int i = tid; i < 1024; i += 512) hist[i] = 0u;
+        __syncthreads();
+        const uint32_t pfx = s_prefix;
+        constexpr uint32_t M2 = ~((1u << 10) - 1u);
+        #pragma unroll
+        for (int g = 0; g < N_VEC2; ++g) {
+            if (g < n_vec) {
+                int base = g * VSTR + (tid << 1);
+                uint32_t o0 = reg_ord[g * 2 + 0], o1 = reg_ord[g * 2 + 1];
+                if (base < static_cast<int>(gt) && (o0 & M2) == pfx) atomicAdd(&hist[o0 & 0x3FFu], 1u);
+                if (base + 1 < static_cast<int>(gt) && (o1 & M2) == pfx) atomicAdd(&hist[o1 & 0x3FFu], 1u);
+            }
+        }
+        __syncthreads();
+        select_bin(1024, 0);
+    }
+
+    const uint32_t thresh = s_prefix;
+    const uint32_t lmlt = (1u << lane) - 1u;
+    if (tid == 0) write_cnt = 0u;
+    __syncthreads();
+    auto emit_pass = [&](int pass) {
+        #pragma unroll
+        for (int g = 0; g < N_VEC2; ++g) {
+            if (g < n_vec) {
+                int base = g * VSTR + (tid << 1);
+                #pragma unroll
+                for (int c = 0; c < 2; ++c) {
+                    uint32_t o = reg_ord[g * 2 + c];
+                    bool ok = (base + c < static_cast<int>(gt)) &&
+                              (pass == 2 ? (o >= thresh) : (pass == 0 ? (o > thresh) : (o == thresh)));
+                    uint32_t mask = __ballot_sync(0xffffffffu, ok);
+                    if (mask != 0u) {
+                        uint32_t wb = 0u;
+                        if (lane == 0) wb = atomicAdd(&write_cnt, static_cast<uint32_t>(__popc(mask)));
+                        wb = __shfl_sync(0xffffffffu, wb, 0);
+                        if (ok) {
+                            uint32_t pos = wb + static_cast<uint32_t>(__popc(mask & lmlt));
+                            if (pos < static_cast<uint32_t>(topk)) dst[pos] = static_cast<int32_t>(rc[base + c].key);
+                        }
+                    }
+                }
+            }
+        }
+    };
+    if (s_done) { emit_pass(2); return; }
+    emit_pass(0);
+    __syncthreads();
+    if (write_cnt >= static_cast<uint32_t>(topk)) return;
+    emit_pass(1);
 }
 
 // ============================================================================
@@ -3879,7 +4244,7 @@ __global__ void dsa_indexer_score_lanes_dev_wide_kernel_cutlass(
 // Loads ALL R=1..8 query rows x 8 heads ONCE into s_Q[64][128] (8 KiB XOR-swizzled),
 // streams BK=32 keys ONCE from IndexPage via double-buffered cp.async.cg.L2::256,
 // computes 2 rows x 8 heads per mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32!
-__global__ void __launch_bounds__(128, 2) dsa_indexer_score_lanes_dev_wide_h8_kernel_cutlass(
+__global__ void __launch_bounds__(128, 2) dsa_indexer_score_lanes_dev_wide_h8_kernel(
     const uint8_t* __restrict__ q_fp8,
     const float* __restrict__ weights,
     const SmqaLaneBatch* __restrict__ d_batch,
@@ -6531,11 +6896,26 @@ void ensure_dsa_prefill_arena() {
 }
 
 static bool g_smqa_fitq2_r13_opt = false;
+static int  g_smqa_h16_v2_default = -1;
+static int  g_dsa_dense_fast_ovr  = -1; // R8: -1=default, 0=compact+certify, 1=dense+3-pass reg radix
+static int  g_dsa_target_surv_ovr = 0;  // R9: 0=default(5120), >0=override
+static int  g_dsa_r9_fast_ovr     = -1; // R9: -1=default(1=512t dense radix + 512t certify_reg), 0=legacy
 
 } // namespace
 
+void set_dsa_target_surv_override(int surv) { g_dsa_target_surv_ovr = std::max(0, surv); }
+void set_dsa_r9_fast_override(int mode) { g_dsa_r9_fast_ovr = (mode < 0) ? -1 : (mode != 0 ? 1 : 0); }
+
 void set_smqa_fitq2_r13_opt(bool enable) {
     g_smqa_fitq2_r13_opt = enable;
+}
+
+void set_dsa_dense_fast_override(int mode) {
+    g_dsa_dense_fast_ovr = (mode < 0) ? -1 : (mode != 0 ? 1 : 0);
+}
+
+void set_smqa_h16_v2_default(int mode) {
+    g_smqa_h16_v2_default = mode;
 }
 
 void launch_kv_idx_copy_page(
@@ -6676,7 +7056,8 @@ void launch_dsa_indexer_score_topk_prefill(
             const char* e = std::getenv("NC_DSA_DENSE_FAST");
             return e ? (std::atoi(e) != 0 ? 1 : 0) : -1;
         }();
-        const bool use_dsa_dense = (env_dsa_dense_fast >= 0) ? (env_dsa_dense_fast != 0) : g_smqa_fitq2_r13_opt;
+        const bool use_dsa_dense = (env_dsa_dense_fast >= 0) ? (env_dsa_dense_fast != 0)
+                                 : ((g_dsa_dense_fast_ovr >= 0) ? (g_dsa_dense_fast_ovr != 0) : g_smqa_fitq2_r13_opt);
         if (use_dsa_dense && force_bad_tau_mode == 0 && max_valid <= DSA_CAND_CAP) {
             int dense_stride = (max_valid + 31) & ~31;
             float* dense_scores = reinterpret_cast<float*>(g_dsa_pf.cand_buf);
@@ -6703,7 +7084,19 @@ void launch_dsa_indexer_score_topk_prefill(
                         q_sub, w_sub, idx_k_cache, dense_scores, dense_stride, tb, sp, topk, k_parts, page_table);
                 }
             }
-            if (max_valid <= 4096) {
+            const bool use_dsa_r9_fast = (g_dsa_r9_fast_ovr >= 0) ? (g_dsa_r9_fast_ovr != 0) : true;
+            if (use_dsa_r9_fast) {
+                if (max_valid <= 4096) {
+                    dsa_prefill_dense_radix_512_k<8><<<tb, 512, 0, stream>>>(
+                        dense_scores, dense_stride, topk_sub, tb, sp, topk);
+                } else if (max_valid <= 8192) {
+                    dsa_prefill_dense_radix_512_k<16><<<tb, 512, 0, stream>>>(
+                        dense_scores, dense_stride, topk_sub, tb, sp, topk);
+                } else {
+                    dsa_prefill_dense_radix_512_k<24><<<tb, 512, 0, stream>>>(
+                        dense_scores, dense_stride, topk_sub, tb, sp, topk);
+                }
+            } else if (max_valid <= 4096) {
                 dsa_prefill_dense_radix_reg_kernel_cutlass<16><<<tb, 256, 0, stream>>>(
                     dense_scores, dense_stride, topk_sub, tb, sp, topk);
             } else if (max_valid <= 8192) {
@@ -6759,7 +7152,7 @@ void launch_dsa_indexer_score_topk_prefill(
 
         dsa_prefill_pilot_thresh_kernel_cutlass<<<tb, 256, 0, stream>>>(
             score_scratch, tb, sp, S_total, pilot_stride, topk, skip_pilot, force_bad_tau_mode, bq_mask,
-            g_dsa_pf.tau, g_dsa_pf.gt_cnt, g_dsa_pf.eq_cnt, g_dsa_pf.repair_cnt);
+            g_dsa_pf.tau, g_dsa_pf.gt_cnt, g_dsa_pf.eq_cnt, g_dsa_pf.repair_cnt, g_dsa_target_surv_ovr);
 
         // Stage B: Persistent-K Native FP8 TC Scorer + 4-Lane Subgroup Compaction
         int total_k_tiles = (max_valid + 63) / 64;
@@ -6795,9 +7188,16 @@ void launch_dsa_indexer_score_topk_prefill(
         }
 
         // Stage C: Certified Compact Top-2048 + Zero-Sync Exact Repair
-        dsa_prefill_certify_topk_kernel_cutlass<<<tb, 256, 0, stream>>>(
-            g_dsa_pf.cand_buf, g_dsa_pf.eq_keys, g_dsa_pf.gt_cnt, g_dsa_pf.eq_cnt,
-            topk_sub, g_dsa_pf.repair_ids, g_dsa_pf.repair_cnt, tb, sp, topk);
+        const bool use_cert_r9 = (g_dsa_r9_fast_ovr >= 0) ? (g_dsa_r9_fast_ovr != 0) : true;
+        if (use_cert_r9) {
+            dsa_prefill_certify_reg_512_k<<<tb, 512, 0, stream>>>(
+                g_dsa_pf.cand_buf, g_dsa_pf.eq_keys, g_dsa_pf.gt_cnt, g_dsa_pf.eq_cnt,
+                topk_sub, g_dsa_pf.repair_ids, g_dsa_pf.repair_cnt, tb, sp, topk);
+        } else {
+            dsa_prefill_certify_topk_kernel_cutlass<<<tb, 256, 0, stream>>>(
+                g_dsa_pf.cand_buf, g_dsa_pf.eq_keys, g_dsa_pf.gt_cnt, g_dsa_pf.eq_cnt,
+                topk_sub, g_dsa_pf.repair_ids, g_dsa_pf.repair_cnt, tb, sp, topk);
+        }
 
         int repair_stride = ((max_valid + 15) / 16) * 16;
         int fast_limit = static_cast<int>(score_cap_floats / std::max(1, repair_stride));
@@ -6947,7 +7347,9 @@ void launch_sparse_mqa_fp8_attn(
             const char* e = std::getenv("NC_SMQA_H16_V2");
             return e ? std::atoi(e) : -1; // -1=auto(g_smqa_fitq2_r13_opt -> 2), 0=legacy, 1=H3, 2=H4
         }();
-        const int h16_mode = (env_smqa_h16_v2 >= 0) ? env_smqa_h16_v2 : (g_smqa_fitq2_r13_opt ? 2 : 0);
+        const int h16_mode = (env_smqa_h16_v2 >= 0) ? env_smqa_h16_v2
+                           : ((g_smqa_h16_v2_default >= 0) ? g_smqa_h16_v2_default
+                                                           : (g_smqa_fitq2_r13_opt ? 2 : 0));
         if (h16_mode == 2) {
             sparse_mqa_fp8_attn_tc_v2_kernel_cutlass<16, true><<<T_rem, 128, 0, stream>>>(
                 qkv_rem, kv_cache, topk_rem, out_rem, T_rem, start_pos + t_dense, topk, page_table);
@@ -7291,7 +7693,7 @@ void launch_dsa_indexer_score_topk_lanes_dev(
             if (ctas_per_lane < 16) ctas_per_lane = 16;
             if (ctas_per_lane > 96) ctas_per_lane = 96;
             dim3 h8_grid(ctas_per_lane, num_lanes);
-            dsa_indexer_score_lanes_dev_wide_h8_kernel_cutlass<<<h8_grid, 128, 0, stream>>>(
+            dsa_indexer_score_lanes_dev_wide_h8_kernel<<<h8_grid, 128, 0, stream>>>(
                 q_fp8, weights, d_batch, cache_layer_idx, score_scratch, topk);
         } else {
             dsa_indexer_score_lanes_dev_kernel_cutlass<8><<<score_grid, WARPS * 32, 0, stream>>>(
@@ -7404,5 +7806,181 @@ void launch_sparse_mqa_fp8_attn_lanes_dev(
         qkv, d_batch, cache_layer_idx, topk_indices, out, topk, n_heads);
 }
 
+int launch_test_r8_dsa_dense_parity(cudaStream_t stream) {
+    constexpr int H = 4, D = 128, TOPK = 2048, MAX_T = 12288, MAX_PAGES = MAX_T / 256 + 2;
+    int diffs = 0;
+    size_t idx_page_bytes = 256 * (D + 4);
+    uint8_t *dq, *dk; float *dw, *dsc; int32_t *dtk0, *dtk1; uint32_t *dpt;
+    NC_CUDA_CHECK(cudaMalloc(&dq, size_t(MAX_T) * H * D));
+    NC_CUDA_CHECK(cudaMalloc(&dw, size_t(MAX_T) * H * 4));
+    NC_CUDA_CHECK(cudaMalloc(&dk, size_t(MAX_PAGES) * idx_page_bytes));
+    NC_CUDA_CHECK(cudaMalloc(&dsc, size_t(512) * 16384 * 4));
+    NC_CUDA_CHECK(cudaMalloc(&dtk0, size_t(MAX_T) * TOPK * 4));
+    NC_CUDA_CHECK(cudaMalloc(&dtk1, size_t(MAX_T) * TOPK * 4));
+    NC_CUDA_CHECK(cudaMalloc(&dpt, MAX_PAGES * 4));
+    std::vector<uint32_t> hpt(MAX_PAGES);
+    for (int i = 0; i < MAX_PAGES; ++i) hpt[i] = static_cast<uint32_t>(i);
+    NC_CUDA_CHECK(cudaMemcpy(dpt, hpt.data(), MAX_PAGES * 4, cudaMemcpyHostToDevice));
+    uint32_t rng = 0x88DA5A01u;
+    auto nx = [&]() { rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5; return rng; };
+    std::vector<uint8_t> hq(size_t(MAX_T) * H * D);
+    for (auto& v : hq) v = static_cast<uint8_t>(nx() & 0x3Fu);
+    std::vector<float> hw(size_t(MAX_T) * H);
+    for (auto& v : hw) v = 0.01f * static_cast<float>(1 + (nx() % 100));
+    std::vector<uint8_t> hk(size_t(MAX_PAGES) * idx_page_bytes);
+    for (int p = 0; p < MAX_PAGES; ++p) {
+        size_t base = size_t(p) * idx_page_bytes;
+        for (int i = 0; i < 256 * D; ++i) hk[base + i] = static_cast<uint8_t>(nx() & 0x3Fu);
+        float* sc = reinterpret_cast<float*>(hk.data() + base + 256 * D);
+        for (int i = 0; i < 256; ++i) sc[i] = 0.01f * static_cast<float>(1 + (nx() % 50));
+    }
+    NC_CUDA_CHECK(cudaMemcpy(dq, hq.data(), hq.size(), cudaMemcpyHostToDevice));
+    NC_CUDA_CHECK(cudaMemcpy(dw, hw.data(), hw.size() * 4, cudaMemcpyHostToDevice));
+    NC_CUDA_CHECK(cudaMemcpy(dk, hk.data(), hk.size(), cudaMemcpyHostToDevice));
+
+    int saved_ovr = g_dsa_dense_fast_ovr;
+    for (int T : {2048, 4096, 8192, 12288}) {
+        set_dsa_dense_fast_override(0);
+        launch_dsa_indexer_score_topk_prefill(dq, dw, dk, dsc, 512LL * 16384, dtk0, T, 0, TOPK, stream, true, 0, dpt, H);
+        set_dsa_dense_fast_override(1);
+        launch_dsa_indexer_score_topk_prefill(dq, dw, dk, dsc, 512LL * 16384, dtk1, T, 0, TOPK, stream, true, 0, dpt, H);
+        NC_CUDA_CHECK(cudaStreamSynchronize(stream));
+        // Check sorted top-K set equality on multiple representative rows across causal & macro boundaries
+        int sample_rows[5] = {0, 2047, std::min(T - 1, 2048), std::min(T - 1, T / 2), T - 1};
+        std::vector<int32_t> r0(TOPK), r1(TOPK);
+        for (int ri = 0; ri < 5; ++ri) {
+            int row = sample_rows[ri];
+            NC_CUDA_CHECK(cudaMemcpy(r0.data(), dtk0 + size_t(row) * TOPK, TOPK * 4, cudaMemcpyDeviceToHost));
+            NC_CUDA_CHECK(cudaMemcpy(r1.data(), dtk1 + size_t(row) * TOPK, TOPK * 4, cudaMemcpyDeviceToHost));
+            std::sort(r0.begin(), r0.end());
+            std::sort(r1.begin(), r1.end());
+            for (int k = 0; k < TOPK; ++k) if (r0[k] != r1[k]) ++diffs;
+        }
+    }
+    g_dsa_dense_fast_ovr = saved_ovr;
+    cudaFree(dq); cudaFree(dw); cudaFree(dk); cudaFree(dsc); cudaFree(dtk0); cudaFree(dtk1); cudaFree(dpt);
+    return diffs;
+}
+
+int launch_test_r9_dsa_radix_parity(cudaStream_t stream) {
+    constexpr int H = 4, D = 128, TOPK = 2048, MAX_T = 16384, MAX_PAGES = MAX_T / 256 + 2;
+    int diffs = 0;
+    size_t idx_page_bytes = 256 * (D + 4);
+    uint8_t *dq, *dk; float *dw, *dsc; int32_t *dtk0, *dtk1, *drids; uint32_t *dpt, *dgt, *deq, *deqk, *drcnt;
+    DsaCand *dcand;
+    NC_CUDA_CHECK(cudaMalloc(&dq, size_t(512) * H * D));
+    NC_CUDA_CHECK(cudaMalloc(&dw, size_t(512) * H * 4));
+    NC_CUDA_CHECK(cudaMalloc(&dk, size_t(MAX_PAGES) * idx_page_bytes));
+    NC_CUDA_CHECK(cudaMalloc(&dsc, size_t(512) * 16384 * 4));
+    NC_CUDA_CHECK(cudaMalloc(&dtk0, size_t(512) * TOPK * 4));
+    NC_CUDA_CHECK(cudaMalloc(&dtk1, size_t(512) * TOPK * 4));
+    NC_CUDA_CHECK(cudaMalloc(&dpt, MAX_PAGES * 4));
+    NC_CUDA_CHECK(cudaMalloc(&dcand, size_t(16) * DSA_CAND_CAP * sizeof(DsaCand)));
+    NC_CUDA_CHECK(cudaMalloc(&deqk, size_t(16) * TOPK * 4));
+    NC_CUDA_CHECK(cudaMalloc(&dgt, 16 * 4));
+    NC_CUDA_CHECK(cudaMalloc(&deq, 16 * 4));
+    NC_CUDA_CHECK(cudaMalloc(&drids, 16 * 4));
+    NC_CUDA_CHECK(cudaMalloc(&drcnt, 4));
+
+    std::vector<uint32_t> hpt(MAX_PAGES);
+    for (int i = 0; i < MAX_PAGES; ++i) hpt[i] = static_cast<uint32_t>(i);
+    uint32_t rng = 0x99D5A001u;
+    auto nx = [&]() { rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5; return rng; };
+    for (int i = MAX_PAGES - 1; i > 0; --i) std::swap(hpt[i], hpt[nx() % (i + 1)]); // shuffled pages!
+    NC_CUDA_CHECK(cudaMemcpy(dpt, hpt.data(), MAX_PAGES * 4, cudaMemcpyHostToDevice));
+    std::vector<uint8_t> hq(size_t(512) * H * D);
+    for (auto& v : hq) v = static_cast<uint8_t>(nx() & 0x3Fu);
+    std::vector<float> hw(size_t(512) * H);
+    for (auto& v : hw) v = 0.01f * static_cast<float>(1 + (nx() % 100));
+    std::vector<uint8_t> hk(size_t(MAX_PAGES) * idx_page_bytes);
+    for (int p = 0; p < MAX_PAGES; ++p) {
+        size_t base = size_t(p) * idx_page_bytes;
+        for (int i = 0; i < 256 * D; ++i) hk[base + i] = static_cast<uint8_t>(nx() & 0x3Fu);
+        float* sc = reinterpret_cast<float*>(hk.data() + base + 256 * D);
+        for (int i = 0; i < 256; ++i) sc[i] = 0.01f * static_cast<float>(1 + (nx() % 50));
+    }
+    NC_CUDA_CHECK(cudaMemcpy(dq, hq.data(), hq.size(), cudaMemcpyHostToDevice));
+    NC_CUDA_CHECK(cudaMemcpy(dw, hw.data(), hw.size() * 4, cudaMemcpyHostToDevice));
+    NC_CUDA_CHECK(cudaMemcpy(dk, hk.data(), hk.size(), cudaMemcpyHostToDevice));
+
+    // Part 1: End-to-end 512t dense radix (<=4K, <=8K, <=12K) & 512t certify_reg (>12K) vs legacy 256t!
+    int saved_df = g_dsa_dense_fast_ovr, saved_r9 = g_dsa_r9_fast_ovr;
+    set_dsa_dense_fast_override(1);
+    for (int mv : {4096, 8192, 12288, 16384}) {
+        int sp = mv - 512;
+        set_dsa_r9_fast_override(0);
+        launch_dsa_indexer_score_topk_prefill(dq, dw, dk, dsc, 512LL * 16384, dtk0, 512, sp, TOPK, stream, true, 0, dpt, H);
+        set_dsa_r9_fast_override(1);
+        launch_dsa_indexer_score_topk_prefill(dq, dw, dk, dsc, 512LL * 16384, dtk1, 512, sp, TOPK, stream, true, 0, dpt, H);
+        NC_CUDA_CHECK(cudaStreamSynchronize(stream));
+        std::vector<int32_t> r0(TOPK), r1(TOPK);
+        for (int row : {0, 127, 255, 511}) {
+            NC_CUDA_CHECK(cudaMemcpy(r0.data(), dtk0 + size_t(row) * TOPK, TOPK * 4, cudaMemcpyDeviceToHost));
+            NC_CUDA_CHECK(cudaMemcpy(r1.data(), dtk1 + size_t(row) * TOPK, TOPK * 4, cudaMemcpyDeviceToHost));
+            std::sort(r0.begin(), r0.end());
+            std::sort(r1.begin(), r1.end());
+            for (int k = 0; k < TOPK; ++k) if (r0[k] != r1[k]) ++diffs;
+        }
+    }
+
+    // Part 2: Direct certify_reg_512 edge cases (gt<topk, gt==topk, gt=3584, ties, gt=12288, overflow gt=12289)
+    std::vector<DsaCand> hc(size_t(16) * DSA_CAND_CAP);
+    std::vector<uint32_t> heqk(size_t(16) * TOPK), hgt(16, 0), heq(16, 0);
+    for (int i = 0; i < TOPK; ++i) heqk[0 * TOPK + i] = static_cast<uint32_t>(50000 + i);
+    hgt[0] = 1500; heq[0] = 600; // Case 2: gt < topk
+    for (uint32_t i = 0; i < 1500; ++i) hc[0 * DSA_CAND_CAP + i] = DsaCand{10.0f + i * 0.01f, i};
+    hgt[1] = 2048; heq[1] = 0; // Exact gt == topk
+    for (uint32_t i = 0; i < 2048; ++i) hc[1 * DSA_CAND_CAP + i] = DsaCand{1.0f + i * 0.001f, i * 2};
+    hgt[2] = 5120; heq[2] = 0; // Heavy ties around cutoff!
+    for (uint32_t i = 0; i < 5120; ++i) hc[2 * DSA_CAND_CAP + i] = DsaCand{(i < 1000) ? 5.0f : ((i < 3500) ? 3.0f : 1.0f), i * 3};
+    hgt[3] = 12288; heq[3] = 0; // Full capacity boundary
+    for (uint32_t i = 0; i < 12288; ++i) hc[3 * DSA_CAND_CAP + i] = DsaCand{static_cast<float>((i * 37) % 10000) * 0.01f, i};
+    hgt[4] = 12289; heq[4] = 0; // Overflow -> must trigger repair_cnt == 1!
+    hgt[5] = 3584; heq[5] = 0; // Unique s_done early exit (distinct values)
+    for (uint32_t i = 0; i < 3584; ++i) hc[5 * DSA_CAND_CAP + i] = DsaCand{static_cast<float>(i) * 1.0f, i * 5};
+
+    NC_CUDA_CHECK(cudaMemcpy(dcand, hc.data(), hc.size() * sizeof(DsaCand), cudaMemcpyHostToDevice));
+    NC_CUDA_CHECK(cudaMemcpy(deqk, heqk.data(), heqk.size() * 4, cudaMemcpyHostToDevice));
+    NC_CUDA_CHECK(cudaMemcpy(dgt, hgt.data(), 16 * 4, cudaMemcpyHostToDevice));
+    NC_CUDA_CHECK(cudaMemcpy(deq, heq.data(), 16 * 4, cudaMemcpyHostToDevice));
+    NC_CUDA_CHECK(cudaMemsetAsync(drcnt, 0, 4, stream));
+    dsa_prefill_certify_topk_kernel_cutlass<<<6, 256, 0, stream>>>(dcand, deqk, dgt, deq, dtk0, drids, drcnt, 6, 16000, TOPK);
+    NC_CUDA_CHECK(cudaStreamSynchronize(stream));
+    uint32_t rc0 = 0; NC_CUDA_CHECK(cudaMemcpy(&rc0, drcnt, 4, cudaMemcpyDeviceToHost));
+    NC_CUDA_CHECK(cudaMemsetAsync(drcnt, 0, 4, stream));
+    dsa_prefill_certify_reg_512_k<<<6, 512, 0, stream>>>(dcand, deqk, dgt, deq, dtk1, drids, drcnt, 6, 16000, TOPK);
+    NC_CUDA_CHECK(cudaStreamSynchronize(stream));
+    uint32_t rc1 = 0; NC_CUDA_CHECK(cudaMemcpy(&rc1, drcnt, 4, cudaMemcpyDeviceToHost));
+    if (rc0 != 1 || rc1 != 1) ++diffs;
+    for (int row : {0, 1, 3, 5}) {
+        std::vector<int32_t> r0(TOPK), r1(TOPK);
+        NC_CUDA_CHECK(cudaMemcpy(r0.data(), dtk0 + size_t(row) * TOPK, TOPK * 4, cudaMemcpyDeviceToHost));
+        NC_CUDA_CHECK(cudaMemcpy(r1.data(), dtk1 + size_t(row) * TOPK, TOPK * 4, cudaMemcpyDeviceToHost));
+        std::sort(r0.begin(), r0.end());
+        std::sort(r1.begin(), r1.end());
+        for (int k = 0; k < TOPK; ++k) if (r0[k] != r1[k]) ++diffs;
+    }
+    // Tie row 2: verify exact count of score>3 (1000) and score==3 (1048), no duplicates!
+    {
+        std::vector<int32_t> r1(TOPK);
+        NC_CUDA_CHECK(cudaMemcpy(r1.data(), dtk1 + size_t(2) * TOPK, TOPK * 4, cudaMemcpyDeviceToHost));
+        std::sort(r1.begin(), r1.end());
+        int n_hi = 0, n_mid = 0;
+        for (int k = 0; k < TOPK; ++k) {
+            if (k > 0 && r1[k] == r1[k - 1]) ++diffs;
+            int idx = r1[k] / 3;
+            if (idx < 1000) ++n_hi;
+            else if (idx < 3500) ++n_mid;
+            else ++diffs;
+        }
+        if (n_hi != 1000 || n_mid != 1048) ++diffs;
+    }
+
+    g_dsa_dense_fast_ovr = saved_df;
+    g_dsa_r9_fast_ovr = saved_r9;
+    cudaFree(dq); cudaFree(dw); cudaFree(dk); cudaFree(dsc); cudaFree(dtk0); cudaFree(dtk1);
+    cudaFree(dpt); cudaFree(dcand); cudaFree(deqk); cudaFree(dgt); cudaFree(deq); cudaFree(drids); cudaFree(drcnt);
+    return diffs;
+}
 
 } // namespace nc

@@ -2,7 +2,7 @@
 
 All notable changes to **NemoChonk Nano for DGX & RTX Spark (`nemochonk-engine`)** are documented in this file.
 
-## v1.05 — 2026-12-30
+## v1.1 — 2026-12-30
 
 ### Changed
 - **NemoChonk-Nano decode optimizations (10-round loop, `TV = 0`, strict MXFP8 default):**

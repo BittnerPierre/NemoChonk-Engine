@@ -15777,7 +15777,9 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                     ntok = sess.req.think_budget.close_id();
                     sess.close_think_next = false;
                 }
-                last_slot = tau;
+                // `accepted` equals `tau` unless `close_think_next` broke out of the loop early;
+                // committing `tau` in that case would advance KV/GDP state past un-emitted drafts.
+                last_slot = accepted;
                 sess.cur_tok = ntok;
                 sess.stats.generated_tokens++;
                 total_newly_emitted++;

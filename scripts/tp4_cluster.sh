@@ -629,10 +629,68 @@ tp4_sync_engine_bin() {
       && wssh_n "${i}" chmod +x "${WORKER_BIN_DIR[i]}/nemochonk_engine" \
       || die "Failed to sync nemochonk_engine to $(whost "${i}")."
   done
+
+  # Optional opt-in K=5 adapter auto-download & sync (runs ONLY when K5_ADAPTER=1 or NC_ADAPTER_PATH points into /opt/nemochonk/bin/)
+  # Credit: Aldo Zampatti (@azampatti) — https://huggingface.co/azampatti/NemoChonk-Flash-422B-K5-Adapter
+  if [[ "${K5_ADAPTER:-0}" == "1" || "${NC_ADAPTER_PATH:-}" == /opt/nemochonk/bin/* ]]; then
+    local ad_name ad_local ad_stage ad_sha remote_ad_sha
+    ad_name="$(basename "${NC_ADAPTER_PATH:-/opt/nemochonk/bin/adapter.safetensors}")"
+    ad_stage="$(dirname "${ENGINE_BIN}")/${ad_name}"
+    ad_local="${K5_ADAPTER_FILE:-${ROOT}/k5_adapter/${ad_name}}"
+    if [[ ! -f "${ad_local}" && ! -f "${ad_stage}" ]]; then
+      [[ -n "${K5_ADAPTER_URL:-}" ]] || die "Opt-in K=5 adapter missing (${ad_local}) and K5_ADAPTER_URL is empty."
+      mkdir -p "$(dirname "${ad_local}")"
+      log "Auto-downloading opt-in K=5 adapter from ${K5_ADAPTER_URL} -> ${ad_local}..."
+      local ad_tmp="${ad_local}.tmp.$$"
+      rm -f "${ad_tmp}"
+      if command -v curl >/dev/null 2>&1; then
+        curl -fL --retry 3 --retry-delay 2 -o "${ad_tmp}" "${K5_ADAPTER_URL}" \
+          || { rm -f "${ad_tmp}"; die "Failed to download K=5 adapter from ${K5_ADAPTER_URL}"; }
+      elif command -v wget >/dev/null 2>&1; then
+        wget -O "${ad_tmp}" "${K5_ADAPTER_URL}" \
+          || { rm -f "${ad_tmp}"; die "Failed to download K=5 adapter from ${K5_ADAPTER_URL}"; }
+      else
+        die "Neither curl nor wget found to auto-download K=5 adapter (${K5_ADAPTER_URL})."
+      fi
+      ad_sha="$(sha256sum "${ad_tmp}" | awk '{print $1}')"
+      if [[ -n "${K5_ADAPTER_SHA256:-}" && "${ad_name}" == "adapter.safetensors" && "${ad_sha}" != "${K5_ADAPTER_SHA256}" ]]; then
+        rm -f "${ad_tmp}"
+        die "Downloaded K=5 adapter SHA-256 mismatch: got ${ad_sha}, expected ${K5_ADAPTER_SHA256}"
+      fi
+      mv -f "${ad_tmp}" "${ad_local}"
+      chmod 644 "${ad_local}"
+      log "Downloaded and verified K=5 adapter (${ad_sha:0:12})"
+    fi
+    if [[ -f "${ad_local}" ]]; then
+      ad_sha="$(sha256sum "${ad_local}" | awk '{print $1}')"
+      if [[ ! -f "${ad_stage}" || "$(sha256sum "${ad_stage}" 2>/dev/null | awk '{print $1}')" != "${ad_sha}" ]]; then
+        cp -f "${ad_local}" "${ad_stage}" && chmod 644 "${ad_stage}"
+      fi
+    elif [[ -f "${ad_stage}" ]]; then
+      ad_sha="$(sha256sum "${ad_stage}" | awk '{print $1}')"
+    else
+      die "Opt-in K=5 adapter requested (K5_ADAPTER=${K5_ADAPTER:-0}, NC_ADAPTER_PATH=${NC_ADAPTER_PATH:-}) but file not found: ${ad_local}"
+    fi
+    log "Opt-in K=5 adapter enabled (k_trunk=${NC_TRUNK_TOP_K:-5}, ${ad_name} ${ad_sha:0:12})"
+    for i in $(worker_ids); do
+      remote_ad_sha="$(wssh_n "${i}" sha256sum "${WORKER_BIN_DIR[i]}/${ad_name}" 2>/dev/null | awk '{print $1}' || true)"
+      if [[ "${remote_ad_sha}" == "${ad_sha}" ]]; then
+        log "Rank ${i} ($(whost "${i}")): ${ad_name} already synced (${ad_sha:0:12})"
+        continue
+      fi
+      log "Syncing ${ad_name} (${ad_sha:0:12}) to rank ${i} ($(whost "${i}"))..."
+      # shellcheck disable=SC2086
+      scp -q ${SSH_OPTS} "${ad_stage}" "$(wtarget "${i}"):${WORKER_BIN_DIR[i]}/${ad_name}.tmp" \
+        && wssh_n "${i}" mv -f "${WORKER_BIN_DIR[i]}/${ad_name}.tmp" "${WORKER_BIN_DIR[i]}/${ad_name}" \
+        && wssh_n "${i}" chmod 644 "${WORKER_BIN_DIR[i]}/${ad_name}" \
+        || die "Failed to sync ${ad_name} to $(whost "${i}")."
+    done
+  fi
 }
 
 # --- Per-rank container environment and mounts ------------------------------------------------------------------------
 NC_FORWARD_ENV_VARS=(
+  NC_TRUNK_TOP_K NC_ROUTED_SCALE NC_ADAPTER_PATH
   NC_FITQ2_MOE_M64 NC_FITQ2_MOE_M64_L2MODE NC_FITQ2_MOE_M64_W1_LDSM NC_FITQ2_MOE_M64_W2_LDSM NC_FITQ2_MOE_M128 NC_FITQ2_MOE_M128_MIN_T NC_FITQ2_DECODE_MOE_MAX_T NC_FITQ2_WIDE_VEC4 NC_FITQ2_AR_V2 NC_FITQ2_OVERLAP_RED_SH NC_FITQ2_DECODE_M32 NC_FITQ2_SEQ_PREFILL NC_FITQ2_TP2_SCRATCH_OPT NC_FITQ2_TP2_VISION_RANK1 NC_FITQ2_WIDE_LAZY NC_FITQ2_WIDE_A8_MIXER NC_FITQ2_WIDE_A8_TILE NC_FITQ2_FUSE_AR_A8 NC_FITQ2_MOE_W2_NOATOMIC NC_FITQ2_FUSE_MOE_F32 NC_FLASH_SPLIT_COND_TRUNK NC_FITQ2_PIPE_SUB3 NC_PF_CTAS NC_PF_KB NC_PF_TAB NC_GPU_TS NC_TP_SPIN NC_RDMA_CMD NC_PREFILL_BALANCED NC_P7A_STRIPE_V2 NC_RDMA_HOP_TS NC_FITQ2_OPTC_256X128 NC_FITQ2_256X128_TAIL NC_FITQ2_OPTC_MIN_T NC_FITQ2_MCHUNK_FIX NC_P7A_STAGE23_V2 NC_P7A_HOIST_WQ_EXP NC_P7A_SPLIT_S2 NC_FITQ2_A8_GDP_AG NC_FITQ2_OWNER_FFN NC_FITQ2_OWNER_FFN_SHADOW NC_FITQ2_QP_SMQA NC_FITQ2_QP_SMQA_MIN_T NC_FITQ2_QP_SMQA_WEIGHTS NC_SMQA_H32_FP8 NC_SMQA_H32_A2 NC_GDP_PREP_V2_OPT NC_GDP_WY_PREP_PAIR NC_GDP_WY_SCAN_CPASYNC NC_FITQ2_TP2_PACKED_2048 NC_FITQ2_TP2_OWNED_WIDE NC_FITQ2_TP2_GDP_MOE_OVERLAP NC_FITQ2_TP2_OWNER_SHARED_W2 NC_FITQ2_TP2_SMQA_MOE_OVERLAP NC_FITQ2_TP2_WIN3_STRIPES NC_FITQ2_TP2_WIN3_HOIST NC_FITQ2_TP2_GDP_SMQA_5CPQ NC_R30_LOG_SPEC NC_R31_PROD_SPEC_LOG NC_DUMP_MTP_H_DEPTH NC_MTP_CACHE_ROW_PAR NC_RDMA_MOE_UNPACK_FLAT NC_RDMA_MOE_UNPACK_FLAT_MIN_T NC_FITQ2_GDP_OWNER_WO NC_FITQ2_GDP_OWNER_WO_WEIGHTS NC_FITQ2_S3_TRAIN_MACROS NC_FITQ2_S3_HOIST_SC NC_FITQ2_MOE_W1_MAGIC NC_FITQ2_CURSOR_SEQ NC_FITQ2_SPLIT_AR1 NC_FITQ2_SPLIT_AR1_MIN_T NC_FITQ2_SPLIT_AR1_MAX_T NC_FITQ2_GRAPH_NODE_PRIO NC_FITQ2_GRAPH_PRIO_MIN_T NC_FITQ2_GRAPH_PRIO_MAX_T NC_FITQ2_MOE_OG10 NC_FITQ2_OVERLAP_ROUTED_UP NC_DUMP_MTP_H NC_DUMP_MTP_H_MAX
   NC_USE_PCA_DRAFT NC_PCA_K NC_PCA_MAX_B NC_USE_BLOCK_VERIFY NC_STOCHASTIC_COPY NC_STOCH_COPY_MIN_LEN NC_STOCH_COPY_CONC_MIN_LEN
   NC_MTP_CACHE_ONLY NC_USE_BATCHED_SMQA NC_DRAFT_TEMP_SCALE NC_DRAFT_MIN_P

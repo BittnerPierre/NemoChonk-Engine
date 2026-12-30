@@ -473,6 +473,18 @@ __device__ __forceinline__ size_t wr_mxfp8_lt_offset(int r, int g, int K) {
     return 512ULL * tile + 16ULL * (r & 31) + 4ULL * ((r >> 5) & 3) + (g & 3);
 }
 
+__global__ void silu_bf16_kernel_cutlass(
+    const __nv_bfloat16* __restrict__ x,
+    __nv_bfloat16* __restrict__ out,
+    int64_t numel)
+{
+    int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= numel) return;
+    float v = __bfloat162float(x[idx]);
+    float s = v / (1.0f + expf(-v));
+    out[idx] = __float2bfloat16(s);
+}
+
 __global__ void clamped_relu2_kernel_cutlass(
     const __nv_bfloat16* __restrict__ x,
     __nv_bfloat16* __restrict__ out,
@@ -869,6 +881,18 @@ void launch_clamped_relu2(
     int blocks = static_cast<int>((numel + threads - 1) / threads);
     clamped_relu2_kernel_cutlass<<<blocks, threads, 0, stream>>>(
         x, out, numel, clamp_scale, 1.0f / clamp_scale);
+}
+
+void launch_silu(
+    const __nv_bfloat16* x,
+    __nv_bfloat16* out,
+    int64_t numel,
+    cudaStream_t stream)
+{
+    if (numel <= 0) return;
+    int threads = 256;
+    int blocks = static_cast<int>((numel + threads - 1) / threads);
+    silu_bf16_kernel_cutlass<<<blocks, threads, 0, stream>>>(x, out, numel);
 }
 
 void launch_clamped_relu2_to_mxfp8_lt(

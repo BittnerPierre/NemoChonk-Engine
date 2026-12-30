@@ -645,6 +645,7 @@ int main(int argc, char** argv) {
     if (const char* e = std::getenv("NC_TP_RANK"))        rt.tp_rank        = std::atoi(e);
     if (const char* e = std::getenv("NC_TP_MASTER"))      rt.tp_master      = e;
     if (const char* e = std::getenv("NC_TP_MASTER_PORT")) rt.tp_master_port = std::atoi(e);
+    if (const char* e = std::getenv("NC_ADAPTER_PATH"))   rt.adapter_path   = e;
 
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
@@ -659,6 +660,7 @@ int main(int argc, char** argv) {
         else if (a == "--master")         rt.tp_master = next_arg();
         else if (a == "--master-port")    rt.tp_master_port = std::stoi(next_arg());
         else if (a == "--pca-sidecar")    rt.pca_sidecar_path = next_arg();
+        else if (a == "--adapter")        rt.adapter_path = next_arg();
         else if (a == "--gdp-quant")      rt.gdp_quant = parse_quant(next_arg());
         else if (a == "--lm-head-quant")  rt.lm_head_quant = parse_quant(next_arg());
         else if (a == "--trunk-quant")    rt.trunk_quant = parse_quant(next_arg());

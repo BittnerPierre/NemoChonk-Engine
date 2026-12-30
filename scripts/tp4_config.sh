@@ -253,6 +253,20 @@ else
   PCA_SIDECAR="${PCA_SIDECAR:-${MODEL_DIR}/nc_pca256.bin}"
 fi
 
+# Optional opt-in K=5 MoE healing adapter (OFF by default -> exact lossless K=10):
+#   Credit: Aldo Zampatti (@azampatti) — https://huggingface.co/azampatti/NemoChonk-Flash-422B-K5-Adapter
+#   Enable with: K5_ADAPTER=1 ./start-flash-fitq-tp2.sh
+#   Auto-downloads adapter.safetensors on first enable if not present locally.
+K5_ADAPTER="${K5_ADAPTER:-0}"
+K5_ADAPTER_REPO="${K5_ADAPTER_REPO:-azampatti/NemoChonk-Flash-422B-K5-Adapter}"
+K5_ADAPTER_URL="${K5_ADAPTER_URL:-https://huggingface.co/${K5_ADAPTER_REPO}/resolve/main/adapter.safetensors}"
+K5_ADAPTER_SHA256="${K5_ADAPTER_SHA256:-bf08669eef9afe2fa24c699b7cf8ff852e1f7eb686dceb6bd8b5958d78d6fad1}"
+K5_ADAPTER_FILE="${K5_ADAPTER_FILE:-${ROOT}/k5_adapter/adapter.safetensors}"
+if [[ "${K5_ADAPTER}" == "1" ]]; then
+  export NC_TRUNK_TOP_K="${NC_TRUNK_TOP_K:-5}"
+  export NC_ADAPTER_PATH="${NC_ADAPTER_PATH:-/opt/nemochonk/bin/adapter.safetensors}"
+fi
+
 HOST="${HOST:-0.0.0.0}"
 PORT="${PORT:-8888}"
 HTTP_WORKERS="${HTTP_WORKERS:-4}"

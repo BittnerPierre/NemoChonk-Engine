@@ -144,14 +144,34 @@ bool load_config_json_fallback(const std::string& model_dir, ModelConfig& cfg) {
     } else {
         cfg.profile = ModelProfile::GENERIC;
     }
+    cfg.moe_top_k_trunk = cfg.moe_top_k;
+    cfg.moe_routed_scale_trunk = cfg.moe_routed_scale;
+    if (const char* e = std::getenv("NC_TRUNK_TOP_K")) {
+        int k = std::atoi(e);
+        if (k < 1 || k > cfg.moe_top_k) {
+            std::fprintf(stderr, "[loader] Invalid NC_TRUNK_TOP_K=%d (must be 1..%d)\n", k, cfg.moe_top_k);
+            return false;
+        }
+        cfg.moe_top_k_trunk = k;
+    }
+    if (const char* e = std::getenv("NC_ROUTED_SCALE")) {
+        float sc = std::strtof(e, nullptr);
+        if (!(sc > 0.0f)) {
+            std::fprintf(stderr, "[loader] Invalid NC_ROUTED_SCALE=%s\n", e);
+            return false;
+        }
+        cfg.moe_routed_scale_trunk = sc;
+    }
     std::printf("[loader] Parsed config.json [%s]: dim=%d, blocks=%d (%d GDP + %d SMQA, %d MoE + %d Dense), "
-                "attn_heads=%d, dsa_heads=%d, gdp_heads=%d, moe=(E=%d, L=%d, H=%d, bias=%s), gdp_decay_lb=%.1f\n",
+                "attn_heads=%d, dsa_heads=%d, gdp_heads=%d, moe=(E=%d, L=%d, H=%d, bias=%s, k_trunk=%d, k_mtp=%d, scale_trunk=%.4f, scale_mtp=%.4f), gdp_decay_lb=%.1f\n",
                 cfg.profile_name(),
                 cfg.dim, cfg.n_blocks, cfg.n_gdp_layers(), cfg.n_smqa_layers(),
                 cfg.n_moe_layers(), cfg.n_dense_layers(),
                 cfg.attn_n_heads, cfg.dsa_n_heads, cfg.gdp_n_v_heads,
                 cfg.moe_num_experts, cfg.moe_latent_dim, cfg.moe_expert_hidden_dim,
                 cfg.moe_router_bias_logit ? "logit" : "score",
+                cfg.moe_top_k_trunk, cfg.moe_top_k,
+                cfg.moe_routed_scale_trunk, cfg.moe_routed_scale,
                 cfg.gdp_decay_lower_bound);
     return true;
 }
@@ -229,14 +249,34 @@ bool load_params_json(const std::string& model_dir, ModelConfig& cfg) {
     } else {
         cfg.profile = ModelProfile::GENERIC;
     }
+    cfg.moe_top_k_trunk = cfg.moe_top_k;
+    cfg.moe_routed_scale_trunk = cfg.moe_routed_scale;
+    if (const char* e = std::getenv("NC_TRUNK_TOP_K")) {
+        int k = std::atoi(e);
+        if (k < 1 || k > cfg.moe_top_k) {
+            std::fprintf(stderr, "[loader] Invalid NC_TRUNK_TOP_K=%d (must be 1..%d)\n", k, cfg.moe_top_k);
+            return false;
+        }
+        cfg.moe_top_k_trunk = k;
+    }
+    if (const char* e = std::getenv("NC_ROUTED_SCALE")) {
+        float sc = std::strtof(e, nullptr);
+        if (!(sc > 0.0f)) {
+            std::fprintf(stderr, "[loader] Invalid NC_ROUTED_SCALE=%s\n", e);
+            return false;
+        }
+        cfg.moe_routed_scale_trunk = sc;
+    }
     std::printf("[loader] Parsed params.json [%s]: dim=%d, blocks=%d (%d GDP + %d SMQA, %d MoE + %d Dense), "
-                "attn_heads=%d, dsa_heads=%d, gdp_heads=%d, moe=(E=%d, L=%d, H=%d, bias=%s), gdp_decay_lb=%.1f\n",
+                "attn_heads=%d, dsa_heads=%d, gdp_heads=%d, moe=(E=%d, L=%d, H=%d, bias=%s, k_trunk=%d, k_mtp=%d, scale_trunk=%.4f, scale_mtp=%.4f), gdp_decay_lb=%.1f\n",
                 cfg.profile_name(),
                 cfg.dim, cfg.n_blocks, cfg.n_gdp_layers(), cfg.n_smqa_layers(),
                 cfg.n_moe_layers(), cfg.n_dense_layers(),
                 cfg.attn_n_heads, cfg.dsa_n_heads, cfg.gdp_n_v_heads,
                 cfg.moe_num_experts, cfg.moe_latent_dim, cfg.moe_expert_hidden_dim,
                 cfg.moe_router_bias_logit ? "logit" : "score",
+                cfg.moe_top_k_trunk, cfg.moe_top_k,
+                cfg.moe_routed_scale_trunk, cfg.moe_routed_scale,
                 cfg.gdp_decay_lower_bound);
     return true;
 }
@@ -261,6 +301,10 @@ class SafetensorsArchive {
 public:
     ~SafetensorsArchive() { close_all(false); }
 
+    bool open_file(const std::string& fpath) {
+        return open_files({fpath});
+    }
+
     bool open_dir(const std::string& dir) {
         std::vector<std::string> files;
         DIR* dp = opendir(dir.c_str());
@@ -280,6 +324,10 @@ public:
             std::fprintf(stderr, "[loader] No .safetensors files found in %s\n", dir.c_str());
             return false;
         }
+        return open_files(files);
+    }
+
+    bool open_files(const std::vector<std::string>& files) {
 
         for (const auto& fpath : files) {
             int fd = open(fpath.c_str(), O_RDONLY);
@@ -1105,6 +1153,8 @@ bool load_moe_layer_fitq2(
     const int SH_local = cfg.local_moe_shared_hidden(tp);
     const std::string ls = "L" + std::to_string(layer_id);
 
+    moe.is_mtp = false;
+    moe.experts.top_k = cfg.moe_top_k_trunk;
     if (has_wide_shortcut) {
         moe.shortcut_read_logit = upload_tensor<__nv_bfloat16>(arc, w, pfx + ".shortcut_moe_reader.read_logit", stream);
     }
@@ -1328,6 +1378,8 @@ bool load_moe_layer(
     const int H_local  = cfg.local_moe_expert_hidden(tp);
     const int SH_local = cfg.local_moe_shared_hidden(tp);
 
+    moe.is_mtp = !has_wide_shortcut;
+    moe.experts.top_k = moe.is_mtp ? cfg.moe_top_k : cfg.moe_top_k_trunk;
     if (has_wide_shortcut) {
         moe.shortcut_read_logit = upload_tensor<__nv_bfloat16>(arc, w, pfx + ".shortcut_moe_reader.read_logit", stream);
     }
@@ -2154,6 +2206,131 @@ bool load_nemochonk_weights(const RuntimeConfig& rt, ModelWeights& w, cudaStream
             load_pca_sidecar(rt.pca_sidecar_path, w, stream, rank * vloc, vloc, 512);
         } else if (rank == 0) {
             load_pca_sidecar(rt.pca_sidecar_path, w, stream, 0, cfg.vocab_size, 1024);
+        }
+    }
+
+    // 7. Optional Plug-In BF16 K=5 MoE Adapter (.safetensors, trunk MoE layers only; MTP stays untouched!)
+    //    Credit: Aldo Zampatti (@azampatti) — https://huggingface.co/azampatti/NemoChonk-Flash-422B-K5-Adapter
+    {
+        std::string apath = rt.adapter_path;
+        if (apath.empty()) {
+            if (const char* e = std::getenv("NC_ADAPTER_PATH")) apath = e;
+        }
+        if (!apath.empty()) {
+            SafetensorsArchive ad_arc;
+            if (!ad_arc.open_file(apath)) {
+                std::fprintf(stderr, "[loader] Fatal: failed to open K=5 adapter %s\n", apath.c_str());
+                cleanup_staging();
+                return false;
+            }
+            // Detect optional se_act metadata from safetensors JSON header (backwards-compatible with R1/R2 clamped_relu2)
+            bool adapter_use_silu = false;
+            {
+                std::FILE* fp = std::fopen(apath.c_str(), "rb");
+                if (fp != nullptr) {
+                    uint64_t hlen = 0;
+                    if (std::fread(&hlen, sizeof(uint64_t), 1, fp) == 1 && hlen > 0 && hlen < (16ULL << 20)) {
+                        std::string hdr(static_cast<size_t>(hlen), '\0');
+                        if (std::fread(&hdr[0], 1, static_cast<size_t>(hlen), fp) == static_cast<size_t>(hlen)) {
+                            if (hdr.find("\"se_act\":\"silu\"") != std::string::npos ||
+                                hdr.find("\"se_act\": \"silu\"") != std::string::npos) {
+                                adapter_use_silu = true;
+                            }
+                        }
+                    }
+                    std::fclose(fp);
+                }
+            }
+            const int L = cfg.moe_latent_dim;
+            const size_t bytes_before = w.total_gpu_bytes;
+            int loaded_moe = 0;
+            int r_se_full = 0, r_lat_full = 0;
+            for (size_t bi = 0; bi < w.block_specs.size(); ++bi) {
+                const auto& spec = w.block_specs[bi];
+                if (spec.ffn != FfnType::MOE) continue;
+                auto& blk = w.blocks[bi];
+                if (blk.moe.is_mtp) continue;
+
+                int ffn_lid = spec.ffn_sublayer_idx;
+                std::string fpfx = "layers." + std::to_string(ffn_lid);
+                if (!arc.find(fpfx + ".ffn_norm.weight")) {
+                    ffn_lid = spec.mixer_sublayer_idx;
+                    fpfx = "layers." + std::to_string(ffn_lid);
+                }
+                const std::string apfx = fpfx + ".adapter.";
+                const TensorView* tv_rn  = ad_arc.find(apfx + "routed_norm");
+                const TensorView* tv_se1 = ad_arc.find(apfx + "se_w1");
+                const TensorView* tv_se2 = ad_arc.find(apfx + "se_w2");
+                const TensorView* tv_da  = ad_arc.find(apfx + "down_A");
+                const TensorView* tv_db  = ad_arc.find(apfx + "down_B");
+                const TensorView* tv_ua  = ad_arc.find(apfx + "up_A");
+                const TensorView* tv_ub  = ad_arc.find(apfx + "up_B");
+                if (!tv_rn || !tv_se1 || !tv_se2 || !tv_da || !tv_db || !tv_ua || !tv_ub) {
+                    std::fprintf(stderr, "[loader] Fatal: missing adapter tensors for %s in %s\n", apfx.c_str(), apath.c_str());
+                    cleanup_staging();
+                    return false;
+                }
+                const int r_se  = static_cast<int>(tv_se1->shape[0]);
+                const int r_lat = static_cast<int>(tv_da->shape[0]);
+                if ((r_se % tp != 0) || (L % tp != 0) || (D % tp != 0) || (r_se / tp > 512) || (r_lat > 256)) {
+                    std::fprintf(stderr, "[loader] Fatal: unsupported adapter dims r_se=%d r_lat=%d tp=%d\n", r_se, r_lat, tp);
+                    cleanup_staging();
+                    return false;
+                }
+                const int r_se_loc = r_se / tp;
+                const int L_loc    = L / tp;
+                const int D_loc    = D / tp;
+
+                // Overwrite routed_norm [L] BF16 in-place (replicated on all ranks, 0 ms serve overhead!)
+                NC_CUDA_CHECK(cudaMemcpyAsync(
+                    blk.moe.routed_norm, ad_arc.ptr(*tv_rn),
+                    static_cast<size_t>(L) * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice, stream));
+
+                auto& ad = blk.moe.adapter;
+                bool ok = true;
+                ok = ok && load_linear_pieces(ad_arc, w, {{apfx + "se_w1", "", rank * r_se_loc, r_se_loc, 0, D}},
+                                              r_se_loc, D, WeightQuantMode::BF16, ad.se_w1_local, staging_bf16, staging_qscale, stream);
+                ok = ok && load_linear_pieces(ad_arc, w, {{apfx + "se_w2", "", 0, D, rank * r_se_loc, r_se_loc}},
+                                              D, r_se_loc, WeightQuantMode::BF16, ad.se_w2_local, staging_bf16, staging_qscale, stream);
+                ok = ok && load_linear_pieces(ad_arc, w, {{apfx + "down_A", "", 0, r_lat, 0, D}},
+                                              r_lat, D, WeightQuantMode::BF16, ad.down_A, staging_bf16, staging_qscale, stream);
+                ok = ok && load_linear_pieces(ad_arc, w, {{apfx + "down_B", "", 0, L, 0, r_lat}},
+                                              L, r_lat, WeightQuantMode::BF16, ad.down_B, staging_bf16, staging_qscale, stream);
+                ok = ok && load_linear_pieces(ad_arc, w, {{apfx + "up_A", "", 0, r_lat, 0, L}},
+                                              r_lat, L, WeightQuantMode::BF16, ad.up_A, staging_bf16, staging_qscale, stream);
+                ok = ok && load_linear_pieces(ad_arc, w, {{apfx + "up_B", "", 0, D, 0, r_lat}},
+                                              D, r_lat, WeightQuantMode::BF16, ad.up_B, staging_bf16, staging_qscale, stream);
+                if (!ok) {
+                    std::fprintf(stderr, "[loader] Fatal: failed uploading adapter matrices for %s\n", apfx.c_str());
+                    cleanup_staging();
+                    return false;
+                }
+                ad.down_B_local      = ad.down_B;
+                ad.down_B_local.N    = L_loc;
+                ad.down_B_local.data = static_cast<__nv_bfloat16*>(ad.down_B.data) + static_cast<size_t>(rank) * L_loc * r_lat;
+                ad.up_B_local        = ad.up_B;
+                ad.up_B_local.N      = D_loc;
+                ad.up_B_local.data   = static_cast<__nv_bfloat16*>(ad.up_B.data) + static_cast<size_t>(rank) * D_loc * r_lat;
+                ad.r_se_local        = r_se_loc;
+                ad.r_lat             = r_lat;
+                ad.use_silu          = adapter_use_silu;
+                ad.enabled           = true;
+                r_se_full            = r_se;
+                r_lat_full           = r_lat;
+                loaded_moe++;
+            }
+            NC_CUDA_CHECK(cudaStreamSynchronize(stream));
+            ad_arc.close_all(rt.evict_page_cache);
+            if (loaded_moe == 0) {
+                std::fprintf(stderr, "[loader] Fatal: loaded 0 MoE layers from adapter %s\n", apath.c_str());
+                cleanup_staging();
+                return false;
+            }
+            std::printf("[loader] Rank %d/%d loaded K=5 adapter %s: %d MoE layers (r_se=%d, r_se_local=%d, r_lat=%d, act=%s, +%.1f MiB GPU)\n",
+                        rank, tp, apath.c_str(), loaded_moe, r_se_full, r_se_full / tp, r_lat_full,
+                        adapter_use_silu ? "silu" : "clamped_relu2",
+                        (w.total_gpu_bytes - bytes_before) / (1024.0 * 1024.0));
+            std::fflush(stdout);
         }
     }
 

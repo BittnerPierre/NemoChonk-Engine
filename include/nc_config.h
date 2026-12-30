@@ -60,10 +60,12 @@ struct ModelConfig {
     // Latent Shortcut MoE ('E', 28 layers + 1 MTP layer)
     int moe_num_experts         = 512;
     int moe_top_k               = 10;
+    int moe_top_k_trunk         = 10;      // Optional NC_TRUNK_TOP_K override (MTP stays at moe_top_k)
     int moe_latent_dim          = 768;
     int moe_expert_hidden_dim   = 4096;
     int moe_shared_hidden_dim   = 4096;
     float moe_routed_scale      = 3.16f;
+    float moe_routed_scale_trunk = 3.16f;  // Optional NC_ROUTED_SCALE override (MTP stays at moe_routed_scale)
     bool moe_shortcut_pos1      = true;
     bool moe_router_bias_logit  = false;   // false="score" (Nano), true="logit" (Flash)
 
@@ -213,6 +215,7 @@ struct RuntimeConfig {
     int tp_rank                    = 0;
     std::string tp_master          = "127.0.0.1";
     int tp_master_port             = 29591;
+    std::string adapter_path;      // Optional BF16 K=5 MoE adapter .safetensors (--adapter / NC_ADAPTER_PATH)
 
     // Flash-422B TP=4 bare-metal optimizations (auto-enabled ONLY for FLASH_422B + TP>1; Nano stays untouched)
     bool enable_rdma_mesh          = true;  // Direct ConnectX-7 ibverbs full-mesh AllReduce (NC_RDMA_MESH)

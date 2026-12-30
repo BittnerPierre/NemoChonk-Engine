@@ -127,15 +127,25 @@ Measured on DGX Spark (`SM121`, GB10) connected via dual-rail ConnectX-7 RoCE v2
 
 ### TP=2 — `NemoChonk-Flash-422B-FITQ2-3.5bpw`
 
-**Decode** (Prose, `temperature=1`, thinking on):
+**Decode — Default lossless `K=10`** (Prose, `temperature=1`, thinking on):
 
 | Concurrency | Aggregate | Per-stream | TTFT |
 |---|---:|---:|---:|
-| **`×1`** | **`50.2 tok/s`** | `50.2 tok/s` | `59 ms` |
-| **`×2`** | **`76.1 tok/s`** | `38.9 tok/s` | `235 ms` |
-| **`×4`** | **`111.7 tok/s`** | `28.8 tok/s` | `281 ms` |
+| **`×1`** | **`50.3 tok/s`** | `50.3 tok/s` | `69 ms` |
+| **`×2`** | **`77.9 tok/s`** | `40.3 tok/s` | `99 ms` |
+| **`×4`** | **`116.2 tok/s`** | `30.3 tok/s` | `190 ms` |
+| **`×8`** *(queued on 4 slots)* | **`109.7 tok/s`** | `29.5 tok/s` | `4.76 s` |
 
-**Prefill**:
+**Decode — Opt-in `K=5` healing adapter** (`K5_ADAPTER=1`, by [Aldo Zampatti (`@azampatti`)](https://huggingface.co/azampatti/NemoChonk-Flash-422B-K5-Adapter) — Prose, `temperature=1`, thinking on):
+
+| Concurrency | Aggregate | Per-stream | TTFT |
+|---|---:|---:|---:|
+| **`×1`** | **`58.3 tok/s`** | `58.3 tok/s` | `48 ms` |
+| **`×2`** | **`88.2 tok/s`** | `46.2 tok/s` | `197 ms` |
+| **`×4`** | **`142.2 tok/s`** | `37.9 tok/s` | `224 ms` |
+| **`×8`** *(queued on 4 slots)* | **`142.3 tok/s`** | `37.5 tok/s` | `3.77 s` |
+
+**Prefill — Default lossless `K=10`**:
 
 | Context | Throughput | TTFT | Prompt tokens |
 |---|---:|---:|---:|
@@ -146,6 +156,19 @@ Measured on DGX Spark (`SM121`, GB10) connected via dual-rail ConnectX-7 RoCE v2
 | **`64k`** | **`2,931.1 tok/s`** | `22.53 s` | `65,566` |
 | **`128k`** | **`2,877.0 tok/s`** | `45.73 s` | `131,105` |
 | **`256k`** | **`2,790.1 tok/s`** | `94.13 s` | `262,177` |
+
+**Prefill — Opt-in `K=5` healing adapter** (`K5_ADAPTER=1`):
+
+| Context | Throughput | TTFT | Prompt tokens |
+|---|---:|---:|---:|
+| **`2k`** | **`2,970.1 tok/s`** | `856 ms` | `2,081` |
+| **`4k`** | **`3,085.8 tok/s`** | `1.49 s` | `4,132` |
+| **`8k`** | **`3,125.5 tok/s`** | `2.79 s` | `8,225` |
+| **`16k`** | **`3,131.4 tok/s`** | `5.40 s` | `16,417` |
+| **`32k`** | **`3,110.2 tok/s`** | `10.70 s` | `32,799` |
+| **`64k`** | **`3,075.4 tok/s`** | `21.47 s` | `65,566` |
+| **`128k`** | **`3,028.4 tok/s`** | `43.45 s` | `131,106` |
+| **`256k`** | **`2,935.0 tok/s`** | `89.48 s` | `262,177` |
 
 ### TP=4 — `NemoChonk-Flash-422B-FITQ2-3.5bpw`
 
@@ -331,6 +354,18 @@ All Flash launchers accept environment overrides (precedence: exported env > `sc
 | `NC_FITQ2_TP2_VISION_RANK1` | `1` | `1` | `1` | `1` = offload ~`3.16 GiB` Pixtral Vision encoder to rank 1 (`spark2`); `0` = keep on rank 0 |
 | `HTTP_WORKERS` | `2` | `2` | `2` | Python/tokenizer frontend worker processes (`~280 MiB` each; override e.g. `HTTP_WORKERS=4`) |
 | `MAX_BATCH` | `8192` | `10240` | `16384` | Prefill chunk batch cap |
+| `K5_ADAPTER` | `0` | `0` | `0` | Opt-in (`1`) BF16 `K=5` MoE healing adapter by [Aldo Zampatti (`@azampatti`)](https://huggingface.co/azampatti/NemoChonk-Flash-422B-K5-Adapter) — auto-downloads & syncs `adapter.safetensors` (`0` = default exact lossless `K=10`) |
+
+### Optional Opt-In `K=5` MoE Healing Adapter (`K5_ADAPTER=1`)
+
+By default, Flash launches run exact lossless `K=10` trunk routing (`K5_ADAPTER=0`). For **`+13% to +34%` higher decode throughput** on `NemoChonk-Flash-422B-A24B-Preview-FITQ2-3.5bpw` (not mathematically lossless — prunes trunk MoE routing from `K=10` to `K=5` and heals it with a `293 MB` KL-distilled BF16 residual adapter while keeping the MTP drafter at `K=10`), you can opt in to the plug-in adapter created by **Aldo Zampatti ([@azampatti](https://github.com/azampatti))** ([Hugging Face](https://huggingface.co/azampatti/NemoChonk-Flash-422B-K5-Adapter) · [GitHub](https://github.com/azampatti/NemoChonk-Flash-422B-K5-Adapter)):
+
+```bash
+# Auto-downloads adapter.safetensors (with SHA-256 verification), syncs to workers, and launches at K=5:
+K5_ADAPTER=1 ./start-flash-fitq-tp2.sh
+```
+
+To return to exact lossless `K=10`, simply launch normally without `K5_ADAPTER=1` (base weights are never modified).
 
 > **Verified balanced RAM on TP=4 lossless (`16` slots, `1M` ctx, `14,080` pages / `3.60M` shared KV tok):**
 > - Rank 0 (`spark1`): `98.34 GiB` GPU resident (`59.37 GiB` weights + `28.80 GiB` KV + `6.17 GiB` `198/198` `Bet 1A` BF16 shadows), `~11–13 GiB` `MemAvailable`
@@ -528,6 +563,7 @@ python3 -m unittest discover -s tests -p 'test_*.py'
 
 - **Engine & launcher:** created by **[MiaAI-Lab](https://github.com/MiaAI-Lab)** (`nemochonk-engine`, custom SM120/SM121 CUDA kernels, speculative PCA draft head, paged FP8 DSA stack, serving runtime, and DGX/RTX Spark launchers).
 - **Models & tokenizer:** **[Mistral AI](https://mistral.ai/)** for [`mistralai/NemoChonk-Nano-95B-A7B-Preview`](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview), [`mistralai/NemoChonk-Flash-422B-A24B-Preview`](https://huggingface.co/mistralai/NemoChonk-Flash-422B-A24B-Preview), and `mistral_common` (downloaded/installed at runtime, subject to their respective licenses); **[MiaAI-Lab](https://huggingface.co/Mia-AiLab)** for [`NemoChonk-Flash-422B-A24B-Preview-FITQ2-3.5bpw`](https://huggingface.co/Mia-AiLab/NemoChonk-Flash-422B-A24B-Preview-FITQ2-3.5bpw).
+- **Opt-in `K=5` MoE healing adapter:** created by **Aldo Zampatti ([@azampatti](https://github.com/azampatti))** — [`azampatti/NemoChonk-Flash-422B-K5-Adapter`](https://huggingface.co/azampatti/NemoChonk-Flash-422B-K5-Adapter) ([GitHub](https://github.com/azampatti/NemoChonk-Flash-422B-K5-Adapter)) for the BF16 `K=5` trunk healing adapter, `NC_TRUNK_TOP_K` / `NC_ADAPTER_PATH` engine integration patch, and self-distillation methodology.
 - **Inspiration:** thanks to **Ash Hart / [TensorFold](https://github.com/ashhart/TensorFold)** for the roofline multi-stream draft-depth allocator idea referenced in `src/engine.cu`.
 
 ## License

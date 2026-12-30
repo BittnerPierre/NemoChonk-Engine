@@ -481,7 +481,11 @@ void NemoChonkEngine::allocate_scratchpads() {
         const size_t gdp_db_full = static_cast<size_t>(cfg.gdp_n_v_heads) * static_cast<size_t>(1 + cfg.gdp_num_householder);
         scratch_.gdp_dec_beta_owned     = static_cast<__nv_bfloat16*>(alloc(max_owned * gdp_db_full * 2));
     }
-    const bool tp2_wide_cap = fitq2_tp2_scr_opt && env_fitq2_wide_ffn_alloc && env_fitq2_moe_m64_alloc && (D <= 6144) && ((D & 127) == 0);
+    bool any_moe_adapter = false;
+    for (const auto& b : weights_.blocks) {
+        if (b.moe.adapter.enabled) { any_moe_adapter = true; break; }
+    }
+    const bool tp2_wide_cap = fitq2_tp2_scr_opt && env_fitq2_wide_ffn_alloc && env_fitq2_moe_m64_alloc && (D <= 6144) && ((D & 127) == 0) && !any_moe_adapter;
     // p2b_base_ok requires T >= 1024 on TP=2 (2 * 512 rows/pair); T in [513, 1023] falls back to scratch_.normed_ffn!
     // Allocate 1024 rows (11.0 MiB, +5.5 MiB vs 512) — fits all T < 1024 safely with zero overflow.
     const int tp2_normed_ffn_rows = tp2_wide_cap ? std::min(B, 1024) : B;
@@ -601,6 +605,10 @@ void NemoChonkEngine::allocate_scratchpads() {
     scratch_.moe_accum_f32     = static_cast<float*>(alloc(static_cast<size_t>(moe_acc_rows) * moe_L * sizeof(float)));
     scratch_.moe_latent_o      = static_cast<__nv_bfloat16*>(alloc(static_cast<size_t>(B) * moe_L * 2));
     scratch_.moe_latent_n      = static_cast<__nv_bfloat16*>(alloc(static_cast<size_t>(B) * moe_L * 2));
+    if (any_moe_adapter) {
+        scratch_.adapter_moe_inter = static_cast<__nv_bfloat16*>(alloc(static_cast<size_t>(B) * 256 * 2));
+        scratch_.adapter_sh_inter  = static_cast<__nv_bfloat16*>(alloc(static_cast<size_t>(B) * 512 * 2));
+    }
     scratch_.moe_x_grouped     = static_cast<__nv_bfloat16*>(alloc(moe_xg_bytes));
     // Round 24 Bet 3: Planar Pre-WHT 10-bit o_grouped uses 1984 B/slot at L=1536 (-106.25 MiB/rank at B=10240)!
     const size_t og10_slot_bytes = (static_cast<size_t>(moe_L >> 7) * 164ULL + 31ULL) & ~31ULL;
@@ -2491,16 +2499,19 @@ void NemoChonkEngine::run_routed_moe_pre_ar(
     gate_w.K     = weights_.cfg.dim;
     gate_w.mode  = WeightQuantMode::BF16;
 
+    const int eff_top_k = moe.is_mtp ? weights_.cfg.moe_top_k : weights_.cfg.moe_top_k_trunk;
+    const float eff_scale = moe.is_mtp ? weights_.cfg.moe_routed_scale : weights_.cfg.moe_routed_scale_trunk;
     launch_linear_f32_out(shortcut_normed, gate_w, scratch_.moe_router_logits, T, stream);
     launch_sigmoid_bias_topk(
         scratch_.moe_router_logits, moe.router_biases,
         scratch_.moe_topk_ids, scratch_.moe_topk_weights,
-        T, weights_.cfg.moe_num_experts, weights_.cfg.moe_top_k,
-        weights_.cfg.moe_routed_scale, stream,
+        T, weights_.cfg.moe_num_experts, eff_top_k,
+        eff_scale, stream,
         weights_.cfg.moe_router_bias_logit);
 
     launch_linear(lt_handle_, shortcut_normed, moe.routed_down_proj, scratch_.moe_latent_in,
                   scratch_.w_dequant, scratch_.w_dequant_bytes, T, false, stream);
+    run_moe_adapter_down_accum(moe, shortcut_normed, T, scratch_.moe_latent_in, /*sharded=*/false, stream);
 
     launch_moe_mxfp4_latent(
         scratch_.moe_latent_in, scratch_.moe_topk_ids, scratch_.moe_topk_weights,
@@ -2586,6 +2597,7 @@ void NemoChonkEngine::run_routed_moe_pre_ar_sharded_post(
         }
     }
 
+    run_moe_adapter_down_accum(moe, shortcut_normed, T, scratch_.moe_latent_in, /*sharded=*/true, stream);
     launch_rdma_post_moe_proj(tp_.rdma_dev(), scratch_.moe_latent_in, scratch_.moe_router_logits,
                               T, L_local, E_local, stream);
 }
@@ -2617,11 +2629,13 @@ void NemoChonkEngine::run_routed_moe_pre_ar_sharded_finish(
     if (after_unpack_ev != nullptr) {
         NC_CUDA_CHECK(cudaEventRecord(after_unpack_ev, stream));
     }
+    const int eff_top_k = moe.is_mtp ? weights_.cfg.moe_top_k : weights_.cfg.moe_top_k_trunk;
+    const float eff_scale = moe.is_mtp ? weights_.cfg.moe_routed_scale : weights_.cfg.moe_routed_scale_trunk;
     launch_sigmoid_bias_topk(
         scratch_.moe_router_logits, moe.router_biases,
         scratch_.moe_topk_ids, scratch_.moe_topk_weights,
-        T, weights_.cfg.moe_num_experts, weights_.cfg.moe_top_k,
-        weights_.cfg.moe_routed_scale, stream,
+        T, weights_.cfg.moe_num_experts, eff_top_k,
+        eff_scale, stream,
         weights_.cfg.moe_router_bias_logit);
     launch_moe_mxfp4_latent(
         scratch_.moe_latent_in, scratch_.moe_topk_ids, scratch_.moe_topk_weights,
@@ -2642,12 +2656,13 @@ void NemoChonkEngine::run_routed_moe_post_ar(
                                    moe.routed_up_proj, out, T, stream,
                                    (T > 16) ? static_cast<void*>(scratch_.w_dequant) : nullptr,
                                    (T > 16) ? scratch_.w_dequant_bytes : 0);
-        return;
+    } else {
+        launch_rmsnorm(scratch_.moe_latent_o, moe.routed_norm, scratch_.moe_latent_n,
+                       T, weights_.cfg.moe_latent_dim, weights_.cfg.norm_eps, stream);
+        launch_linear(lt_handle_, scratch_.moe_latent_n, moe.routed_up_proj, out,
+                      scratch_.w_dequant, scratch_.w_dequant_bytes, T, false, stream);
     }
-    launch_rmsnorm(scratch_.moe_latent_o, moe.routed_norm, scratch_.moe_latent_n,
-                   T, weights_.cfg.moe_latent_dim, weights_.cfg.norm_eps, stream);
-    launch_linear(lt_handle_, scratch_.moe_latent_n, moe.routed_up_proj, out,
-                  scratch_.w_dequant, scratch_.w_dequant_bytes, T, false, stream);
+    run_moe_adapter_up_accum(moe, T, out, /*sharded=*/false, stream);
 }
 
 void NemoChonkEngine::run_routed_moe_post_ar_sharded(
@@ -2675,6 +2690,64 @@ void NemoChonkEngine::run_routed_moe_post_ar_sharded(
         launch_linear(lt_handle_, scratch_.moe_latent_n, up_w, out_local,
                       scratch_.w_dequant, scratch_.w_dequant_bytes, T, false, stream);
     }
+    run_moe_adapter_up_accum(moe, T, out_local, /*sharded=*/true, stream);
+}
+
+void NemoChonkEngine::run_moe_adapter_down_accum(
+    const MoeLayerWeights& moe,
+    const __nv_bfloat16* shortcut_normed,
+    int T,
+    __nv_bfloat16* dst_lat,
+    bool sharded,
+    cudaStream_t stream)
+{
+    if (!moe.adapter.enabled) return;
+    launch_linear(lt_handle_, shortcut_normed, moe.adapter.down_A, scratch_.adapter_moe_inter,
+                  nullptr, 0, T, /*accumulate_y=*/false, stream);
+    launch_linear(lt_handle_, scratch_.adapter_moe_inter,
+                  sharded ? moe.adapter.down_B_local : moe.adapter.down_B, dst_lat,
+                  nullptr, 0, T, /*accumulate_y=*/true, stream);
+}
+
+void NemoChonkEngine::run_moe_adapter_up_accum(
+    const MoeLayerWeights& moe,
+    int T,
+    __nv_bfloat16* dst_out,
+    bool sharded,
+    cudaStream_t stream)
+{
+    if (!moe.adapter.enabled) return;
+    if (moe.routed_up_proj.mode == WeightQuantMode::FITQ2) {
+        launch_rmsnorm(scratch_.moe_latent_o, moe.routed_norm, scratch_.moe_latent_n,
+                       T, weights_.cfg.moe_latent_dim, weights_.cfg.norm_eps, stream);
+    }
+    launch_linear(lt_handle_, scratch_.moe_latent_n, moe.adapter.up_A, scratch_.adapter_moe_inter,
+                  nullptr, 0, T, /*accumulate_y=*/false, stream);
+    launch_linear(lt_handle_, scratch_.adapter_moe_inter,
+                  sharded ? moe.adapter.up_B_local : moe.adapter.up_B, dst_out,
+                  nullptr, 0, T, /*accumulate_y=*/true, stream);
+}
+
+void NemoChonkEngine::run_moe_adapter_shared_accum(
+    const MoeLayerWeights& moe,
+    const __nv_bfloat16* ffn_normed,
+    int T,
+    __nv_bfloat16* dst_out,
+    cudaStream_t stream)
+{
+    if (!moe.adapter.enabled) return;
+    launch_linear(lt_handle_, ffn_normed, moe.adapter.se_w1_local, scratch_.adapter_sh_inter,
+                  nullptr, 0, T, /*accumulate_y=*/false, stream);
+    if (moe.adapter.use_silu) {
+        launch_silu(scratch_.adapter_sh_inter, scratch_.adapter_sh_inter,
+                    static_cast<int64_t>(T) * moe.adapter.r_se_local, stream);
+    } else {
+        launch_clamped_relu2(scratch_.adapter_sh_inter, scratch_.adapter_sh_inter,
+                             static_cast<int64_t>(T) * moe.adapter.r_se_local,
+                             weights_.cfg.clamp_scale, stream);
+    }
+    launch_linear(lt_handle_, scratch_.adapter_sh_inter, moe.adapter.se_w2_local, dst_out,
+                  nullptr, 0, T, /*accumulate_y=*/true, stream);
 }
 
 void NemoChonkEngine::run_routed_moe(
@@ -2741,6 +2814,7 @@ void NemoChonkEngine::run_shared_expert(
                                      out, T, false, st);
         }
     }
+    run_moe_adapter_shared_accum(moe, ffn_normed, T, out, st);
     if (tp_.active() && !defer_allreduce) {
         tp_.allreduce_bf16_inplace(out, static_cast<size_t>(T) * weights_.cfg.dim, st);
     }
@@ -3077,7 +3151,12 @@ void NemoChonkEngine::forward_trunk_range(
         (static_cast<size_t>(T) * cfg.dim * sizeof(__nv_bfloat16) <= tp_.rdma_max_bytes());
     const bool cursor_seq_ok =
         is_fitq2_model && env_fitq2_cursor_seq && (start_block >= 0) && (end_block <= n_blocks);
+    bool any_moe_adapter_pf = false;
+    for (const auto& b : weights_.blocks) {
+        if (b.moe.adapter.enabled) { any_moe_adapter_pf = true; break; }
+    }
     const bool seq_prefill_eligible =
+        !any_moe_adapter_pf &&
         tp_.active() && tp_.rdma_active() && (rdma_stream_ != nullptr) &&
         (tp_.world() == 4) && (cfg.dim == 5632) && (cfg.num_residual_streams == 3) &&
         (scratch_.normed_b_owned != nullptr) &&
@@ -3094,6 +3173,7 @@ void NemoChonkEngine::forward_trunk_range(
     const bool has_mm = (d_img_embed_idx != nullptr && d_image_embeds != nullptr);
     const int tp2_n_owned_chk = (T / 256) * 128 + (((T % 256) > 0) ? (((T % 256) + 1) / 2) : 0);
     const bool tp2_owned_eligible =
+        !any_moe_adapter_pf &&
         tp_.active() && tp_.rdma_active() && (rdma_stream_ != nullptr) && (moe_stream_ != nullptr) &&
         (tp_.world() == 2) && is_fitq2_model && (cfg.dim == 5632) && (cfg.num_residual_streams == 3) &&
         !rdma_fused_single_pre && !record_spec_snapshots && !has_mm &&
@@ -3354,8 +3434,8 @@ void NemoChonkEngine::forward_trunk_range(
             launch_sigmoid_bias_topk(
                 scratch_.moe_router_logits, moe.router_biases,
                 tp2_topk_ids_owned, tp2_topk_wt_owned,
-                tp2_n_owned, cfg.moe_num_experts, cfg.moe_top_k,
-                cfg.moe_routed_scale, main_stream_, cfg.moe_router_bias_logit);
+                tp2_n_owned, cfg.moe_num_experts, cfg.moe_top_k_trunk,
+                cfg.moe_routed_scale_trunk, main_stream_, cfg.moe_router_bias_logit);
             if (moe.routed_down_proj.mode == WeightQuantMode::FITQ2 &&
                 moe.routed_down_proj.fitq_optc_shadow == nullptr &&
                 ((moe.routed_down_proj.N & 127) == 0) && ((moe.routed_down_proj.K & 127) == 0)) {
@@ -3372,7 +3452,7 @@ void NemoChonkEngine::forward_trunk_range(
                 tp_.rdma_dev(),
                 tp2_lat_owned, tp2_topk_ids_owned, tp2_topk_wt_owned,
                 scratch_.moe_latent_in, scratch_.moe_topk_ids, scratch_.moe_topk_weights,
-                T, cfg.moe_latent_dim, cfg.moe_top_k, rdma_stream_);
+                T, cfg.moe_latent_dim, cfg.moe_top_k_trunk, rdma_stream_);
             NC_CUDA_CHECK(cudaEventRecord(rdma_done_ev_, rdma_stream_));
         };
 
@@ -4231,8 +4311,8 @@ void NemoChonkEngine::forward_trunk_range(
         launch_sigmoid_bias_topk(
             scratch_.moe_router_logits, next_moe.router_biases,
             scratch_.moe_topk_ids_owned, scratch_.moe_topk_weights_owned,
-            seq_n_owned_padded, cfg.moe_num_experts, cfg.moe_top_k,
-            cfg.moe_routed_scale, main_stream_, cfg.moe_router_bias_logit);
+            seq_n_owned_padded, cfg.moe_num_experts, cfg.moe_top_k_trunk,
+            cfg.moe_routed_scale_trunk, main_stream_, cfg.moe_router_bias_logit);
         if (is_fitq2_model && next_moe.routed_down_proj.mode == WeightQuantMode::FITQ2 &&
             next_moe.routed_down_proj.fitq_optc_shadow == nullptr &&
             wdq_rdown != nullptr && seq_n_owned_padded >= 256 &&
@@ -4250,7 +4330,7 @@ void NemoChonkEngine::forward_trunk_range(
             tp_.rdma_dev(),
             scratch_.moe_latent_in_owned, scratch_.moe_topk_ids_owned, scratch_.moe_topk_weights_owned,
             scratch_.moe_latent_in, scratch_.moe_topk_ids, scratch_.moe_topk_weights,
-            T, cfg.moe_latent_dim, cfg.moe_top_k, rdma_stream_);
+            T, cfg.moe_latent_dim, cfg.moe_top_k_trunk, rdma_stream_);
         NC_CUDA_CHECK(cudaEventRecord(rdma_done_ev_, rdma_stream_));
         precomputed_shortcut_block = target_bi;
     };
@@ -6006,7 +6086,7 @@ void NemoChonkEngine::forward_trunk_range(
                 return e ? (std::atoi(e) != 0) : true;
             }();
             const bool fuse_wide_shared =
-                env_fitq2_wide_ffn && (T > 16) && (cfg.dim <= 6144) && ((cfg.dim & 127) == 0) &&
+                env_fitq2_wide_ffn && !blk.moe.adapter.enabled && (T > 16) && (cfg.dim <= 6144) && ((cfg.dim & 127) == 0) &&
                 (blk.moe.shared_w1.mode == WeightQuantMode::FITQ2 && blk.moe.shared_w2.mode == WeightQuantMode::FITQ2 &&
                  blk.moe.shared_w1.fitq_rot_out > 1 && blk.moe.shared_w2.fitq_rot_out > 1 &&
                  (blk.moe.shared_w1.N >> 7) >= ((tp_.world() == 4) ? 14 : 22) && (blk.moe.shared_w2.N >> 7) >= 22);
@@ -7740,7 +7820,7 @@ void NemoChonkEngine::emit_trunk_dev_kernels_flash_tp(
                 blk.moe.shared_w1.mode == WeightQuantMode::FITQ2 && blk.moe.shared_w2.mode == WeightQuantMode::FITQ2 &&
                 blk.moe.shared_w1.fitq_rot_out > 1 && blk.moe.shared_w2.fitq_rot_out > 1 &&
                 (blk.moe.shared_w1.N >> 7) >= 14 && (blk.moe.shared_w2.N >> 7) >= 22;
-            const bool fuse_shared_a8 = use_fuse_ar_a8 && shared_fitq_pair;
+            const bool fuse_shared_a8 = use_fuse_ar_a8 && shared_fitq_pair && !blk.moe.adapter.enabled;
             RdmaFitqA8Out a8_shared{};
             if (fuse_shared_a8) {
                 a8_shared.sign_in      = blk.moe.shared_w1.fitq_sign_in;
@@ -7807,7 +7887,7 @@ void NemoChonkEngine::emit_trunk_dev_kernels_flash_tp(
                 blk.moe.shared_w1.mode == WeightQuantMode::FITQ2 && blk.moe.shared_w2.mode == WeightQuantMode::FITQ2 &&
                 blk.moe.shared_w1.fitq_rot_out > 1 && blk.moe.shared_w2.fitq_rot_out > 1 &&
                 (blk.moe.shared_w1.N >> 7) >= 14 && (blk.moe.shared_w2.N >> 7) >= 22;
-            const bool fuse_shared_a8 = use_fuse_ar_a8 && shared_fitq_pair;
+            const bool fuse_shared_a8 = use_fuse_ar_a8 && shared_fitq_pair && !blk.moe.adapter.enabled;
             RdmaFitqA8Out a8_shared{};
             if (fuse_shared_a8) {
                 a8_shared.sign_in      = blk.moe.shared_w1.fitq_sign_in;

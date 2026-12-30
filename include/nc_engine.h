@@ -343,6 +343,28 @@ private:
         bool defer_allreduce = false,
         cudaStream_t stream = nullptr);
 
+    void run_moe_adapter_down_accum(
+        const MoeLayerWeights& moe,
+        const __nv_bfloat16* shortcut_normed,
+        int T,
+        __nv_bfloat16* dst_lat,
+        bool sharded,
+        cudaStream_t stream);
+
+    void run_moe_adapter_up_accum(
+        const MoeLayerWeights& moe,
+        int T,
+        __nv_bfloat16* dst_out,
+        bool sharded,
+        cudaStream_t stream);
+
+    void run_moe_adapter_shared_accum(
+        const MoeLayerWeights& moe,
+        const __nv_bfloat16* ffn_normed,
+        int T,
+        __nv_bfloat16* dst_out,
+        cudaStream_t stream);
+
     // Unified LM head helper: runs local full-vocab on Nano/TP=1, or 4-rank TP-sharded LM head
     // + Direct-RDMA Row AllGather (4x bandwidth, -1.67 GiB rank 0 VRAM, 100% bit-exact logits!) on Flash TP>1.
     void run_lm_head_logits(
@@ -604,6 +626,8 @@ private:
         float* moe_gather_wt         = nullptr; // [max_batch * 10]
         __nv_bfloat16* ffn_inter     = nullptr; // [ffn_inter_rows, max_ffn_d]
         int ffn_inter_rows           = 0;
+        __nv_bfloat16* adapter_moe_inter = nullptr; // [max_batch, 256] BF16 (disjoint from shared stream)
+        __nv_bfloat16* adapter_sh_inter  = nullptr; // [max_batch, 512] BF16 (disjoint from moe stream)
 
         // Dequant tile workspace for cuBLAS prefill GEMM (128 MiB -> fits wqkv_gate [18432,3072] in 1 tile!)
         __nv_bfloat16* w_dequant     = nullptr;

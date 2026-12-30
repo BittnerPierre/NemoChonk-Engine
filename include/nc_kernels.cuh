@@ -97,6 +97,12 @@ void launch_clamped_relu2(
     float clamp_scale,
     cudaStream_t stream);
 
+void launch_silu(
+    const __nv_bfloat16* x,
+    __nv_bfloat16* out,
+    int64_t numel,
+    cudaStream_t stream);
+
 // Round 3 Bet 1B Producer Fusion:
 // Fused ClampedReLU2 -> exact BF16 round -> E4M3 + 128x4 cuBLASLt UE8M0 scales (zero-fills padded rows!)
 void launch_clamped_relu2_to_mxfp8_lt(

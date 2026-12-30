@@ -134,6 +134,7 @@ struct MoeRoutedWeights {
     float*    fitq_w2_srow     = nullptr; // [E, L] (pre-multiplied by unit)
     uint32_t* fitq_w2_sign_in  = nullptr; // [E, H_local/32] (per-expert!)
     uint32_t* fitq_w2_sign_out = nullptr; // [E, L/32]
+    int       top_k            = 10;      // Effective routing top_k for this layer (trunk vs MTP)
 };
 
 // Wide residual connection parameters (num_streams = 3)
@@ -172,8 +173,26 @@ struct SparseMqaLayerWeights {
     __nv_bfloat16* idx_k_norm_b = nullptr; // [128] LayerNorm bias
 };
 
+// Optional Plug-In BF16 K=5 MoE Adapter (36 trunk MoE layers, never applied to MTP)
+// Credit: Aldo Zampatti (@azampatti) — https://huggingface.co/azampatti/NemoChonk-Flash-422B-K5-Adapter
+struct MoeAdapterWeights {
+    bool enabled   = false;
+    bool use_silu  = false;
+    int r_se_local = 0;
+    int r_lat      = 0;
+    LinearWeight se_w1_local;  // [r_se/tp, D] BF16 (row-sharded)
+    LinearWeight se_w2_local;  // [D, r_se/tp] BF16 (col-sharded; reduces with shared_out AR)
+    LinearWeight down_A;       // [r_lat, D] BF16 (replicated)
+    LinearWeight down_B;       // [L, r_lat] BF16 (replicated)
+    LinearWeight down_B_local; // [L/tp, r_lat] BF16 (zero-copy row slice into down_B)
+    LinearWeight up_A;         // [r_lat, L] BF16 (replicated)
+    LinearWeight up_B;         // [D, r_lat] BF16 (replicated)
+    LinearWeight up_B_local;   // [D/tp, r_lat] BF16 (zero-copy row slice into up_B)
+};
+
 // Per-layer Latent Shortcut MoE weights (28 main layers + 1 MTP layer)
 struct MoeLayerWeights {
+    bool is_mtp                        = false;   // true for MTP draft layer (keeps original top_k / routed_scale)
     __nv_bfloat16* shortcut_read_logit = nullptr; // [3] (main layers only; nullptr for MTP)
     __nv_bfloat16* shortcut_norm       = nullptr; // [3072]
     __nv_bfloat16* gate_weight         = nullptr; // [512, 3072] BF16 (compute in FP32)
@@ -187,6 +206,7 @@ struct MoeLayerWeights {
     LinearWeight shared_w2_peer;                  // Round 31 P1 (FITQ2 TP=2): complementary K-shard [5632, 3584] for owner shared W2
     LinearWeight shared_w1_full;                  // Round 20 Bet 2 (FITQ2 TP=4): full [7168, 5632] permanent Option-C INT8 shadow
     LinearWeight shared_w2_full;                  // Round 20 Bet 2 (FITQ2 TP=4): full [5632, 7168] permanent Option-C INT8 shadow
+    MoeAdapterWeights adapter;                    // Optional BF16 K=5 healing adapter (kept last for aggregate init)
 };
 
 // Per-layer Dense FFN weights (4 layers)

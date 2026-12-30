@@ -4911,13 +4911,13 @@ __global__ void fitq_moe_w2_a8_imma_kernel_cutlass(
 }
 
 // Deterministic no-atomic decode MoE W2 slot reducer:
-// Sums per-slot W2 partials across top_k=10 and split-K slices in fixed (k, sk) order with zero SMEM.
+// Sums per-slot W2 partials across top_k and split-K slices in fixed (k, sk) order with zero SMEM.
 template <int SK_NUM>
 __global__ void fitq_moe_reduce_slots_f32_kernel_cutlass(
     const float* __restrict__ slot_partial,      // [SK_NUM, total_slots, L]
     const int32_t* __restrict__ tok_to_slot,     // [total_slots]
     float* __restrict__ out_accum_f32,           // [T, L]
-    int total_slots, int L)
+    int total_slots, int L, int top_k)
 {
     const int blk = blockIdx.x;                  // 0 .. L/128 - 1
     const int t   = blockIdx.y;                  // 0 .. T - 1
@@ -4927,9 +4927,9 @@ __global__ void fitq_moe_reduce_slots_f32_kernel_cutlass(
     const int64_t sk_stride = static_cast<int64_t>(total_slots) * l4_stride;
     const float4* sp4 = reinterpret_cast<const float4*>(slot_partial);
     float4 acc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-    const int my_sl = (lane < 10) ? tok_to_slot[t * 10 + lane] : -1;
-    #pragma unroll
-    for (int k = 0; k < 10; ++k) {
+    const int my_sl = (lane < top_k) ? tok_to_slot[t * top_k + lane] : -1;
+    #pragma unroll 1
+    for (int k = 0; k < top_k; ++k) {
         const int sl = __shfl_sync(0xffffffffu, my_sl, k);
         if (sl < 0) continue;
         #pragma unroll
@@ -6765,15 +6765,15 @@ __global__ void fitq_moe_reduce_og_bf16_kernel_cutlass(
     const __nv_bfloat16* __restrict__ o_grouped,
     const int32_t* __restrict__ tok_to_slot,
     __nv_bfloat16* __restrict__ out_bf16,
-    int T, int L)
+    int T, int L, int top_k)
 {
     const int tok  = blockIdx.x;
     const int col4 = (threadIdx.x + blockIdx.y * blockDim.x) << 2;
     if (tok >= T || col4 >= L) return;
     float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
-    const int32_t* sp = tok_to_slot + static_cast<int64_t>(tok) * 10;
-    #pragma unroll
-    for (int k = 0; k < 10; ++k) {
+    const int32_t* sp = tok_to_slot + static_cast<int64_t>(tok) * top_k;
+    #pragma unroll 1
+    for (int k = 0; k < top_k; ++k) {
         uint2 u = *reinterpret_cast<const uint2*>(o_grouped + static_cast<int64_t>(sp[k]) * L + col4);
         float2 a = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u.x));
         float2 b = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u.y));
@@ -7007,7 +7007,7 @@ __global__ void __launch_bounds__(384, 4) fitq_moe_reduce_og10_bf16_kernel_cutla
     const int32_t* __restrict__ topk_ids,
     const uint32_t* __restrict__ w2_sign_out,
     __nv_bfloat16* __restrict__ out_bf16,
-    int T, int L)
+    int T, int L, int top_k)
 {
     const int tok = blockIdx.x;
     if (tok >= T) return;
@@ -7017,11 +7017,11 @@ __global__ void __launch_bounds__(384, 4) fitq_moe_reduce_og10_bf16_kernel_cutla
     const int lane    = tid & 31;
     const int n_blks  = L >> 7;
 
-    __shared__ int32_t s_slot[10];
-    __shared__ int32_t s_eid[10];
-    if (tid < 10) {
-        s_slot[tid] = tok_to_slot[static_cast<int64_t>(tok) * 10 + tid];
-        s_eid[tid]  = topk_ids[static_cast<int64_t>(tok) * 10 + tid];
+    __shared__ int32_t s_slot[16];
+    __shared__ int32_t s_eid[16];
+    if (tid < top_k) {
+        s_slot[tid] = tok_to_slot[static_cast<int64_t>(tok) * top_k + tid];
+        s_eid[tid]  = topk_ids[static_cast<int64_t>(tok) * top_k + tid];
     }
     __syncthreads();
 
@@ -7039,19 +7039,13 @@ __global__ void __launch_bounds__(384, 4) fitq_moe_reduce_og10_bf16_kernel_cutla
 
         float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
         #pragma unroll 1
-        for (int k = 0; k < 10; k += 2) {
-            const uint8_t* sb0 = o_grouped_og10 + static_cast<int64_t>(s_slot[k])     * slot_b;
-            const uint8_t* sb1 = o_grouped_og10 + static_cast<int64_t>(s_slot[k + 1]) * slot_b;
+        for (int k = 0; k < top_k; ++k) {
+            const uint8_t* sb0 = o_grouped_og10 + static_cast<int64_t>(s_slot[k]) * slot_b;
 
             uint32_t lo0 = ld_cs_u32(reinterpret_cast<const uint32_t*>(sb0 + lo_off));
             uint8_t  hi0 = ld_cs_u8(sb0 + hi_off);
             float    sc0 = __uint_as_float(ld_cs_u32(reinterpret_cast<const uint32_t*>(sb0 + sc_off)));
             uint32_t sw0 = w2_sign_out[static_cast<int64_t>(s_eid[k]) * sign_stride + sign_off];
-
-            uint32_t lo1 = ld_cs_u32(reinterpret_cast<const uint32_t*>(sb1 + lo_off));
-            uint8_t  hi1 = ld_cs_u8(sb1 + hi_off);
-            float    sc1 = __uint_as_float(ld_cs_u32(reinterpret_cast<const uint32_t*>(sb1 + sc_off)));
-            uint32_t sw1 = w2_sign_out[static_cast<int64_t>(s_eid[k + 1]) * sign_stride + sign_off];
 
             float v0 = __fsub_rn(__uint_as_float(0x4B000000u | (lo0 & 0x3FFu)), 8389120.0f);
             float v1 = __fsub_rn(__uint_as_float(0x4B000000u | ((lo0 >> 10) & 0x3FFu)), 8389120.0f);
@@ -7063,17 +7057,6 @@ __global__ void __launch_bounds__(384, 4) fitq_moe_reduce_og10_bf16_kernel_cutla
             s1 = fmaf(v1, sc0, s1);
             s2 = fmaf(v2, sc0, s2);
             s3 = fmaf(v3, sc0, s3);
-
-            v0 = __fsub_rn(__uint_as_float(0x4B000000u | (lo1 & 0x3FFu)), 8389120.0f);
-            v1 = __fsub_rn(__uint_as_float(0x4B000000u | ((lo1 >> 10) & 0x3FFu)), 8389120.0f);
-            v2 = __fsub_rn(__uint_as_float(0x4B000000u | ((lo1 >> 20) & 0x3FFu)), 8389120.0f);
-            v3 = __fsub_rn(__uint_as_float(0x4B000000u | ((lo1 >> 30) | (static_cast<uint32_t>(hi1) << 2))), 8389120.0f);
-            wht128_warp_unscaled(v0, v1, v2, v3);
-            apply_signs4(v0, v1, v2, v3, sw1, bit0);
-            s0 = fmaf(v0, sc1, s0);
-            s1 = fmaf(v1, sc1, s1);
-            s2 = fmaf(v2, sc1, s2);
-            s3 = fmaf(v3, sc1, s3);
         }
 
         __nv_bfloat162 r01 = __floats2bfloat162_rn(s0, s1);
@@ -7094,7 +7077,7 @@ __global__ void __launch_bounds__(1024, 1) fitq_moe_reduce_og10_1warp_persist_ke
     const int32_t* __restrict__ topk_ids,
     const uint32_t* __restrict__ w2_sign_out,
     __nv_bfloat16* __restrict__ out_bf16,
-    int T, int L)
+    int T, int L, int top_k)
 {
     constexpr int WARPS = 32;
     const int warp_id     = threadIdx.x >> 5;
@@ -7108,8 +7091,8 @@ __global__ void __launch_bounds__(1024, 1) fitq_moe_reduce_og10_1warp_persist_ke
     const int stride_tok  = static_cast<int>(gridDim.x) * WARPS;
 
     for (int tok = static_cast<int>(blockIdx.x) * WARPS + warp_id; tok < T; tok += stride_tok) {
-        int32_t my_slot = (lane < 10) ? tok_to_slot[static_cast<int64_t>(tok) * 10 + lane] : 0;
-        int32_t my_eid  = (lane < 10) ? topk_ids[static_cast<int64_t>(tok) * 10 + lane] : 0;
+        int32_t my_slot = (lane < top_k) ? tok_to_slot[static_cast<int64_t>(tok) * top_k + lane] : 0;
+        int32_t my_eid  = (lane < top_k) ? topk_ids[static_cast<int64_t>(tok) * top_k + lane] : 0;
 
         for (int blk = 0; blk < n_blks; ++blk) {
             const size_t lo_off = (static_cast<size_t>(blk) << 7) + (static_cast<size_t>(lane) << 2);
@@ -7119,23 +7102,15 @@ __global__ void __launch_bounds__(1024, 1) fitq_moe_reduce_og10_1warp_persist_ke
 
             float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
             #pragma unroll 1
-            for (int k = 0; k < 10; k += 2) {
+            for (int k = 0; k < top_k; ++k) {
                 int32_t sl0 = __shfl_sync(0xFFFFFFFFu, my_slot, k);
-                int32_t sl1 = __shfl_sync(0xFFFFFFFFu, my_slot, k + 1);
                 int32_t e0  = __shfl_sync(0xFFFFFFFFu, my_eid,  k);
-                int32_t e1  = __shfl_sync(0xFFFFFFFFu, my_eid,  k + 1);
                 const uint8_t* sb0 = o_grouped_og10 + static_cast<int64_t>(sl0) * slot_b;
-                const uint8_t* sb1 = o_grouped_og10 + static_cast<int64_t>(sl1) * slot_b;
 
                 uint32_t lo0 = ld_cs_u32(reinterpret_cast<const uint32_t*>(sb0 + lo_off));
                 uint8_t  hi0 = sb0[hi_off];
                 float    sc0 = *reinterpret_cast<const float*>(sb0 + sc_off);
                 uint32_t sw0 = w2_sign_out[static_cast<int64_t>(e0) * sign_stride + sign_off];
-
-                uint32_t lo1 = ld_cs_u32(reinterpret_cast<const uint32_t*>(sb1 + lo_off));
-                uint8_t  hi1 = sb1[hi_off];
-                float    sc1 = *reinterpret_cast<const float*>(sb1 + sc_off);
-                uint32_t sw1 = w2_sign_out[static_cast<int64_t>(e1) * sign_stride + sign_off];
 
                 float v0 = __fsub_rn(__uint_as_float(0x4B000000u | (lo0 & 0x3FFu)), 8389120.0f);
                 float v1 = __fsub_rn(__uint_as_float(0x4B000000u | ((lo0 >> 10) & 0x3FFu)), 8389120.0f);
@@ -7147,17 +7122,6 @@ __global__ void __launch_bounds__(1024, 1) fitq_moe_reduce_og10_1warp_persist_ke
                 s1 = fmaf(v1, sc0, s1);
                 s2 = fmaf(v2, sc0, s2);
                 s3 = fmaf(v3, sc0, s3);
-
-                v0 = __fsub_rn(__uint_as_float(0x4B000000u | (lo1 & 0x3FFu)), 8389120.0f);
-                v1 = __fsub_rn(__uint_as_float(0x4B000000u | ((lo1 >> 10) & 0x3FFu)), 8389120.0f);
-                v2 = __fsub_rn(__uint_as_float(0x4B000000u | ((lo1 >> 20) & 0x3FFu)), 8389120.0f);
-                v3 = __fsub_rn(__uint_as_float(0x4B000000u | ((lo1 >> 30) | (static_cast<uint32_t>(hi1) << 2))), 8389120.0f);
-                wht128_warp_unscaled(v0, v1, v2, v3);
-                apply_signs4(v0, v1, v2, v3, sw1, bit0);
-                s0 = fmaf(v0, sc1, s0);
-                s1 = fmaf(v1, sc1, s1);
-                s2 = fmaf(v2, sc1, s2);
-                s3 = fmaf(v3, sc1, s3);
             }
 
             __nv_bfloat162 r01 = __floats2bfloat162_rn(s0, s1);
@@ -10202,15 +10166,16 @@ void launch_moe_fitq2_reduce_og10(
 {
     if (T <= 0) return;
     const int L = experts.latent_dim;
+    const int top_k = experts.top_k;
     const uint8_t* og10_buf = static_cast<const uint8_t*>(o_grouped_scratch);
     if (persist_grid > 0) {
         const int grid = std::max(1, std::min(persist_grid, (T + 31) / 32));
         fitq_moe_reduce_og10_1warp_persist_kernel_cutlass<<<grid, 1024, 0, stream>>>(
-            og10_buf, tok_to_slot, topk_ids, experts.fitq_w2_sign_out, out_latent, T, L);
+            og10_buf, tok_to_slot, topk_ids, experts.fitq_w2_sign_out, out_latent, T, L, top_k);
     } else {
         const int blk_red = std::min(384, (L >> 7) * 32);
         fitq_moe_reduce_og10_bf16_kernel_cutlass<<<T, blk_red, 0, stream>>>(
-            og10_buf, tok_to_slot, topk_ids, experts.fitq_w2_sign_out, out_latent, T, L);
+            og10_buf, tok_to_slot, topk_ids, experts.fitq_w2_sign_out, out_latent, T, L, top_k);
     }
 }
 
@@ -10236,7 +10201,7 @@ void launch_moe_fitq2_latent(
     (void)o_grouped_scratch;
     if (out_deferred_og10 != nullptr) *out_deferred_og10 = false;
     if (T <= 0) return;
-    constexpr int TOP_K = 10;
+    const int TOP_K = experts.top_k;
     const int H = experts.hidden_dim;
     const int L = experts.latent_dim;
     const int total_slots = T * TOP_K;
@@ -10306,10 +10271,10 @@ void launch_moe_fitq2_latent(
             dim3 g_red(L >> 7, T);
             if (sk_num == 2) {
                 fitq_moe_reduce_slots_f32_kernel_cutlass<2><<<g_red, 32, 0, stream>>>(
-                    slot_partial, tok_to_slot, out_accum_f32, total_slots, L);
+                    slot_partial, tok_to_slot, out_accum_f32, total_slots, L, TOP_K);
             } else {
                 fitq_moe_reduce_slots_f32_kernel_cutlass<1><<<g_red, 32, 0, stream>>>(
-                    slot_partial, tok_to_slot, out_accum_f32, total_slots, L);
+                    slot_partial, tok_to_slot, out_accum_f32, total_slots, L, TOP_K);
             }
         } else {
             fitq_moe_w2_a8_imma_kernel_cutlass<1, false><<<g_w2, 256, 0, stream>>>(
@@ -10460,7 +10425,7 @@ void launch_moe_fitq2_latent(
                     }
                     const int blk_red = std::min(384, (L >> 7) * 32);
                     fitq_moe_reduce_og10_bf16_kernel_cutlass<<<T, blk_red, 0, stream>>>(
-                        og10_buf, tok_to_slot, topk_ids, experts.fitq_w2_sign_out, out_latent, T, L);
+                        og10_buf, tok_to_slot, topk_ids, experts.fitq_w2_sign_out, out_latent, T, L, TOP_K);
                     return;
                 }
                 if (m64) {
@@ -10494,7 +10459,7 @@ void launch_moe_fitq2_latent(
                 const int blk_t = std::min(512, n_vec);
                 dim3 g_red(T, (n_vec + blk_t - 1) / blk_t);
                 fitq_moe_reduce_og_bf16_kernel_cutlass<<<g_red, blk_t, 0, stream>>>(
-                    o_grouped_scratch, tok_to_slot, out_latent, T, L);
+                    o_grouped_scratch, tok_to_slot, out_latent, T, L, TOP_K);
                 return;
             } else {
                 NC_CUDA_CHECK(cudaMemsetAsync(out_accum_f32, 0, static_cast<size_t>(T) * L * sizeof(float), stream));

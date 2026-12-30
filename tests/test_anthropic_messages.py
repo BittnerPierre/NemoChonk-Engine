@@ -201,6 +201,28 @@ class AnthropicMessagesTest(unittest.TestCase):
         self.assertEqual((d2["stop_reason"], d2["stop_sequence"]), ("stop_sequence", "DONE"))
         self.assertEqual(d2["content"], [{"type": "text", "text": "alpha "}])
 
+    def test_text_after_a_call_token_without_a_call_is_kept(self):
+        auto = {"type": "auto", "disable_parallel_tool_use": True}
+        for reply, body, want in (
+            ("one[TOOL_CALLS] two[TOOL_CALLS] three</s>", {}, ("one two three", "end_turn", None)),
+            ("one[TOOL_CALLS] two[TOOL_CALLS] three</s>", {"tool_choice": auto}, ("one two three", "end_turn", None)),
+            ("one[TOOL_CALLS] two", {}, ("one two", "max_tokens", None)),
+            ("one[TOOL_CALLS] two, three</s>", {"stop_sequences": [" three"]}, ("one two,", "stop_sequence", " three")),
+        ):
+            for stream in (False, True):
+                with self.subTest(reply=reply, stream=stream, **body):
+                    _, _, raw = self.post(self.ids(reply), messages=[{"role": "user", "content": "hi"}],
+                                          tools=[{"name": "calc", "input_schema": {"type": "object"}}],
+                                          stream=stream, **body)
+                    if stream:
+                        evs = parse_sse(raw)
+                        text = "".join(d["delta"]["text"] for n, d in evs if n == "content_block_delta")
+                        end = [d["delta"] for n, d in evs if n == "message_delta"][-1]
+                    else:
+                        end = json.loads(raw)
+                        text = "".join(b["text"] for b in end["content"])
+                    self.assertEqual((text, end["stop_reason"], end["stop_sequence"]), want)
+
     def test_thinking_disabled_and_budget_and_errors(self):
         st, _, raw = self.post(
             self.ids("Direct!</s>"),

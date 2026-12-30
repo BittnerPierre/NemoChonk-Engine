@@ -96,10 +96,10 @@ Default via `./start.sh` on DGX Spark: **Track B prefill** (MXFP8 cuBLASLt dense
 
 | Concurrency | Aggregate | Per-stream | TTFT |
 |---|---:|---:|---:|
-| **`×1`** | **`73.4 tok/s`** | `73.4 tok/s` | `71 ms` |
-| **`×2`** | **`128.9 tok/s`** | `67.1 tok/s` | `183 ms` |
-| **`×3`** | **`159.9 tok/s`** | `57.3 tok/s` | `143 ms` |
-| **`×4`** | **`204.9 tok/s`** | `51.9 tok/s` | `350 ms` |
+| **`×1`** | **`76.4 tok/s`** | `76.4 tok/s` | `46 ms` |
+| **`×2`** | **`127.4 tok/s`** | `64.3 tok/s` | `204 ms` |
+| **`×4`** | **`204.8 tok/s`** | `52.1 tok/s` | `210 ms` |
+| **`×8`** | **`307.3 tok/s`** | `40.0 tok/s` | `229 ms` |
 
 **Prefill**:
 

@@ -15,7 +15,7 @@ All notable changes to **NemoChonk Nano for DGX & RTX Spark (`nemochonk-engine`)
   - Upgraded QMMA prefill MoE (`w2_qmma_ctg=1`, `w2_qmma_bn=128`, `w1_2x4=1`, `moe_w1_ind_a=1`, parallel `moe_pf_fast_glue=1`, `TRANS_SC` + all-bk-live `moe_pf_r10_fast=1`).
   - Upgraded GDP prefill (`gdp_tf32=1`, `gdp_scan_2vt=1`, `gdp_scan_pipe=1`, `gdp_inv3=1`, `gdp_trim_tri=1`), deferred mixer wide-residual writes (`wide_defer=1`), and sparse MQA / DSA (`NC_SMQA_H16_V2=2` default, `dsa_dense_fast=1`, `dsa_r9_fast=1`).
 - **Updated `sparkDash` live benchmarks (`ctx=524288`, `slots=8`, `T=1.0`, thinking on):**
-  - Decode agg median **`+17.40%`** (`×1: 73.4`, `×2: 128.9`, `×3: 159.9`, `×4: 204.9 tok/s`).
+  - Decode agg median **`+12.62%`** (`×1: 76.4`, `×2: 127.4`, `×4: 204.8`, `×8: 307.3 tok/s`).
   - Prefill throughput median **`+47.37%`** (`4k: 5,334.4`, `8k: 5,650.2`, `16k: 5,420.3`, `32k: 5,295.7`, `64k: 5,175.6`, `128k: 5,057.1`, `256k: 4,852.5 tok/s`).
 
 ### Fixed

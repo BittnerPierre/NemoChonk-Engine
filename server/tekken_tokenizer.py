@@ -487,7 +487,8 @@ class TekkenTokenizer:
 
     def split_reply(self, ids: list[int]) -> tuple[str | None, str, list[dict[str, Any]]]:
         """`split_reasoning_and_tools` on token ids: only the control tokens mark reasoning and calls, so a reply
-        that spells `[TOOL_CALLS]` in its text keeps it as text, and a call token inside reasoning stays reasoning."""
+        that spells `[TOOL_CALLS]` in its text keeps it as text, and a call token inside reasoning stays reasoning.
+        Without any call, the text after the call tokens is content."""
         think, end, calls, args, call_id = (
             self.special_id(t) for t in ("[THINK]", "[/THINK]", "[TOOL_CALLS]", "[ARGS]", "[CALL_ID]")
         )
@@ -521,8 +522,10 @@ class TekkenTokenizer:
         tool_calls: list[dict[str, Any]] = []
         if segs and not any(seg["has_args"] for seg in segs):
             # legacy JSON format: [TOOL_CALLS][{"name": ..., "arguments": ...}]
-            _, _, tool_calls = split_reasoning_and_tools("[TOOL_CALLS]" + text(segs[0]["name"]))
-            return reasoning, text(content_ids), tool_calls
+            for seg in segs:
+                _, _, tool_calls = split_reasoning_and_tools("[TOOL_CALLS]" + text(seg["name"]))
+                if tool_calls:
+                    break
         decoder = json.JSONDecoder()
         for ci, seg in enumerate(segs):
             name, args_str = text(seg["name"]), text(seg["args"])
@@ -539,6 +542,9 @@ class TekkenTokenizer:
                     "function": {"name": name, "arguments": args_out},
                 }
             )
+        if not tool_calls:  # the call tokens started no call: what follows them is part of the answer
+            content_ids += [t for seg in segs for t in seg["name"] + seg["id"] + seg["args"]
+                            if t not in (think, end, args, call_id)]
         return reasoning, text(content_ids), tool_calls
 
     def encode_text(self, text: str) -> list[int]:

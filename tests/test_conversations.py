@@ -229,6 +229,49 @@ class ConversationsTest(unittest.TestCase):
         self.assertEqual(choice["finish_reason"], "stop")
         self.assertEqual(self.streamed(self.post(out, messages=[USER], stream=True)[1])[0], text)
 
+    def assert_reply(self, out, want, **body):
+        """The reply to `out` is `want`, (content, call arguments, finish_reason), whole and streamed."""
+        for stream in (False, True):
+            with self.subTest(want=want, stream=stream, **body):
+                payload = self.post(out, messages=[USER], stream=stream, **body)[1]
+                if stream:
+                    content, _, args, finish = self.streamed(payload)
+                    calls = list(args.values())
+                    self.assertEqual(list(args), list(range(len(args))))
+                else:
+                    choice = json.loads(payload)["choices"][0]
+                    content, finish = choice["message"]["content"] or "", choice["finish_reason"]
+                    calls = [c["function"]["arguments"] for c in choice["message"].get("tool_calls") or []]
+                self.assertEqual((content, calls, finish), want)
+
+    def test_text_after_a_call_token_without_a_call_is_kept(self):
+        self.assert_reply(self.ids("Here is a story.[TOOL_CALLS] story}\nOnce there stood an orchard.</s>"),
+                          ("Here is a story. story}\nOnce there stood an orchard.", [], "stop"))
+        # cut off by max_tokens: a call without its [ARGS] can't be told from text
+        self.assert_reply(self.ids("Here is a story.[TOOL_CALLS] Once there"),
+                          ("Here is a story. Once there", [], "length"))
+
+    def test_several_call_tokens_without_a_call_lose_no_text(self):
+        for body in ({}, {"parallel_tool_calls": False}):
+            self.assert_reply(self.ids("one[TOOL_CALLS] two[TOOL_CALLS][TOOL_CALLS] three</s>"),
+                              ("one two three", [], "stop"), **body)
+            self.assert_reply(self.ids("one[TOOL_CALLS] two[THINK] three[/THINK] four</s>"),
+                              ("one two three four", [], "stop"), **body)
+            self.assert_reply(self.ids("one[TOOL_CALLS] two[THINK] three[TOOL_CALLS] four</s>"),
+                              ("one two three four", [], "stop"), **body)
+            self.assert_reply(self.ids('one[TOOL_CALLS][ARGS] two</s>'), ("one two", [], "stop"), **body)
+
+    def test_a_call_after_a_call_token_without_a_call_is_still_a_call(self):
+        legacy = '[TOOL_CALLS][{"name": "f", "arguments": {"a": 1}}]'
+        for body in ({}, {"parallel_tool_calls": False}):
+            for reply in ('[TOOL_CALLS][TOOL_CALLS]f[ARGS]{"a": 1}</s>', legacy + "</s>",
+                          "[TOOL_CALLS]" + legacy + "</s>", legacy + "[TOOL_CALLS]</s>"):
+                self.assert_reply(self.ids(reply), ("", ['{"a": 1}'], "tool_calls"), **body)
+
+    def test_stop_sequence_in_the_text_after_a_call_token(self):
+        for end in ("</s>", ""):
+            self.assert_reply(self.ids("one[TOOL_CALLS] two, three" + end), ("one two,", [], "stop"), stop=[" three"])
+
     def test_failed_stream_ends_with_an_error_event_and_done(self):
         for end in ("reset", "eof"):
             with self.subTest(end=end):

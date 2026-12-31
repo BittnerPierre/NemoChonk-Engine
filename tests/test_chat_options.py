@@ -657,9 +657,13 @@ class ChatOptionsTest(unittest.TestCase):
                     sock.makefile.return_value = io.BytesIO(reply.getvalue())
                     with HTTPResponse(sock) as response:
                         response.begin()
-                        self.assertEqual(response.status, 500)
-                        self.assertEqual(json.loads(response.read())["error"],
-                                         {"message": "no free KV pages", "type": "server_error"})
+                        if stream and tokens:
+                            self.assertEqual(response.status, 200)
+                            self.assertIn(b"no free KV pages", response.read())
+                        else:
+                            self.assertEqual(response.status, 500)
+                            self.assertEqual(json.loads(response.read())["error"],
+                                             {"message": "no free KV pages", "type": "server_error"})
 
 
 def data_url(fmt):

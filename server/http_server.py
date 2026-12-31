@@ -980,9 +980,9 @@ def make_handler(
 
         def do_POST(self) -> None:
             path = self.path.split("?", 1)[0]
-            if path.startswith("/v1/") and not self._check_auth():
+            if (path.startswith("/v1/") or path == "/tokenize") and not self._check_auth():
                 return
-            if path not in ("/v1/chat/completions", "/v1/completions", "/v1/messages"):
+            if path not in ("/v1/chat/completions", "/v1/completions", "/v1/messages", "/tokenize", "/v1/tokenize"):
                 # before the body is read: a caller probing an endpoint (POST /internal/persist with no body) gets
                 # 404, where the JSON check answered 400. The unread body would be the next request on this
                 # keep-alive connection, so it closes
@@ -1015,6 +1015,8 @@ def make_handler(
                 self._handle_chat(body)
             elif path == "/v1/messages":
                 self._handle_anthropic_messages(body)
+            elif path in ("/tokenize", "/v1/tokenize"):
+                self._handle_tokenize(body)
             else:
                 self._handle_completion(body)
 
@@ -2184,12 +2186,68 @@ def make_handler(
                     except OSError:
                         pass
 
-        def _handle_completion(self, body: dict[str, Any]) -> None:
+        def _handle_tokenize(self, body: dict[str, Any]) -> None:
             try:
-                prompt = body.get("prompt", "")
-                if not isinstance(prompt, str):
-                    self._send_json(400, {"error": "prompt must be a string"})
+                add_special = body.get("add_special_tokens", True)
+                if not isinstance(add_special, bool):
+                    self._send_json(400, {"error": "add_special_tokens must be a boolean"})
                     return
+                if "messages" in body and body["messages"] is not None:
+                    msgs = body["messages"]
+                    if not isinstance(msgs, list) or not msgs:
+                        self._send_json(400, {"error": "messages must be a non-empty list"})
+                        return
+                    ids, _ = tokenizer.encode_chat(msgs)
+                else:
+                    text = body.get("prompt") if "prompt" in body else body.get("text")
+                    if not isinstance(text, str):
+                        self._send_json(400, {"error": "prompt (or text) must be a string"})
+                        return
+                    ids = tokenizer.encode_text(text)
+                    if add_special:
+                        ids = [tokenizer.bos_id] + ids
+                try:
+                    max_seq = int(client.health().get("max_seq_len", 1048576))
+                except Exception:
+                    max_seq = 1048576
+                self._send_json(
+                    200,
+                    {
+                        "tokens": ids,
+                        "count": len(ids),
+                        "max_model_len": max_seq,
+                    },
+                )
+            except Exception as exc:
+                self._send_json(500, {"error": str(exc)})
+
+        def _handle_completion(self, body: dict[str, Any]) -> None:
+            sse_open = False
+            try:
+                raw_prompt = body.get("prompt", "")
+                if isinstance(raw_prompt, list) and len(raw_prompt) == 1 and isinstance(raw_prompt[0], (str, list)):
+                    raw_prompt = raw_prompt[0]
+                raw_add_special = body.get("add_special_tokens")
+                if raw_add_special is not None and not isinstance(raw_add_special, bool):
+                    self._send_json(400, {"error": "add_special_tokens must be a boolean"})
+                    return
+                if isinstance(raw_prompt, str):
+                    add_special = True if raw_add_special is None else raw_add_special
+                    encoded = tokenizer.encode_text(raw_prompt)
+                    prompt_ids = ([tokenizer.bos_id] + encoded) if add_special else encoded
+                elif isinstance(raw_prompt, list) and all(type(t) is int and t >= 0 for t in raw_prompt):
+                    prompt_ids = list(raw_prompt)
+                    if raw_add_special is True and (not prompt_ids or prompt_ids[0] != tokenizer.bos_id):
+                        prompt_ids = [tokenizer.bos_id] + prompt_ids
+                else:
+                    self._send_json(400, {"error": "prompt must be a string or a list of non-negative token IDs"})
+                    return
+
+                if not prompt_ids:
+                    self._send_json(400, {"error": "prompt produced 0 tokens"})
+                    return
+
+                stream = bool(body.get("stream", False))
                 raw_max = body.get("max_tokens")
                 if raw_max is not None:
                     try:
@@ -2209,7 +2267,6 @@ def make_handler(
                         return
                 else:
                     max_toks = self._resolve_default_output_limit(256)
-                prompt_ids = [tokenizer.bos_id] + tokenizer.encode_text(prompt)
                 try:
                     max_seq = int(client.health()["max_seq_len"])
                 except Exception:
@@ -2227,6 +2284,10 @@ def make_handler(
                         },
                     )
                     return
+
+                stop_seqs = _normalize_stop_sequences(body.get("stop"))
+                ignore_eos = bool(body.get("ignore_eos", False))
+                stop_ids = [] if ignore_eos else [tokenizer.eos_id]
                 req = {
                     "prompt_ids": prompt_ids,
                     "temperature": _num(body, "temperature", 1.0),
@@ -2234,10 +2295,138 @@ def make_handler(
                     "min_p": _num(body, "min_p", 0.005),
                     "max_tokens": max_toks,
                     "seed": _seed(body),
-                    "stop_ids": [tokenizer.eos_id],
+                    "stop_ids": stop_ids,
                 }
+                cmpl_id = f"cmpl-{uuid.uuid4().hex[:16]}"
+                created = int(time.time())
+
+                if stream:
+                    def _ensure_sse() -> None:
+                        nonlocal sse_open
+                        if sse_open:
+                            return
+                        self.send_response(200)
+                        self._cors_headers()
+                        self.send_header("Content-Type", "text/event-stream")
+                        self.send_header("Cache-Control", "no-cache")
+                        self.send_header("Connection", "close")
+                        self.end_headers()
+                        sse_open = True
+
+                    def _write_sse(payload_bytes: bytes) -> bool:
+                        _ensure_sse()
+                        try:
+                            self.wfile.write(payload_bytes)
+                            self.wfile.flush()
+                            return True
+                        except OSError:
+                            return False
+
+                    def _emit_chunk(text_piece: str, reason: str | None = None, usage: dict[str, Any] | None = None) -> bool:
+                        chunk: dict[str, Any] = {
+                            "id": cmpl_id,
+                            "object": "text_completion",
+                            "created": created,
+                            "model": model_name,
+                            "choices": [{"index": 0, "text": text_piece, "finish_reason": reason}],
+                        }
+                        if usage is not None:
+                            chunk["usage"] = usage
+                        return _write_sse(f"data: {json.dumps(chunk)}\n\n".encode("utf-8"))
+
+                    utf8_pending: list[int] = []
+                    pending_stop_buf = ""
+                    max_stop_len = max((len(s) for s in stop_seqs), default=0)
+                    stopped_by_seq = False
+                    saw_eos = False
+                    gen_toks = 0
+                    stats: dict[str, Any] = {}
+                    stream_closed = False
+
+                    for ev in client.stream_tokens(req, keepalive_s=5.0):
+                        if ev.get("keepalive"):
+                            if not _write_sse(b": keepalive\n\n"):
+                                stream_closed = True
+                                break
+                            continue
+                        if "error" in ev:
+                            if not sse_open:
+                                self._send_json(500, {"error": {"message": str(ev["error"]), "type": "server_error"}})
+                                return
+                            raise EngineError(str(ev["error"]))
+                        if "token" in ev:
+                            tok = int(ev["token"])
+                            if tok in stop_ids:
+                                saw_eos = True
+                                continue
+                            gen_toks += 1
+                            if utf8_pending:
+                                utf8_pending.append(tok)
+                                piece = tokenizer.decode_ids(utf8_pending, skip_special=True)
+                                if "\ufffd" in piece and len(utf8_pending) < 4:
+                                    continue
+                                utf8_pending.clear()
+                            else:
+                                piece = tokenizer.decode_ids([tok], skip_special=True)
+                                if "\ufffd" in piece:
+                                    utf8_pending.append(tok)
+                                    continue
+                            if not piece:
+                                continue
+                            if stop_seqs:
+                                pending_stop_buf += piece
+                                truncated, matched = _find_stop_sequence(pending_stop_buf, stop_seqs)
+                                if matched is not None:
+                                    if truncated and not _emit_chunk(truncated):
+                                        stream_closed = True
+                                    pending_stop_buf = ""
+                                    stopped_by_seq = True
+                                    break
+                                if len(pending_stop_buf) >= max_stop_len:
+                                    flush_len = len(pending_stop_buf) - (max_stop_len - 1)
+                                    if not _emit_chunk(pending_stop_buf[:flush_len]):
+                                        stream_closed = True
+                                        break
+                                    pending_stop_buf = pending_stop_buf[flush_len:]
+                            else:
+                                if not _emit_chunk(piece):
+                                    stream_closed = True
+                                    break
+                        elif ev.get("done"):
+                            stats = ev
+                            break
+
+                    if not stream_closed:
+                        if utf8_pending:
+                            leftover = tokenizer.decode_ids(utf8_pending, skip_special=True)
+                            utf8_pending.clear()
+                            if leftover:
+                                if stop_seqs:
+                                    pending_stop_buf += leftover
+                                else:
+                                    _emit_chunk(leftover)
+                        if pending_stop_buf:
+                            truncated, matched = _find_stop_sequence(pending_stop_buf, stop_seqs)
+                            if matched is not None:
+                                stopped_by_seq = True
+                            if truncated:
+                                _emit_chunk(truncated)
+                        p_toks = stats.get("prompt_tokens", len(prompt_ids))
+                        c_toks = stats.get("cached_tokens", 0)
+                        g_toks = stats.get("generated_tokens", gen_toks)
+                        reason = "stop" if (stopped_by_seq or saw_eos) else "length"
+                        usage = {
+                            "prompt_tokens": p_toks,
+                            "completion_tokens": g_toks,
+                            "total_tokens": p_toks + g_toks,
+                            "prompt_tokens_details": {"cached_tokens": c_toks},
+                        }
+                        _emit_chunk("", reason=reason, usage=usage)
+                        _write_sse(b"data: [DONE]\n\n")
+                    return
+
                 gen_ids: list[int] = []
-                stats: dict[str, Any] = {}
+                stats = {}
                 last_token: int | None = None
                 for ev in client.stream_tokens(req):
                     if "error" in ev:
@@ -2245,35 +2434,48 @@ def make_handler(
                         return
                     if "token" in ev:
                         last_token = int(ev["token"])
-                        if last_token != tokenizer.eos_id:
+                        if last_token not in stop_ids:
                             gen_ids.append(last_token)
                     elif ev.get("done"):
                         stats = ev
                 text = tokenizer.decode_ids(gen_ids, skip_special=True)
+                stopped_by_seq = False
+                if stop_seqs and text:
+                    text, matched = _find_stop_sequence(text, stop_seqs)
+                    stopped_by_seq = matched is not None
                 p_toks = stats.get("prompt_tokens", len(prompt_ids))
+                c_toks = stats.get("cached_tokens", 0)
                 g_toks = stats.get("generated_tokens", len(gen_ids))
                 reason = (
                     "length"
-                    if g_toks >= max_toks and last_token != 2 and last_token not in req["stop_ids"]
+                    if not stopped_by_seq and g_toks >= max_toks and last_token not in stop_ids
                     else "stop"
                 )
                 self._send_json(
                     200,
                     {
-                        "id": f"cmpl-{uuid.uuid4().hex[:16]}",
+                        "id": cmpl_id,
                         "object": "text_completion",
-                        "created": int(time.time()),
+                        "created": created,
                         "model": model_name,
                         "choices": [{"index": 0, "text": text, "finish_reason": reason}],
                         "usage": {
                             "prompt_tokens": p_toks,
                             "completion_tokens": g_toks,
                             "total_tokens": p_toks + g_toks,
+                            "prompt_tokens_details": {"cached_tokens": c_toks},
                         },
                     },
                 )
             except Exception as exc:
-                self._send_json(500, {"error": str(exc)})
+                if not sse_open:
+                    self._send_json(500, {"error": str(exc)})
+                else:
+                    try:
+                        self.wfile.write(f"data: {json.dumps({'error': {'message': str(exc)}})}\n\ndata: [DONE]\n\n".encode("utf-8"))
+                        self.wfile.flush()
+                    except OSError:
+                        pass
 
     return Handler
 

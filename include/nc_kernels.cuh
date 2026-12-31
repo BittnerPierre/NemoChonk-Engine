@@ -1698,4 +1698,13 @@ void launch_dist_pv_k3_verify(
     int sw_stride = 3,
     float* out_sw_rb = nullptr);
 
+void launch_prompt_nll(
+    const float* logits,
+    int vocab,
+    int rows,
+    const int32_t* target,
+    float* nll,
+    int32_t* top,
+    cudaStream_t stream);
+
 } // namespace nc

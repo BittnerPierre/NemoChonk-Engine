@@ -12,7 +12,10 @@
 #include <cstring>
 #include <fcntl.h>
 #include <fstream>
+#include <future>
+#include <iomanip>
 #include <iostream>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <sstream>
@@ -511,6 +514,62 @@ void run_unix_socket_server(nc::NemoChonkEngine& engine, const std::string& sock
                        << ",\"decode_gpu_us_total\":" << m.decode_gpu_us_total
                        << ",\"decode_step_us_total\":" << m.decode_step_us_total
                        << "}\n";
+                    send_all(cli, os.str());
+                    close(cli);
+                    return;
+                }
+
+                if (req.find("\"score\"") != std::string::npos && extract_json_num(req, "score", 0) != 0) {
+                    const std::vector<int> pids = extract_json_int_array(req, "prompt_ids");
+                    const int n = static_cast<int>(pids.size());
+                    const int vocab = engine.vocab_size();
+                    const int max_seq = engine.max_seq_len();
+                    if (n < 2 || n >= max_seq) {
+                        send_all(cli, "{\"ok\":false,\"error\":\"prompt_ids must hold 2 to max_seq_len-1 tokens\"}\n");
+                        close(cli);
+                        return;
+                    }
+                    for (int id : pids) {
+                        if (id < 0 || id >= vocab) {
+                            send_all(cli, "{\"ok\":false,\"error\":\"token id out of vocabulary range\"}\n");
+                            close(cli);
+                            return;
+                        }
+                    }
+                    auto sink = std::make_shared<nc::PromptScoreSink>();
+                    sink->nll.assign(static_cast<size_t>(n - 1), std::numeric_limits<float>::quiet_NaN());
+                    sink->top.assign(static_cast<size_t>(n - 1), -1);
+                    auto done = std::make_shared<std::promise<nc::GenerationStats>>();
+                    auto got  = done->get_future();
+                    nc::ConcurrentRequest sreq;
+                    sreq.score_sink = sink;
+                    sreq.prompt_ids = pids;
+                    sreq.params.max_tokens = 1;
+                    sreq.params.temperature = 0.0f;
+                    sreq.params.greedy = true;
+                    sreq.on_token = [](int) { return true; };
+                    sreq.on_done  = [done](const nc::GenerationStats& st) { done->set_value(st); };
+                    engine.enqueue_request(std::move(sreq));
+                    const nc::GenerationStats st = got.get();
+                    if (st.error) {
+                        send_all(cli, "{\"ok\":false,\"error\":\"" + std::string(st.error) + "\"}\n");
+                        close(cli);
+                        return;
+                    }
+                    std::ostringstream os;
+                    os << std::setprecision(9) << "{\"ok\":true,\"prompt_tokens\":" << n
+                       << ",\"cached_tokens\":" << st.cached_tokens
+                       << ",\"prefill_ms\":" << st.prefill_ms << ",\"nll\":[";
+                    for (size_t i = 0; i < sink->nll.size(); ++i) {
+                        if (i) os << ',';
+                        os << sink->nll[i];
+                    }
+                    os << "],\"top\":[";
+                    for (size_t i = 0; i < sink->top.size(); ++i) {
+                        if (i) os << ',';
+                        os << sink->top[i];
+                    }
+                    os << "]}\n";
                     send_all(cli, os.str());
                     close(cli);
                     return;

@@ -90,6 +90,11 @@ struct SpecLane {
     int start_pos = 0; // slot starting position (cur_pos for trunk, mtp_pos for MTP)
 };
 
+struct PromptScoreSink {
+    std::vector<float>   nll;
+    std::vector<int32_t> top;
+};
+
 struct ConcurrentRequest {
     ToolHeader tool_header;
     ThinkBudget think_budget;
@@ -101,6 +106,7 @@ struct ConcurrentRequest {
     std::function<bool(int)> on_token;
     std::function<void(const GenerationStats&)> on_done;
     int cache_before_suffix = 0;  // Transient assistant prefix, still part of prompt_ids.
+    std::shared_ptr<PromptScoreSink> score_sink; // Optional prompt NLL scoring sink for echo/prompt_logprobs.
 };
 
 class NemoChonkEngine {
@@ -131,6 +137,8 @@ public:
     int tp_rank() const { return tp_.rank(); }
     bool tp_active() const { return tp_.active(); }
     int max_slots() const { return static_cast<int>(slots_.size()); }
+    int vocab_size() const { return weights_.cfg.vocab_size; }
+    int max_seq_len() const { return weights_.rt.max_seq_len; }
     int active_sessions() const { return active_sessions_.load(std::memory_order_relaxed); }
     EngineMetricsSnapshot metrics_snapshot() const;
 
@@ -404,6 +412,7 @@ private:
         bool use_draft,
         int src_buf_id,
         int row_offset = 0);
+    void score_prompt_rows(ConcurrentRequest& req, int pos, int row0, int n);
 
     // Distributed sharded greedy argmax: computes exact global argmax across TP ranks using only
     // 8*T bytes/worker inline RDMA (32,000x less traffic than gathering [T, 65536] FP32 logits!).

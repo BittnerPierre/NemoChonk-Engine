@@ -49,6 +49,15 @@ class _FakeEngine:
         for ev in self.events:
             yield ev
 
+    def score(self, prompt_ids):
+        self.requests.append({"score": 1, "prompt_ids": list(prompt_ids)})
+        return {
+            "ok": True,
+            "prompt_tokens": len(prompt_ids),
+            "nll": [0.5 * (i + 1) for i in range(len(prompt_ids) - 1)],
+            "top": list(prompt_ids[1:]),
+        }
+
 
 def _post(handler_cls, path: str, body: dict, headers: dict | None = None):
     raw = json.dumps(body).encode("utf-8")
@@ -162,6 +171,33 @@ class TokenizeAndCompletionsTest(unittest.TestCase):
             self.assertEqual(status_ok, 200)
             status_bad, _ = _post(cls, "/v1/completions", {"prompt": [-1]}, headers={"Authorization": "Bearer secret"})
             self.assertEqual(status_bad, 400)
+
+    def test_completions_echo_and_prompt_logprobs(self):
+        cls, eng, _ = self._make()
+        pids = [1, 100 + ord("h"), 100 + ord("i")]
+        status, raw = _post(
+            cls,
+            "/v1/completions",
+            {"prompt": pids, "max_tokens": 0, "echo": True, "logprobs": 1},
+        )
+        self.assertEqual(status, 200)
+        data = json.loads(raw)
+        lp = data["choices"][0]["logprobs"]
+        self.assertEqual(lp["token_logprobs"], [None, -0.5, -1.0])
+        self.assertEqual(len(lp["tokens"]), 3)
+        self.assertEqual(data["usage"]["prompt_tokens"], 3)
+
+        status2, raw2 = _post(
+            cls,
+            "/v1/completions",
+            {"prompt": pids, "max_tokens": 0, "prompt_logprobs": 1},
+        )
+        self.assertEqual(status2, 200)
+        plp = json.loads(raw2)["choices"][0]["prompt_logprobs"]
+        self.assertIsNone(plp[0])
+        self.assertAlmostEqual(plp[1][str(pids[1])]["logprob"], -0.5)
+        self.assertAlmostEqual(plp[2][str(pids[2])]["logprob"], -1.0)
+        self.assertEqual(len(eng.requests), 2)
 
 
 if __name__ == "__main__":

@@ -597,6 +597,30 @@ class EngineClient:
             data = s.recv(8192).decode("utf-8")
             return json.loads(data.strip())
 
+    def score(self, prompt_ids: list[int]) -> dict[str, Any]:
+        """Request per-token prompt NLL from the engine's score command."""
+        ipc_timeout = max(600.0, float(os.environ.get("NC_IPC_TIMEOUT", "600")))
+        cmd = {"score": 1, "prompt_ids": prompt_ids}
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+            s.settimeout(ipc_timeout)
+            s.connect(self.sock_path)
+            s.sendall((json.dumps(cmd) + "\n").encode("utf-8"))
+            chunks: list[bytes] = []
+            while True:
+                chunk = s.recv(65536)
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                if b"\n" in chunk:
+                    break
+        raw = b"".join(chunks).split(b"\n", 1)[0].decode("utf-8").strip()
+        if not raw:
+            raise EngineError("the engine closed the score request before it finished")
+        reply = json.loads(raw)
+        if not reply.get("ok"):
+            raise EngineError(str(reply.get("error") or "score request failed"))
+        return reply
+
     def stream_tokens(self, payload: dict[str, Any], keepalive_s: float = 0.0) -> Iterator[dict[str, Any]]:
         ipc_timeout = float(os.environ.get("NC_IPC_TIMEOUT", "600"))
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
@@ -2235,24 +2259,31 @@ def make_handler(
                     self._send_json(400, {"error": "prompt produced 0 tokens"})
                     return
 
+                echo = bool(body.get("echo", False))
+                want_logprobs = body.get("logprobs") is not None and body.get("logprobs") is not False
+                want_prompt_logprobs = body.get("prompt_logprobs") is not None and body.get("prompt_logprobs") is not False
+                want_score = (echo and want_logprobs) or want_prompt_logprobs
                 stream = bool(body.get("stream", False))
                 raw_max = body.get("max_tokens")
                 if raw_max is not None:
-                    try:
-                        max_toks = _output_tokens(raw_max)
-                    except ValueError as exc:
-                        self._send_json(
-                            400,
-                            {
-                                "error": {
-                                    "message": f"Invalid max_tokens: {exc}",
-                                    "type": "invalid_request_error",
-                                    "param": "max_tokens",
-                                    "code": "invalid_value",
-                                }
-                            },
-                        )
-                        return
+                    if want_score and type(raw_max) is int and raw_max == 0:
+                        max_toks = 0
+                    else:
+                        try:
+                            max_toks = _output_tokens(raw_max)
+                        except ValueError as exc:
+                            self._send_json(
+                                400,
+                                {
+                                    "error": {
+                                        "message": f"Invalid max_tokens: {exc}",
+                                        "type": "invalid_request_error",
+                                        "param": "max_tokens",
+                                        "code": "invalid_value",
+                                    }
+                                },
+                            )
+                            return
                 else:
                     max_toks = self._resolve_default_output_limit(256)
                 try:
@@ -2276,6 +2307,73 @@ def make_handler(
                 stop_seqs = _normalize_stop_sequences(body.get("stop"))
                 ignore_eos = bool(body.get("ignore_eos", False))
                 stop_ids = [] if ignore_eos else [tokenizer.eos_id]
+
+                if want_score:
+                    if len(prompt_ids) < 2:
+                        self._send_json(
+                            400,
+                            {
+                                "error": {
+                                    "message": "Prompt logprobs require at least 2 prompt tokens.",
+                                    "type": "invalid_request_error",
+                                    "param": "prompt",
+                                    "code": "invalid_value",
+                                }
+                            },
+                        )
+                        return
+                    score_reply = client.score(prompt_ids)
+                    nlls = score_reply.get("nll") or []
+                    tok_strs: list[str] = []
+                    offsets: list[int] = []
+                    cur_off = 0
+                    for tid in prompt_ids:
+                        s = tokenizer.decode_ids([tid], skip_special=False)
+                        tok_strs.append(s)
+                        offsets.append(cur_off)
+                        cur_off += len(s)
+                    token_logprobs: list[float | None] = [None] + [-float(x) for x in nlls]
+                    prompt_lp_list: list[dict[str, Any] | None] = [None]
+                    for idx_p, nll_v in enumerate(nlls, start=1):
+                        tid = prompt_ids[idx_p]
+                        prompt_lp_list.append({
+                            str(tid): {
+                                "logprob": -float(nll_v),
+                                "decoded_token": tok_strs[idx_p],
+                            }
+                        })
+                    choice: dict[str, Any] = {
+                        "index": 0,
+                        "text": "".join(tok_strs) if echo else "",
+                        "finish_reason": "length" if max_toks == 0 else "stop",
+                    }
+                    if echo and want_logprobs:
+                        choice["logprobs"] = {
+                            "tokens": tok_strs,
+                            "token_logprobs": token_logprobs,
+                            "text_offset": offsets,
+                        }
+                    if want_prompt_logprobs:
+                        choice["prompt_logprobs"] = prompt_lp_list
+                    p_toks = int(score_reply.get("prompt_tokens", len(prompt_ids)))
+                    self._send_json(
+                        200,
+                        {
+                            "id": f"cmpl-{uuid.uuid4().hex[:16]}",
+                            "object": "text_completion",
+                            "created": int(time.time()),
+                            "model": model_name,
+                            "choices": [choice],
+                            "usage": {
+                                "prompt_tokens": p_toks,
+                                "completion_tokens": 0,
+                                "total_tokens": p_toks,
+                                "prompt_tokens_details": {"cached_tokens": 0},
+                            },
+                        },
+                    )
+                    return
+
                 req = {
                     "prompt_ids": prompt_ids,
                     "temperature": _num(body, "temperature", 1.0),

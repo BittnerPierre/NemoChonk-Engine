@@ -4,6 +4,7 @@
 #include "nc_shm_ring.h"
 #include "nc_weights.h"
 
+#include <sys/stat.h>
 #include <atomic>
 #include <cerrno>
 #include <csignal>
@@ -415,6 +416,18 @@ private:
     std::vector<int> dirty_fds_;
 };
 
+// A root engine container (spark-attic) must leave its socket and image ring usable by the web server's
+// user: both get the owner of the socket's folder. Modes are unchanged.
+void give_to_folder_owner(const char* path, const std::string& sock_path) {
+    if (geteuid() != 0) return;
+    const size_t cut = sock_path.rfind('/');
+    const std::string dir = (cut == std::string::npos) ? "." : (cut == 0 ? "/" : sock_path.substr(0, cut));
+    struct stat st{};
+    if (stat(dir.c_str(), &st) != 0 || chown(path, st.st_uid, st.st_gid) != 0) {
+        std::fprintf(stderr, "[engine] chown %s: %s\n", path, std::strerror(errno));
+    }
+}
+
 void run_unix_socket_server(nc::NemoChonkEngine& engine, const std::string& sock_path) {
     std::signal(SIGPIPE, SIG_IGN);
     unlink(sock_path.c_str());
@@ -431,6 +444,7 @@ void run_unix_socket_server(nc::NemoChonkEngine& engine, const std::string& sock
         close(srv);
         std::exit(EXIT_FAILURE);
     }
+    give_to_folder_owner(addr.sun_path, sock_path);
     if (listen(srv, 256) != 0) {
         std::perror("listen");
         close(srv);
@@ -439,6 +453,7 @@ void run_unix_socket_server(nc::NemoChonkEngine& engine, const std::string& sock
     char shm_name[128] = {};
     nc_shm_ring_name_from_sock(sock_path.c_str(), shm_name, sizeof(shm_name));
     nc_shm_ring_t* shm_ring = nc_shm_ring_create(shm_name);
+    if (shm_ring) give_to_folder_owner((std::string("/dev/shm") + shm_name).c_str(), sock_path);
     std::printf("[daemon] Listening on Unix socket: %s (max_slots=%d concurrent sessions, shm_ring=%s)\n",
                 sock_path.c_str(), engine.max_slots(), shm_ring ? shm_name : "disabled");
     std::fflush(stdout);

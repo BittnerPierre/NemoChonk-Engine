@@ -1131,8 +1131,15 @@ def make_handler(
             shm_slots: list[int] = []
             shm_gens: list[int] = []
             try:
-                prompt_ids, images = tokenizer.encode_chat(messages, reasoning_effort=effort, tools=tools,
-                                                           continue_final=continue_final)
+                rf_schema = _extract_response_format_schema(body)
+                encode_kwargs: dict[str, Any] = {
+                    "reasoning_effort": effort,
+                    "tools": tools,
+                    "continue_final": continue_final,
+                }
+                if rf_schema is not None:
+                    encode_kwargs["response_format"] = body.get("response_format")
+                prompt_ids, images = tokenizer.encode_chat(messages, **encode_kwargs)
                 if suffix:
                     prompt_ids = list(prompt_ids) + suffix
                 img_descs: list[dict[str, Any]] = []
@@ -1198,7 +1205,6 @@ def make_handler(
                 if forced:
                     req["tool_header_ids"] = forced.wire_ids()
                     req["stop_ids"].append(forced.start_id)
-                rf_schema = _extract_response_format_schema(body)
                 if rf_schema is not None:
                     req["json_schema"] = rf_schema
                 # tool_choice "none": the tools stay in the prompt, since Tekken puts them right after the system
@@ -1647,7 +1653,11 @@ def make_handler(
             shm_slots: list[int] = []
             shm_gens: list[int] = []
             try:
-                prompt_ids, images = tokenizer.encode_chat(messages, reasoning_effort=effort, tools=tools)
+                rf_schema = _extract_response_format_schema(body)
+                encode_kwargs_anth: dict[str, Any] = {"reasoning_effort": effort, "tools": tools}
+                if rf_schema is not None:
+                    encode_kwargs_anth["response_format"] = body.get("response_format")
+                prompt_ids, images = tokenizer.encode_chat(messages, **encode_kwargs_anth)
                 if suffix:
                     prompt_ids = list(prompt_ids) + suffix
                 img_descs: list[dict[str, Any]] = []
@@ -1705,7 +1715,6 @@ def make_handler(
                 if forced:
                     req["tool_header_ids"] = forced.wire_ids()
                     req["stop_ids"].append(forced.start_id)
-                rf_schema = _extract_response_format_schema(body)
                 if rf_schema is not None:
                     req["json_schema"] = rf_schema
                 call_tok = tokenizer.special_id("[TOOL_CALLS]")

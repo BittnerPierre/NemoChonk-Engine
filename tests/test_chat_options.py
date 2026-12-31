@@ -335,10 +335,12 @@ class ChatOptionsTest(unittest.TestCase):
             self.assert_rejected("response_format", fmt)
 
     def test_json_object_and_json_schema_forwarded(self):
-        status, _, _ = self.post(['{"a":1}', EOS], response_format={"type": "json_object"})
+        rf_obj = {"type": "json_object"}
+        status, _, _ = self.post(['{"a":1}', EOS], response_format=rf_obj)
         self.assertEqual(status, 200)
         req = self.engine.stream_tokens.call_args.args[0]
         self.assertEqual(req["json_schema"], '{"type":"object"}')
+        self.assertEqual(self.tokenizer.encode_chat.call_args.kwargs.get("response_format"), rf_obj)
 
         schema = {"name": "result", "strict": True, "schema": {
             "type": "object",
@@ -346,10 +348,132 @@ class ChatOptionsTest(unittest.TestCase):
             "required": ["answer"],
             "additionalProperties": False,
         }}
-        status, _, _ = self.post(['{"answer":42}', EOS], response_format={"type": "json_schema", "json_schema": schema})
+        rf_schema = {"type": "json_schema", "json_schema": schema}
+        status, _, _ = self.post(['{"answer":42}', EOS], response_format=rf_schema)
         self.assertEqual(status, 200)
         req = self.engine.stream_tokens.call_args.args[0]
         self.assertEqual(json.loads(req["json_schema"]), schema["schema"])
+        self.assertEqual(self.tokenizer.encode_chat.call_args.kwargs.get("response_format"), rf_schema)
+
+    def test_structured_output_with_thinking_split_whole_and_stream(self):
+        schema = {"name": "result", "strict": True, "schema": {
+            "type": "object",
+            "properties": {"answer": {"type": "integer"}},
+            "required": ["answer"],
+            "additionalProperties": False,
+        }}
+        rf = {"type": "json_schema", "json_schema": schema}
+        pieces = (THINK, "check", END_THINK, "\n", '{"answer":42}', EOS)
+        for stream in (False, True):
+            with self.subTest(stream=stream):
+                status, _, payload = self.post(pieces, stream=stream, response_format=rf)
+                self.assertEqual(status, 200)
+                if stream:
+                    chunks = [json.loads(line[6:]) for line in payload.splitlines()
+                              if line.startswith(b"data: {")]
+                    deltas = [c["choices"][0]["delta"] for c in chunks]
+                    self.assertEqual("".join(d.get("reasoning", "") for d in deltas), "check")
+                    self.assertEqual(json.loads("".join(d.get("content", "") for d in deltas)), {"answer": 42})
+                    self.assertEqual(chunks[-1]["choices"][0]["finish_reason"], "stop")
+                    self.assertEqual(chunks[-1]["usage"]["completion_tokens_details"]["reasoning_tokens"], 1)
+                else:
+                    reply = json.loads(payload)
+                    msg = reply["choices"][0]["message"]
+                    self.assertEqual(msg["reasoning"], "check")
+                    self.assertEqual(json.loads(msg["content"]), {"answer": 42})
+                    self.assertEqual(reply["choices"][0]["finish_reason"], "stop")
+                    self.assertEqual(reply["usage"]["completion_tokens_details"]["reasoning_tokens"], 1)
+
+    def test_tekken_tokenizer_forwards_response_format_to_mistral_common(self):
+        import types
+
+        captured: list[dict] = []
+
+        class _StubMsg:
+            def __init__(self, **kw):
+                self.kw = kw
+
+        class _StubChatReq:
+            def __init__(self, **kw):
+                captured.append(kw)
+                self.kw = kw
+
+        class _StubMod(types.ModuleType):
+            pass
+
+        mc = _StubMod("mistral_common")
+        mc_proto = _StubMod("mistral_common.protocol")
+        mc_inst = _StubMod("mistral_common.protocol.instruct")
+        mc_chunk = _StubMod("mistral_common.protocol.instruct.chunk")
+        mc_chunk.ThinkChunk = _StubMsg
+        mc_msgs = _StubMod("mistral_common.protocol.instruct.messages")
+        for cls_name in ("AssistantMessage", "ImageChunk", "SystemMessage", "TextChunk", "ToolMessage", "UserMessage"):
+            setattr(mc_msgs, cls_name, _StubMsg)
+        mc_req = _StubMod("mistral_common.protocol.instruct.request")
+        mc_req.ChatCompletionRequest = _StubChatReq
+        mc_tc = _StubMod("mistral_common.protocol.instruct.tool_calls")
+        mc_tc.FunctionCall = _StubMsg
+        mc_tc.ToolCall = _StubMsg
+
+        stubs = {
+            "mistral_common": mc,
+            "mistral_common.protocol": mc_proto,
+            "mistral_common.protocol.instruct": mc_inst,
+            "mistral_common.protocol.instruct.chunk": mc_chunk,
+            "mistral_common.protocol.instruct.messages": mc_msgs,
+            "mistral_common.protocol.instruct.request": mc_req,
+            "mistral_common.protocol.instruct.tool_calls": mc_tc,
+        }
+
+        tok = TekkenTokenizer.__new__(TekkenTokenizer)
+        tok._mc_tok = Mock()
+        tok._mc_tok.encode_chat_completion.return_value = types.SimpleNamespace(tokens=[1, 2, 3], images=[])
+        msgs = [{"role": "user", "content": "hi"}]
+        schema = {"type": "object", "properties": {"a": {"type": "integer"}}, "required": ["a"]}
+
+        with patch.dict(sys.modules, stubs):
+            # json_schema: normalized fields forwarded alongside reasoning_effort (unknown fields & strict=None stripped)
+            ids, _ = tok.encode_chat(
+                msgs,
+                reasoning_effort="high",
+                response_format={
+                    "type": "json_schema",
+                    "extra_top": 1,
+                    "json_schema": {"schema": schema, "strict": None, "description": "desc", "extra_nested": 2},
+                },
+            )
+            self.assertEqual(ids, [1, 2, 3])
+            self.assertEqual(captured[-1]["reasoning_effort"], "high")
+            self.assertEqual(
+                captured[-1]["response_format"],
+                {"type": "json_schema", "json_schema": {"name": "response", "schema": schema, "description": "desc"}},
+            )
+
+            # json_object forwarded
+            tok.encode_chat(msgs, reasoning_effort="low", response_format={"type": "json_object", "extra": 9})
+            self.assertEqual(captured[-1]["reasoning_effort"], "low")
+            self.assertEqual(captured[-1]["response_format"], {"type": "json_object"})
+
+            # text / omitted does not pass response_format
+            tok.encode_chat(msgs, reasoning_effort="high", response_format={"type": "text"})
+            self.assertNotIn("response_format", captured[-1])
+            self.assertEqual(captured[-1]["reasoning_effort"], "high")
+
+            # Fallback: if mistral_common rejects response_format, retry keeps reasoning_effort
+            def _reject_rf(req):
+                if "response_format" in req.kw:
+                    raise ValueError("unsupported schema")
+                return types.SimpleNamespace(tokens=[9, 8], images=[])
+
+            tok._mc_tok.encode_chat_completion.side_effect = _reject_rf
+            ids, _ = tok.encode_chat(
+                msgs,
+                reasoning_effort="high",
+                response_format={"type": "json_schema", "json_schema": {"name": "x", "schema": schema, "strict": True}},
+            )
+            self.assertEqual(ids, [9, 8])
+            self.assertNotIn("response_format", captured[-1])
+            self.assertEqual(captured[-1]["reasoning_effort"], "high")
 
     def test_default_and_plain_text(self):
         for options in ({}, {"tool_choice": None, "response_format": None},
@@ -358,6 +482,7 @@ class ChatOptionsTest(unittest.TestCase):
                 status, _, payload = self.post(**options)
                 self.assertEqual(status, 200)
                 self.assertEqual(json.loads(payload)["choices"][0]["message"]["content"], "ok")
+                self.assertNotIn("response_format", self.tokenizer.encode_chat.call_args.kwargs)
 
     def test_auto_still_streams_tool_calls(self):
         pieces = (START, "lookup", ARGS, '{"id":', "42}", EOS)

@@ -21,6 +21,7 @@ All notable changes to **NemoChonk Nano for DGX & RTX Spark (`nemochonk-engine`)
 ### Fixed
 - Fixed `s_inv_z` normalization race across all 4 draft finalize kernels, `draft_temp_scale` bypass sites, Stage B `slice_linear_rows` offsets and `ckey` isolation (`mx8_sb`, `sb_exc4`), `thinking_budget` early-break `last_slot`, paged-KV promotion cap (`Suite 70A`), W1 graph-priority kernel name matching, `pf_shared_ms` profiling timer, and Suite `70C` deterministic W2 oracle.
 - Verified with `make test-host` (`4/4`) and `./build/test_kernels` (incl. Suites `62–70I`, `0 failures`, `0` register spills on new kernels).
+- **Tool-call text is no longer read as control tokens:** streamed tool-call arguments keep a literal `</s>` (it was deleted, so streamed and whole replies differed), legacy JSON calls whose arguments mention `[ARGS]` or `[THINK]` parse, and streamed calls and calls recovered from unclosed reasoning split only at the real `[ARGS]` / `[CALL_ID]` tokens, as `split_reply` does. `[ARGS]` typed out after a `[TOOL_CALLS]` token no longer starts a call. Control tokens that mark nothing are dropped from content, reasoning and arguments instead of being written out as text.
 
 ## Unreleased — NemoChonk-Nano TP=2 on 2× DGX Spark
 

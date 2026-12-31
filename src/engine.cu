@@ -11653,6 +11653,7 @@ void NemoChonkEngine::forward_trunk_lanes(
         hdr.a  = num_lanes;
         hdr.b  = total_rows;
         hdr.c  = record_spec_snapshots ? 1 : 0;
+        hdr.d  = allow_graph ? 1 : 0; // issue #97: workers must take the same graph/fallback path as rank 0
         hdr.payload_bytes = static_cast<uint32_t>(wlanes.size() * sizeof(TpLaneWire));
         if (!tp_.send_cmd(hdr, wlanes.data())) {
             std::fprintf(stderr, "[tp] Fatal: send_cmd(FORWARD_TRUNK_LANES) failed.\n");
@@ -19543,7 +19544,7 @@ void NemoChonkEngine::run_tp_worker_loop() {
                     lanes[l] = SpecLane{wl[l].slot_id, wl[l].row0, wl[l].rows, wl[l].start_pos};
                 }
                 forward_trunk_lanes(scratch_.d_tokens, lanes.data(), num_lanes, total_rows,
-                                    rec_spec, scratch_.final_hidden, tp4_trunk_graph_enabled_);
+                                    rec_spec, scratch_.final_hidden, hdr.d != 0);
                 break;
             }
             case TpOp::FORWARD_MTP_LAYER: {

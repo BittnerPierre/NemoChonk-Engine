@@ -486,8 +486,9 @@ class TekkenTokenizer:
         return ForcedTool(paths, start, args)
 
     def split_reply(self, ids: list[int]) -> tuple[str | None, str, list[dict[str, Any]]]:
-        """`split_reasoning_and_tools` on token ids: only the control tokens mark reasoning and calls, so a reply
-        that spells `[TOOL_CALLS]` in its text keeps it as text, and a call token inside reasoning stays reasoning.
+        """`(reasoning, content, tool_calls)` of a reply, split on token ids: only the control tokens mark reasoning
+        and calls, so a reply that spells `[TOOL_CALLS]` in its text keeps it as text, and a call token inside
+        reasoning stays reasoning. A control token that marks nothing is dropped, never written out as text.
         Without any call, the text after the call tokens is content."""
         think, end, calls, args, call_id = (
             self.special_id(t) for t in ("[THINK]", "[/THINK]", "[TOOL_CALLS]", "[ARGS]", "[CALL_ID]")
@@ -516,14 +517,14 @@ class TekkenTokenizer:
                 part.append(t)
 
         def text(x: list[int]) -> str:
-            return self.decode_ids(x, skip_special=False).strip()
+            return self.decode_ids(x, skip_special=True).strip()
 
         reasoning = text(reasoning_ids) if reasoning_ids is not None else None
         tool_calls: list[dict[str, Any]] = []
         if segs and not any(seg["has_args"] for seg in segs):
             # legacy JSON format: [TOOL_CALLS][{"name": ..., "arguments": ...}]
             for seg in segs:
-                _, _, tool_calls = split_reasoning_and_tools("[TOOL_CALLS]" + text(seg["name"]))
+                tool_calls = legacy_tool_calls(text(seg["name"]))
                 if tool_calls:
                     break
         decoder = json.JSONDecoder()
@@ -629,7 +630,7 @@ class ForcedTool:
         tokens = tokens[sep + 1:-1]
         if self.start_id in tokens or self.args_id in tokens or tokenizer.eos_id in tokens:
             raise ValueError("Unexpected control token in arguments")
-        arguments = tokenizer.decode_ids(tokens, skip_special=False).strip()
+        arguments = tokenizer.decode_ids(tokens, skip_special=True).strip()
         obj = json.loads(arguments, object_pairs_hook=_unique_arguments)
         if not isinstance(obj, dict):
             raise ValueError("Expected a JSON object")
@@ -641,86 +642,35 @@ class ForcedTool:
         }
 
 
-def split_reasoning_and_tools(text: str) -> tuple[str | None, str, list[dict[str, Any]]]:
-    """Extract `[THINK]...[/THINK]` reasoning and Mistral `[TOOL_CALLS]` blocks (v15 `[ARGS]` and JSON)."""
-    reasoning: str | None = None
-    content = text
-
-    m = re.search(r"\[THINK\](.*?)\[/THINK\]", content, flags=re.DOTALL)
-    if m:
-        reasoning = m.group(1).strip()
-        content = (content[: m.start()] + content[m.end() :]).strip()
-    elif "[THINK]" in content:
-        idx = content.find("[THINK]")
-        reasoning = content[idx + 7 :].strip()
-        content = content[:idx].strip()
-
+def legacy_tool_calls(text: str) -> list[dict[str, Any]]:
+    """The calls of the legacy JSON format, `text` being what follows `[TOOL_CALLS]`:
+    `[{"name": ..., "arguments": ...}]`. It is read as JSON only, so a marker spelled in an argument stays text."""
+    try:
+        parsed = json.loads(text)
+    except (ValueError, RecursionError):
+        return []
+    if isinstance(parsed, dict):
+        parsed = [parsed]
+    if not isinstance(parsed, list):
+        return []
     tool_calls: list[dict[str, Any]] = []
-    if "[TOOL_CALLS]" in content:
-        idx = content.find("[TOOL_CALLS]")
-        raw_tc = content[idx + len("[TOOL_CALLS]") :].replace("</s>", "").strip()
-        content = content[:idx].strip()
-
-        # Primary format (Mistral Tekken v15):
-        #   [TOOL_CALLS]<name>[ARGS]<json_obj>([TOOL_CALLS]<name>[ARGS]<json_obj>)*
-        # Optional [CALL_ID]<id> may appear before [ARGS].
-        if "[ARGS]" in raw_tc:
-            decoder = json.JSONDecoder()
-            segments = raw_tc.split("[TOOL_CALLS]")
-            for ci, seg in enumerate(segments):
-                seg = seg.strip()
-                if not seg or "[ARGS]" not in seg:
-                    continue
-                head, args_raw = seg.split("[ARGS]", 1)
-                call_id = new_call_id()
-                if "[CALL_ID]" in head:
-                    name_part, id_part = head.split("[CALL_ID]", 1)
-                    name = name_part.strip()
-                    if id_part.strip():
-                        call_id = id_part.strip()
-                else:
-                    name = head.strip()
-                args_str = args_raw.strip()
-                try:
-                    parsed_args, _ = decoder.raw_decode(args_str)
-                    args_out = json.dumps(parsed_args)
-                except Exception:
-                    args_out = args_str if args_str else "{}"
-                if name:
-                    tool_calls.append(
-                        {
-                            "id": call_id,
-                            "type": "function",
-                            "function": {
-                                "name": name,
-                                "arguments": args_out,
-                            },
-                        }
-                    )
-        else:
-            # Legacy JSON format: [TOOL_CALLS][{"name": ..., "arguments": ...}]
-            try:
-                parsed = json.loads(raw_tc)
-                if isinstance(parsed, dict):
-                    parsed = [parsed]
-                if isinstance(parsed, list):
-                    for ci, call in enumerate(parsed):
-                        if not isinstance(call, dict):
-                            continue
-                        args = call.get("arguments", {})
-                        if not isinstance(args, str):
-                            args = json.dumps(args)
-                        tool_calls.append(
-                            {
-                                "id": call.get("id") or new_call_id(),
-                                "type": "function",
-                                "function": {
-                                    "name": call.get("name", ""),
-                                    "arguments": args,
-                                },
-                            }
-                        )
-            except Exception:
-                pass
-
-    return reasoning, content, tool_calls
+    for call in parsed:
+        if not isinstance(call, dict):
+            continue
+        name = call.get("name")
+        if not isinstance(name, str) or not name.strip():
+            continue
+        args = call.get("arguments", {})
+        if not isinstance(args, str):
+            args = json.dumps(args)
+        tool_calls.append(
+            {
+                "id": call.get("id") or new_call_id(),
+                "type": "function",
+                "function": {
+                    "name": name.strip(),
+                    "arguments": args,
+                },
+            }
+        )
+    return tool_calls

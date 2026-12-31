@@ -378,10 +378,12 @@ NemoChonkEngine::~NemoChonkEngine() {
     }
     mtp_cache_only_graphs_.clear();
     for (auto& gp : global_prefixes_) {
+        if (prefix_attic_.ptr() != nullptr) break;   // slices of the borrowed range: released as one below
         if (gp.gdp_conv_state) cudaFree(gp.gdp_conv_state);
         if (gp.gdp_ssm_state)  cudaFree(gp.gdp_ssm_state);
         if (gp.last_hidden)    cudaFree(gp.last_hidden);
     }
+    prefix_attic_.release();
     global_prefixes_.clear();
     free_scratchpads();
     for (auto& st : slots_) st.free_all();
@@ -994,8 +996,10 @@ bool NemoChonkEngine::init(const RuntimeConfig& rt) {
         }
         size_t per_slot_gdp = static_cast<size_t>(SequenceState::GDP_RING_SLOTS) * conv_bytes + ssm_bytes + replay_bytes;
         size_t per_prefix_bytes = conv_bytes + ssm_bytes + hid_bytes;
+        // With NC_SPARK_ATTIC=1 the saved prompt states live in the borrowed display carveout, not in this budget
+        // (the engine refuses to start if it cannot borrow), so they must not shrink the KV pool fit.
         size_t non_kv_state = static_cast<size_t>(actual_slots) * per_slot_gdp +
-                              static_cast<size_t>(global_lru_entries) * per_prefix_bytes;
+                              (AtticRange::requested() ? 0 : static_cast<size_t>(global_lru_entries) * per_prefix_bytes);
 
         // Default 16384 pages for Nano (9L = 23.2 GiB); 8192 pages for Flash (13L = 16.8 GiB, 2M pooled tokens!)
         int req_pages = (n_smqa_tot > 9) ? 8192 : 16384;
@@ -1096,11 +1100,37 @@ bool NemoChonkEngine::init(const RuntimeConfig& rt) {
         global_prefixes_.resize(static_cast<size_t>(global_lru_entries));
         prefix_pin_counts_.assign(static_cast<size_t>(global_lru_entries), 0);
         slot_pinned_prefix_.assign(static_cast<size_t>(actual_slots), -1);
+        // With NC_SPARK_ATTIC=1 all saved prompt states live in the borrowed display carveout. They are only
+        // copied to and from (save/restore), never read by decode kernels. No silent fallback: the pool is sized for it.
+        uint8_t* attic_at = nullptr;
+        auto pad4k = [](size_t v) { return (v + 4095) & ~size_t(4095); };
+        if (AtticRange::requested()) {
+            const size_t need = global_prefixes_.size() * (pad4k(conv_bytes) + pad4k(ssm_bytes) + pad4k(hid_bytes));
+            int dev = 0;
+            NC_CUDA_CHECK(cudaGetDevice(&dev));
+            std::string err;
+            if (!prefix_attic_.borrow(need, dev, 25, err)) {
+                std::fprintf(stderr, "[attic] Fatal: NC_SPARK_ATTIC=1 but %s\n", err.c_str());
+                return false;
+            }
+            attic_at = prefix_attic_.ptr();
+            std::printf("[attic] %zu saved prompt states (%.0f MiB) are in the display carveout (%zu MiB borrowed)\n",
+                        global_prefixes_.size(), need / (1024.0 * 1024.0), prefix_attic_.size() >> 20);
+            std::fflush(stdout);
+        }
+        auto prefix_alloc = [&](auto*& p, size_t n) {
+            if (attic_at != nullptr) {
+                p = reinterpret_cast<std::remove_reference_t<decltype(p)>>(attic_at);
+                attic_at += pad4k(n);
+            } else {
+                NC_CUDA_CHECK(cudaMalloc(&p, n));
+                total_state_all += n;
+            }
+        };
         for (auto& gp : global_prefixes_) {
-            NC_CUDA_CHECK(cudaMalloc(&gp.gdp_conv_state, conv_bytes));
-            NC_CUDA_CHECK(cudaMalloc(&gp.gdp_ssm_state, ssm_bytes));
-            NC_CUDA_CHECK(cudaMalloc(&gp.last_hidden, hid_bytes));
-            total_state_all += per_prefix_bytes;
+            prefix_alloc(gp.gdp_conv_state, conv_bytes);
+            prefix_alloc(gp.gdp_ssm_state, ssm_bytes);
+            prefix_alloc(gp.last_hidden, hid_bytes);
         }
         total_state_all += kv_pool_.total_bytes;
         if (kv_pool_.page_capacity > max_fit_pages) {

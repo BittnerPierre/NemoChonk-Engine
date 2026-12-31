@@ -440,6 +440,13 @@ DOCKER_RUN_COMMON=(
   --ulimit core=0
 )
 [[ ! -e /dev/infiniband ]] || DOCKER_RUN_COMMON+=(--device /dev/infiniband)
+# NC_SPARK_ATTIC=1 keeps the saved prompt states in the display carveout that atticd lends (both ranks).
+# atticd's socket and key are root only, so rank 0 runs as root too (the worker rank always did).
+if [[ "${NC_SPARK_ATTIC:-0}" == "1" ]]; then
+  DOCKER_RUN_COMMON+=(-v /run/spark-attic:/run/spark-attic -v /etc/spark-attic/key:/etc/spark-attic/key:ro
+    -e NC_SPARK_ATTIC=1 -e SPARK_ATTIC_KEY_FILE=/etc/spark-attic/key)
+  RANK0_USER="0:0"
+fi
 
 archive_previous_logs() {
   local has_logs=0

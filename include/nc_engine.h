@@ -10,6 +10,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "nc_attic.h"
 #include "nc_config.h"
 #include "nc_graph_lru.h"
 #include "nc_kernels.cuh"
@@ -533,6 +534,7 @@ private:
     bool paged_kv_enabled_ = false;
     KvPagePool kv_pool_;
     std::vector<PrefixCheckpoint> global_prefixes_;
+    AtticRange prefix_attic_;   // display carveout holding global_prefixes_' buffers (NC_SPARK_ATTIC=1)
     std::vector<int> prefix_pin_counts_;
     std::vector<int> slot_pinned_prefix_;
     bool mtp_cache_only_graph_enabled_ = true;

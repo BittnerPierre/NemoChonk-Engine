@@ -8,7 +8,7 @@
 #   make test                   # Run host tests, then GPU numerical parity + microbench suite
 #   make test-host              # Build/run C++ host tests + Python PCA-builder synth test (no CUDA/GPU; Python+numpy)
 
-CUDA_ROOT ?= $(shell if [ -d /usr/local/cuda ]; then echo /usr/local/cuda; elif [ -n "$$CUDA_HOME" ] && [ -d "$$CUDA_HOME" ]; then echo "$$CUDA_HOME"; elif [ -d "$(HOME)/MiaAI_Lab/fitq-2-venv/lib/python3.12/site-packages/nvidia/cu13" ]; then echo "$(HOME)/MiaAI_Lab/fitq-2-venv/lib/python3.12/site-packages/nvidia/cu13"; else echo /usr/local/cuda; fi)
+CUDA_ROOT ?= $(shell if [ -d /usr/local/cuda ]; then echo /usr/local/cuda; elif [ -n "$$CUDA_HOME" ] && [ -d "$$CUDA_HOME" ]; then echo "$$CUDA_HOME"; else echo /usr/local/cuda; fi)
 NVCC      ?= $(shell if command -v nvcc >/dev/null 2>&1; then echo nvcc; elif [ -x "$(CUDA_ROOT)/bin/nvcc" ]; then echo "$(CUDA_ROOT)/bin/nvcc"; else echo nvcc; fi)
 CXX       ?= g++
 CC        ?= gcc

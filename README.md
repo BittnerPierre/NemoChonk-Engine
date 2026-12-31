@@ -24,8 +24,8 @@ All modes share a single dynamic **paged FP8 KV + planar FP8 DSA Lightning Index
 | **`NemoChonk-Nano-95B`** | MXFP8 (Track A default on TP=2) | 2× Spark (TP=2) | `./start-nano-tp2.sh` | **`16`** *(up to `32`)* | **`1,048,576`** (`1M`) | **`40,960`** | **`10,485,760`** (`10.49M`) | **`58.01 GiB`** | Rank 1 (`spark2`) | `2` | `6 GiB` |
 | **`NemoChonk-Flash-422B`** *(TP=4 default)* | **Lossless** (MXFP8/MXFP4) | 4× Spark (TP=4) | `./start-flash-tp4.sh` | **`16`** | **`1,048,576`** (`1M`) | **`14,080`** | **`3,604,480`** (`3.60M`) | **`28.80 GiB`** | Rank 1 (`spark2`) | **`2`** | `7 GiB` |
 | **`NemoChonk-Flash-422B`** | **FITQ-2 3.5 bpw** | 4× Spark (TP=4) | `./start-flash-fitq-tp4.sh` | **`16`** | **`1,048,576`** (`1M`) | **`23,296`** | **`5,963,776`** (`5.96M`) | **`47.66 GiB`** | Rank 1 (`spark2`) | **`2`** | `7 GiB` |
-| **`NemoChonk-Flash-422B`** | **FITQ-2 3.5 bpw** | 2× Spark (TP=2) | `./start-flash-fitq-tp2.sh` | **`4`** | **`1,048,576`** (`1M`) | **`6,400`** | **`1,638,400`** (`1.64M`) | **`13.09 GiB`** | Rank 1 (`spark2`) | **`2`** | `5 GiB` |
-| **`NemoChonk-Flash-422B`** | **FITQ-2 3.4 bpw** (`no-zeros`) | 2× RTX PRO 6000 (TP=2) | `./start-2x-r6k.sh` | **`4`** | **`1,048,576`** (`1M`) | **`4,534`** | **`1,160,704`** (`1.16M`) | **`9.28 GiB`** | GPU 0 | **`2`** | `2.55 GiB` |
+| **`NemoChonk-Flash-422B`** | **FITQ-2 3.5 bpw** *(default)* / **3.4 bpw** (`no-zeros`) | 2× Spark (TP=2) | `./start-flash-fitq-tp2.sh` | **`4`** | **`1,048,576`** (`1M`) | **`6,400`** | **`1,638,400`** (`1.64M`) | **`13.09 GiB`** | Rank 1 (`spark2`) | **`2`** | `5 GiB` |
+| **`NemoChonk-Flash-422B`** | **FITQ-2 3.4 bpw** (`no-zeros`) | 2× RTX PRO 6000 (TP=2) | `--tp 2` (`NC_LOCAL_P2P=1`) | **`4`** | **`1,048,576`** (`1M`) | **`4,534`** | **`1,160,704`** (`1.16M`) | **`9.28 GiB`** | GPU 0 | **`2`** | `2.55 GiB` |
 
 > **Shared KV Pool math (Nano-95B TP=2):** Sparse MQA uses `attn_n_kv_heads=1` across **9 layers** (`8` trunk + `1` MTP): **`528 B/tok/layer`** FP8 KV + **`132 B/tok/layer`** FP8 DSA indexer = **`5,940 B/tok`** = **`1.4502 MiB` per 256-token page**, replicated on both TP ranks. `40,960` pages = **`10,485,760` pooled tokens** (`10 × 1M` worst case) = **`58.01 GiB` per rank**; copy-on-write prefix sharing makes additional shorter sessions fit without extra pages.
 >
@@ -221,7 +221,9 @@ Measured on DGX Spark (`SM121`, GB10) connected via dual-rail ConnectX-7 RoCE v2
 
 ## Verified NemoChonk-Flash-422B 2× RTX PRO 6000 Blackwell (`SM120`) Performance
 
-Measured on single-host **2× NVIDIA RTX PRO 6000 Blackwell Workstation Edition (`SM120`, 2× 96 GiB VRAM)** over PCIe Gen5 Direct-VRAM P2P (`./start-2x-r6k.sh`, `TP=2`, `NC_FITQ2_RAGGED_M128=1`, `MTP=3`, `vision=True`, `1M` max context / `1.16M` paged FP8 KV pool).
+Measured on single-host **2× NVIDIA RTX PRO 6000 Blackwell Workstation Edition (`SM120`, 2× 96 GiB VRAM)** over PCIe Gen5 Direct-VRAM P2P (`--tp 2`, `NC_LOCAL_P2P=1`, `NC_FITQ2_RAGGED_M128=1`, `MTP=3`, `vision=True`, `1M` max context / `1.16M` paged FP8 KV pool).
+
+> **Note:** `./start-flash-fitq-tp2.sh` and `./start-flash-fitq-tp4.sh` default to **`Mia-AiLab/NemoChonk-Flash-422B-A24B-Preview-FITQ2-3.5bpw`**. To run a `3.4bpw-no-zeros` ragged checkpoint on 2× Spark, pass `MODEL_DIR=/path/to/NemoChonk-Flash-422B-...-FITQ2-3.4bpw-no-zeros ./start-flash-fitq-tp2.sh` — the engine auto-detects both uniform `3.5bpw` and ragged `3.4bpw-no-zeros` checkpoints at load time.
 
 ### TP=2 — `NemoChonk-Flash-422B-A24B-Derisked-FITQ2-3.4bpw-no-zeros`
 

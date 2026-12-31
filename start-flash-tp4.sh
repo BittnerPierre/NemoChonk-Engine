@@ -386,7 +386,16 @@ command -v docker >/dev/null 2>&1 || die "docker is not installed on $(hostname)
 USE_SYSTEMD=0
 if [[ "${NC_USE_SYSTEMD:-auto}" != "0" ]] && command -v systemd-run >/dev/null 2>&1 && \
    [[ "$(systemctl --user is-system-running 2>/dev/null || true)" =~ ^(running|degraded)$ ]]; then
-  USE_SYSTEMD=1
+  if [[ "${NC_USE_SYSTEMD:-auto}" == "1" ]]; then
+    USE_SYSTEMD=1
+  else
+    _nc_user="${USER:-$(id -un)}"
+    _nc_linger="$(loginctl show-user "${_nc_user}" -p Linger --value 2>/dev/null || true)"
+    if [[ "${_nc_linger}" == "yes" || -f "/var/lib/systemd/linger/${_nc_user}" ]]; then
+      USE_SYSTEMD=1
+    fi
+    unset _nc_user _nc_linger
+  fi
 fi
 
 # Engine CLI arguments (TP=4 contract for nemochonk_engine):

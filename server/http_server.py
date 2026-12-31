@@ -674,6 +674,7 @@ def _format_prometheus_metrics(h: dict[str, Any], model_name: str) -> str:
     queries = int(h.get("prefix_cache_queries", 0))
     mtp_d = int(h.get("mtp_drafted_total", 0))
     mtp_a = int(h.get("mtp_accepted_total", 0))
+    copy_p = _as_nonneg_int(h.get("copy_draft_proposed_total", 0))
     copy_a = int(h.get("copy_draft_accepted_total", 0))
     prefill_us = _as_nonneg_int(h.get("gpu_prefill_us_total", 0))
     raw_decode_us = h.get("gpu_decode_us_by_b")
@@ -724,6 +725,9 @@ def _format_prometheus_metrics(h: dict[str, Any], model_name: str) -> str:
         "# HELP nemochonk_mtp_accepted_total Cumulative MTP speculative tokens accepted.",
         "# TYPE nemochonk_mtp_accepted_total counter",
         f"nemochonk_mtp_accepted_total{{{lbl}}} {mtp_a}",
+        "# HELP nemochonk_copy_draft_proposed_total Cumulative zero-cost copy-draft tokens proposed.",
+        "# TYPE nemochonk_copy_draft_proposed_total counter",
+        f"nemochonk_copy_draft_proposed_total{{{lbl}}} {copy_p}",
         "# HELP nemochonk_copy_draft_accepted_total Cumulative zero-cost copy-draft tokens accepted.",
         "# TYPE nemochonk_copy_draft_accepted_total counter",
         f"nemochonk_copy_draft_accepted_total{{{lbl}}} {copy_a}",

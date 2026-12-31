@@ -562,8 +562,11 @@ void run_unix_socket_server(nc::NemoChonkEngine& engine, const std::string& sock
                 if (req.find("\"json_schema\"") != std::string::npos) {
                     std::string schema_str;
                     const int think_close_id = (think_ids.size() == 2) ? think_ids[1] : -1;
+                    const int think_open_id =
+                        nc::json_constraint_think_open_id(creq.prompt_ids, think_ids, in_think_req);
                     if (!extract_json_escaped_str(req, "json_schema", schema_str) ||
-                        !creq.json_constraint.init(schema_str, in_think_req && think_close_id >= 0, think_close_id, 2)) {
+                        !creq.json_constraint.init(schema_str, in_think_req && think_close_id >= 0, think_close_id, 2,
+                                                   think_open_id)) {
                         send_all(cli, "{\"error\":\"invalid or unsupported json_schema\"}\n");
                         close(cli);
                         return;

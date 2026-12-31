@@ -4164,7 +4164,8 @@ __global__ void dist_pv_k3_block_verify_kernel_cutlass(
     float*   __restrict__ out_sw,
     PvOracleStats* __restrict__ out_oracle,
     int use_block_verify,
-    int sw_stride)
+    int sw_stride,
+    float*   __restrict__ out_sw_rb = nullptr)
 {
     int b    = blockIdx.x;
     int tid  = threadIdx.x;
@@ -4221,6 +4222,9 @@ __global__ void dist_pv_k3_block_verify_kernel_cutlass(
             if (out_sw != nullptr) {
                 for (int d = 0; d < sw_stride; ++d) out_sw[b * sw_stride + d] = (d < k) ? ((d < tau) ? 1.0f : 0.0f) : -1.0f;
             }
+            if (out_sw_rb != nullptr) {
+                for (int d = 0; d < sw_stride; ++d) out_sw_rb[b * sw_stride + d] = -1.0f;
+            }
             if (out_oracle != nullptr) {
                 PvOracleStats os{};
                 os.w1 = (0 < k) ? ((0 < tau) ? 1.0f : 0.0f) : -1.0f;
@@ -4238,6 +4242,7 @@ __global__ void dist_pv_k3_block_verify_kernel_cutlass(
             out_accepted[b] = 0;
             out_next_tok[b] = (s_out_id[0] >= 0) ? s_out_id[0] : s_argmax[0];
             if (out_sw != nullptr) { for (int d = 0; d < sw_stride; ++d) out_sw[b * sw_stride + d] = -1.0f; }
+            if (out_sw_rb != nullptr) { for (int d = 0; d < sw_stride; ++d) out_sw_rb[b * sw_stride + d] = -1.0f; }
             if (out_oracle != nullptr) { PvOracleStats os{}; os.w1 = -1.0f; os.w2 = -1.0f; os.w3 = -1.0f; os.d0 = -1.0f; out_oracle[b] = os; }
         }
         return;
@@ -4274,6 +4279,9 @@ __global__ void dist_pv_k3_block_verify_kernel_cutlass(
         }
         if (out_sw != nullptr) {
             for (int d = 0; d < sw_stride; ++d) out_sw[b * sw_stride + d] = (d < k) ? static_cast<float>(s_w[d + 1]) : -1.0f;
+        }
+        if (out_sw_rb != nullptr) {
+            for (int d = 0; d < sw_stride; ++d) out_sw_rb[b * sw_stride + d] = -1.0f;
         }
     }
     __syncthreads();
@@ -4337,7 +4345,12 @@ __global__ void dist_pv_k3_block_verify_kernel_cutlass(
                     double tot = 0.0;
                     for (int w = 0; w < 8; ++w) tot += s_red[w];
                     s_din[j]  = tot;
-                    s_dout[j] = (zj > 0.0) ? (wj * (s_zout[j] / zj)) : 0.0;
+                    double dout_j = (zj > 0.0) ? (wj * (s_zout[j] / zj)) : 0.0;
+                    s_dout[j] = dout_j;
+                    if (out_sw_rb != nullptr && j < sw_stride) {
+                        double rb_next = wj - (tot + dout_j);
+                        out_sw_rb[b * sw_stride + j] = static_cast<float>(rb_next > 0.0 ? (rb_next < wj ? rb_next : wj) : 0.0);
+                    }
                 }
                 if (do_oracle) {
                     __shared__ double  s_omd[8];
@@ -4699,7 +4712,8 @@ void launch_dist_pv_k3_verify(
     cudaStream_t stream,
     float* out_sw,
     PvOracleStats* out_oracle,
-    int sw_stride)
+    int sw_stride,
+    float* out_sw_rb)
 {
     if (B <= 0) return;
     dist_pv_k3_block_verify_kernel_cutlass<<<B, 256, 0, stream>>>(
@@ -4709,7 +4723,7 @@ void launch_dist_pv_k3_verify(
         pv_scratch.tile_z_in, pv_scratch.tile_z_out,
         pv_scratch.tile_best_key, pv_scratch.tile_best_id,
         dist_single_lgt, dist_target_lgt,
-        out_accepted, out_next_tok, out_sw, out_oracle, use_block_verify ? 1 : 0, sw_stride);
+        out_accepted, out_next_tok, out_sw, out_oracle, use_block_verify ? 1 : 0, sw_stride, out_sw_rb);
 }
 
 int launch_test_r4_pca_swz_xgrp_parity(cudaStream_t stream) {

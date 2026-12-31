@@ -1268,6 +1268,7 @@ void launch_linear_bf16_p12r_dual_kcoop(
     cudaStream_t stream);
 
 void set_fitq2_p12r_tc_bk128_override(int mode);
+void set_fitq2_p12r_msplit_override(int mode);
 bool launch_linear_bf16_p12_f32_out(
     const __nv_bfloat16* X, const void* W_tiles, const uint8_t* W_meta,
     const __nv_bfloat16* W_raw_fb, float* Y_f32, int M, int N, int K, cudaStream_t stream);
@@ -1694,6 +1695,7 @@ void launch_dist_pv_k3_verify(
     cudaStream_t stream,
     float* out_sw = nullptr,
     PvOracleStats* out_oracle = nullptr,
-    int sw_stride = 3);
+    int sw_stride = 3,
+    float* out_sw_rb = nullptr);
 
 } // namespace nc

@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "nc_config.h"
+#include "nc_graph_lru.h"
 #include "nc_kernels.cuh"
 #include "nc_think_budget.h"
 #include "nc_time_accounting.h"
@@ -624,6 +625,10 @@ private:
     // Split-trunk static TRUNK+VERIFY graphs shared across roots, keyed by (B, R, long_ctx).
     std::unordered_map<uint64_t, cudaGraphExec_t> fused_spec_trunk_graphs_;
     std::unordered_map<uint64_t, cudaGraphExec_t> mtp_cache_only_graphs_;
+    // Bound on kept graphs (NC_GRAPH_CACHE_MAX), least recently used first.
+    nc::GraphLru graph_lru_;
+    uint64_t     graph_evictions_ = 0;
+    void graph_cache_make_room(size_t incoming);
 
     // Reusable device scratchpads (allocated once at init, zero dynamic malloc during inference!)
     struct Scratch {

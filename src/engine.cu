@@ -3083,6 +3083,36 @@ void NemoChonkEngine::run_shared_expert(
     }
 }
 
+void NemoChonkEngine::score_prompt_rows(ConcurrentRequest& req, int pos, int row0, int n) {
+    if (!req.score_sink) return;
+    PromptScoreSink& s = *req.score_sink;
+    n = std::min(n, static_cast<int>(req.prompt_ids.size()) - 1 - pos);
+    if (n <= 0) return;
+    int32_t* d_ids = nullptr;
+    NC_CUDA_CHECK(cudaMalloc(&d_ids, static_cast<size_t>(n) * 3 * sizeof(int32_t)));
+    float*   d_nll = reinterpret_cast<float*>(d_ids + n);
+    int32_t* d_top = d_ids + 2 * static_cast<size_t>(n);
+    NC_CUDA_CHECK(cudaMemcpyAsync(
+        d_ids, req.prompt_ids.data() + pos + 1,
+        static_cast<size_t>(n) * sizeof(int32_t), cudaMemcpyHostToDevice, main_stream_));
+    const int step = std::min(16, std::max(1, scratch_.max_logits_rows));
+    for (int i = 0; i < n; i += step) {
+        const int m = std::min(step, n - i);
+        run_lm_head_logits(scratch_.final_hidden + static_cast<size_t>(row0 + i) * weights_.cfg.dim,
+                           m, false, 0, row0 + i);
+        launch_prompt_nll(scratch_.logits_f32, weights_.cfg.vocab_size, m,
+                          d_ids + i, d_nll + i, d_top + i, main_stream_);
+    }
+    NC_CUDA_CHECK(cudaMemcpyAsync(
+        s.nll.data() + pos, d_nll,
+        static_cast<size_t>(n) * sizeof(float), cudaMemcpyDeviceToHost, main_stream_));
+    NC_CUDA_CHECK(cudaMemcpyAsync(
+        s.top.data() + pos, d_top,
+        static_cast<size_t>(n) * sizeof(int32_t), cudaMemcpyDeviceToHost, main_stream_));
+    NC_CUDA_CHECK(cudaStreamSynchronize(main_stream_));
+    NC_CUDA_CHECK(cudaFree(d_ids));
+}
+
 void NemoChonkEngine::run_lm_head_logits(
     const __nv_bfloat16* hidden,
     int T,
@@ -15152,6 +15182,7 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                         }
                     }
                     const int req_plen = static_cast<int>(front.prompt_ids.size());
+                    if (!front.score_sink) {
                     for (int gi = 0; gi < static_cast<int>(global_prefixes_.size()); ++gi) {
                         const auto& gp = global_prefixes_[static_cast<size_t>(gi)];
                         if (gp.numeric_mode_tag != prefill_numeric_mode_tag_ || gp.pages.empty()) continue;
@@ -15166,6 +15197,7 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                             while (lcp < lim && gp.tokens[lcp] == front.prompt_ids[lcp]) ++lcp;
                             if (lcp > best_lcp) best_lcp = lcp;
                         }
+                    }
                     }
 
                     int n_act_now = 0;
@@ -15223,13 +15255,13 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                             oldest_lru = st.last_used_seq;
                             lru_slot = s;
                         }
-                        if (checkpoint_matches(st.gen_ckpt, req.prompt_ids, incoming_spans, prefill_numeric_mode_tag_) &&
+                        if (!req.score_sink && checkpoint_matches(st.gen_ckpt, req.prompt_ids, incoming_spans, prefill_numeric_mode_tag_) &&
                             st.gen_ckpt.len > best_len) {
                             best_len = st.gen_ckpt.len;
                             best_slot = s;
                             best_use_gen = true;
                         }
-                        if (checkpoint_matches(st.prompt_ckpt, req.prompt_ids, incoming_spans, prefill_numeric_mode_tag_) &&
+                        if (!req.score_sink && checkpoint_matches(st.prompt_ckpt, req.prompt_ids, incoming_spans, prefill_numeric_mode_tag_) &&
                             st.prompt_ckpt.len > best_len) {
                             best_len = st.prompt_ckpt.len;
                             best_slot = s;
@@ -15755,6 +15787,7 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
             const int* chunk_img_idx = sess.d_img_embed_idx_full ? (sess.d_img_embed_idx_full + pos) : nullptr;
 
             if (cur_len > 0) {
+                if (sess.req.score_sink) score_prompt_rows(sess.req, pos, 0, cur_len);
                 if (max_mtp_k > 0 && sess.mtp_synced) {
                     static const bool env_mtp_cache_only_pf = []() {
                         const char* e = std::getenv("NC_MTP_CACHE_ONLY");
@@ -16011,6 +16044,7 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                 int pos = sess.prefill_pos;
                 int rem = prompt_len - pos;
                 if (rem <= 0 || rem > eff_packed_max_lane) continue;
+                if (sess.req.score_sink) continue;
                 if ((sess.stable_prompt_end > pos) || (sess.forced_ckpt_pos > pos)) continue;
                 if (pos + rem > weights_.cfg.dsa_topk) continue;
                 if (sess.d_img_embed_idx_full != nullptr || sess.d_all_img_embeds != nullptr) continue;

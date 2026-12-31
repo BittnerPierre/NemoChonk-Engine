@@ -23,9 +23,11 @@ All modes share a single dynamic **paged FP8 KV + planar FP8 DSA Lightning Index
 | **`NemoChonk-Nano-95B`** | MXFP8 (Track B default) | 1 GPU | `./start.sh` | `8` *(up to `32`)* | `524,288` *(up to `1M`)* | `16,384` | **`4,194,304`** (`4.19M`) | `23.20 GiB` | GPU 0 | `4` | — |
 | **`NemoChonk-Nano-95B`** | MXFP8 (Track A default on TP=2) | 2× Spark (TP=2) | `./start-nano-tp2.sh` | **`16`** *(up to `32`)* | **`1,048,576`** (`1M`) | **`40,960`** | **`10,485,760`** (`10.49M`) | **`58.01 GiB`** | Rank 1 (`spark2`) | `2` | `6 GiB` |
 | **`NemoChonk-Flash-422B`** *(TP=4 default)* | **Lossless** (MXFP8/MXFP4) | 4× Spark (TP=4) | `./start-flash-tp4.sh` | **`16`** | **`1,048,576`** (`1M`) | **`14,080`** | **`3,604,480`** (`3.60M`) | **`28.80 GiB`** | Rank 1 (`spark2`) | **`2`** | `7 GiB` |
-| **`NemoChonk-Flash-422B`** | **FITQ-2 3.5 bpw** | 4× Spark (TP=4) | `./start-flash-fitq-tp4.sh` | **`16`** | **`1,048,576`** (`1M`) | **`23,296`** | **`5,963,776`** (`5.96M`) | **`47.66 GiB`** | Rank 1 (`spark2`) | **`2`** | `7 GiB` |
-| **`NemoChonk-Flash-422B`** | **FITQ-2 3.5 bpw** *(default)* / **3.4 bpw** (`no-zeros`) | 2× Spark (TP=2) | `./start-flash-fitq-tp2.sh` | **`4`** | **`1,048,576`** (`1M`) | **`6,400`** | **`1,638,400`** (`1.64M`) | **`13.09 GiB`** | Rank 1 (`spark2`) | **`2`** | `5 GiB` |
+| **`NemoChonk-Flash-422B`** | **FITQ-2 3.5 bpw** *(default)* / **no-zeros** | 4× Spark (TP=4) | `./start-flash-fitq-tp4.sh` | **`16`** | **`1,048,576`** (`1M`) | **`23,296`** | **`5,963,776`** (`5.96M`) | **`47.66 GiB`** | Rank 1 (`spark2`) | **`2`** | `7 GiB` |
+| **`NemoChonk-Flash-422B`** | **FITQ-2 3.5 bpw** *(default)* / **no-zeros** | 2× Spark (TP=2) | `./start-flash-fitq-tp2.sh` | **`4`** | **`1,048,576`** (`1M`) | **`6,400`** | **`1,638,400`** (`1.64M`) | **`13.09 GiB`** | Rank 1 (`spark2`) | **`2`** | `5 GiB` |
 | **`NemoChonk-Flash-422B`** | **FITQ-2 3.4 bpw** (`no-zeros`) | 2× RTX PRO 6000 (TP=2) | `--tp 2` (`NC_LOCAL_P2P=1`) | **`4`** | **`1,048,576`** (`1M`) | **`4,534`** | **`1,160,704`** (`1.16M`) | **`9.28 GiB`** | GPU 0 | **`2`** | `2.55 GiB` |
+
+> **FITQ-2 checkpoint support:** Both uniform **FITQ-2 3.5 bpw** (`Mia-AiLab/NemoChonk-Flash-422B-A24B-Preview-FITQ2-3.5bpw`, default) and **ragged / mixed-code `no-zeros` FITQ-2 quants** (e.g. `NemoChonk-Flash-422B-A24B-*-FITQ2-3.4bpw-no-zeros` with per-expert pruned hidden sizes, all 12 FITQ-2 trellis codes + `PLAIN8`, `int8row` embeddings, and `fq6` Vision/MTP) are natively supported and auto-detected at load time on TP=2 and TP=4.
 
 > **Shared KV Pool math (Nano-95B TP=2):** Sparse MQA uses `attn_n_kv_heads=1` across **9 layers** (`8` trunk + `1` MTP): **`528 B/tok/layer`** FP8 KV + **`132 B/tok/layer`** FP8 DSA indexer = **`5,940 B/tok`** = **`1.4502 MiB` per 256-token page**, replicated on both TP ranks. `40,960` pages = **`10,485,760` pooled tokens** (`10 × 1M` worst case) = **`58.01 GiB` per rank**; copy-on-write prefix sharing makes additional shorter sessions fit without extra pages.
 >
@@ -358,9 +360,13 @@ All start scripts automatically download the matching Hugging Face checkpoint (a
 # TP=4 Derisked — Blackfrost-Research/NemoChonk-Flash-422B-A24B-Derisked
 ./start-flash-tp4.sh derisked
 
-# TP=2 FITQ-2 3.5 bpw — runs on HEAD_HOST + WORKER1 only
+# TP=2 FITQ-2 3.5 bpw (DEFAULT) — runs on HEAD_HOST + WORKER1 only
 #   4 slots · 1M ctx · 6,400 pages (1,638,400 pooled KV tok, 13.09 GiB/rank) · Vision on rank 1 · HTTP_WORKERS=2
 ./start-flash-fitq-tp2.sh
+
+# TP=2 or TP=4 FITQ-2 no-zeros quant (e.g. 3.4bpw-no-zeros ragged/mixed-code checkpoints — auto-detected at load time)
+MODEL_DIR=/path/to/NemoChonk-Flash-422B-A24B-Preview-FITQ2-3.4bpw-no-zeros ./start-flash-fitq-tp2.sh
+# (or with ./start-flash-fitq-tp4.sh for 4× Spark)
 
 # Pre-download weights in the background (optional)
 ./start-flash-tp4.sh download lossless   # or: fitq | derisked
@@ -378,7 +384,7 @@ All Flash launchers accept environment overrides (precedence: exported env > `sc
 | `QUANT` | `lossless` | `fitq` | `fitq` | Easy selector: `lossless` \| `fitq` \| `derisked` (overrides `FITQ`/`DERISKED`) |
 | `AUTO_DOWNLOAD` | `1` | `1` | `1` | Auto-download missing checkpoint on start (`0` = fail if missing) |
 | `TP` | `4` | `4` | `2` | Tensor-parallel world size (`2` or `4`) |
-| `FITQ` | `0` | `1` | `1` | `0` = lossless (`~241 GiB`, 13 shards), `1` = FITQ-2 3.5 bpw (`~170 GiB`, 36 shards) |
+| `FITQ` | `0` | `1` | `1` | `0` = lossless (`~241 GiB`, 13 shards), `1` = FITQ-2 (`3.5 bpw` default, or any `no-zeros` ragged/mixed-code FITQ-2 checkpoint via `MODEL_DIR=...`) |
 | `MAX_SLOTS` | `16` | `16` | `4` | Concurrent engine batch slots |
 | `MAX_SEQ_LEN` | `1048576` | `1048576` | `1048576` | Per-session maximum context (`1M`) |
 | `NC_KV_POOL_PAGES` | `14080` (`3.60M` tok, `28.80 GiB`) | `23296` (`5.96M` tok, `47.66 GiB`) | `6400` (`1.64M` tok, `13.09 GiB`) | Shared paged FP8 KV+Idx pool (`256` tok/page, `2.0947 MiB`/page/rank) |

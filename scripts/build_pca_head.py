@@ -567,48 +567,55 @@ def main() -> None:
         raise ValueError("--chunk-rows must be positive")
     M_proj = None
     if args.cov_traces:
-        print(f"[pca-cov] Loading h_mtp traces from {args.cov_traces} (lambda={args.cov_lambda})...")
-        with open(args.cov_traces, "rb") as tf:
-            magic = tf.read(8)
-            if len(magic) != 8:
-                raise ValueError("truncated trace header")
-            if magic == b"NCHMTP01":
-                thdr = tf.read(8)
-                if len(thdr) != 8:
-                    raise ValueError("truncated NCHMTP01 trace header")
-                n_rows, t_dim = struct.unpack("<ii", thdr)
-                if n_rows <= 0:
-                    raise ValueError("trace has no rows")
-                if t_dim != dim:
-                    raise ValueError(f"trace dim {t_dim} != output.weight dim {dim}")
-                raw_off = 16
-            else:
-                tf.seek(0, os.SEEK_END)
-                nbytes = tf.tell()
-                if nbytes % (dim * 2) != 0:
-                    raise ValueError(
-                        f"raw BF16 trace size {nbytes} is not a multiple of dim*2 ({dim * 2})"
-                    )
-                n_rows = nbytes // (dim * 2)
-                if n_rows <= 0:
-                    raise ValueError("trace has no rows")
-                raw_off = 0
-            Sg = np.zeros((dim, dim), dtype=np.float64)
-            tf.seek(raw_off)
-            step = 4096
-            for r0 in range(0, n_rows, step):
-                nr = min(step, n_rows - r0)
-                raw_trace = tf.read(nr * dim * 2)
-                if len(raw_trace) != nr * dim * 2:
-                    raise ValueError(f"truncated trace data at row {r0}")
-                h_chunk = bf16_bytes_to_f32(raw_trace, (nr, dim))
-                Sg += (h_chunk.T @ h_chunk).astype(np.float64)
+        trace_paths = [p.strip() for p in args.cov_traces.split(",") if p.strip()]
+        print(f"[pca-cov] Loading h_mtp traces from {trace_paths} (lambda={args.cov_lambda})...")
+        Sg = np.zeros((dim, dim), dtype=np.float64)
+        total_rows = 0
+        for tp in trace_paths:
+            with open(tp, "rb") as tf:
+                magic = tf.read(8)
+                if len(magic) != 8:
+                    raise ValueError(f"truncated trace header in {tp}")
+                if magic == b"NCHMTP01":
+                    thdr = tf.read(8)
+                    if len(thdr) != 8:
+                        raise ValueError(f"truncated NCHMTP01 trace header in {tp}")
+                    n_rows, t_dim = struct.unpack("<ii", thdr)
+                    if n_rows <= 0:
+                        raise ValueError(f"trace has no rows in {tp}")
+                    if t_dim != dim:
+                        raise ValueError(f"trace dim {t_dim} != output.weight dim {dim} in {tp}")
+                    raw_off = 16
+                else:
+                    tf.seek(0, os.SEEK_END)
+                    nbytes = tf.tell()
+                    if nbytes % (dim * 2) != 0:
+                        raise ValueError(
+                            f"raw BF16 trace size {nbytes} is not a multiple of dim*2 ({dim * 2}) in {tp}"
+                        )
+                    n_rows = nbytes // (dim * 2)
+                    if n_rows <= 0:
+                        raise ValueError(f"trace has no rows in {tp}")
+                    raw_off = 0
+                Sg_cur = np.zeros((dim, dim), dtype=np.float64)
+                tf.seek(raw_off)
+                step = 4096
+                for r0 in range(0, n_rows, step):
+                    nr = min(step, n_rows - r0)
+                    raw_trace = tf.read(nr * dim * 2)
+                    if len(raw_trace) != nr * dim * 2:
+                        raise ValueError(f"truncated trace data at row {r0} in {tp}")
+                    h_chunk = bf16_bytes_to_f32(raw_trace, (nr, dim))
+                    Sg_cur += (h_chunk.T @ h_chunk).astype(np.float64)
+            # Equal-weight per trace file (e.g., d=0, d=1, d=2 multi-depth covariance)
+            Sg += Sg_cur / float(n_rows)
+            total_rows += n_rows
         Sg = 0.5 * (Sg + Sg.T)
         tr_sg = float(np.trace(Sg))
         if tr_sg <= 0.0:
             raise ValueError("covariance traces have zero energy")
         Sg /= (tr_sg / float(dim))
-        print(f"[pca-cov] Accumulated Sigma_hat from {n_rows} rows (normalized tr/D = 1.0)")
+        print(f"[pca-cov] Accumulated Sigma_hat from {total_rows} rows across {len(trace_paths)} trace file(s) (normalized tr/D = 1.0)")
 
         print(f"[pca-cov] Computing exact FP64 centered Gram matrix [{dim}, {dim}] (chunk={args.chunk_rows})...")
         col_sum = np.zeros((dim,), dtype=np.float64)

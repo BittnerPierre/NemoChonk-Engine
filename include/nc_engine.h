@@ -256,7 +256,8 @@ private:
         bool precomputed_qkv_db = false,
         bool skip_wo = false,
         const uint8_t* opt_normed_fp8 = nullptr,
-        const uint8_t* opt_normed_sf_lt = nullptr);
+        const uint8_t* opt_normed_sf_lt = nullptr,
+        bool prefer_2vt_scan = false);
 
     void run_gdp_layer_lanes(
         const GdpLayerWeights& gdp,

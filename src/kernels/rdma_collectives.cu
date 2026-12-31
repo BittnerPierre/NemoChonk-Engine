@@ -3644,7 +3644,8 @@ __global__ void __launch_bounds__(160) rdma_smqa_kv_idx_ag_pack_kernel_cutlass(
     int chunk_base, int chunk_rows,
     int T, int start_pos,
     int n_full_macros, int q_tail,
-    uint32_t seq_off)
+    uint32_t seq_off,
+    int src_row_base = 0)
 {
     const uint64_t s      = rdma_next_seq(ch) + static_cast<uint64_t>(seq_off);
     const int ag_slot     = rdma_slot(s);
@@ -3653,15 +3654,16 @@ __global__ void __launch_bounds__(160) rdma_smqa_kv_idx_ag_pack_kernel_cutlass(
     const int lane        = static_cast<int>(threadIdx.x & 31);
 
     for (int r_loc = static_cast<int>(blockIdx.x); r_loc < chunk_rows; r_loc += static_cast<int>(gridDim.x)) {
-        const int oi = chunk_base + r_loc;
-        const int gt = rdma_owned_to_global_row(oi, ch.rank, n_full_macros, q_tail);
+        const int oi     = chunk_base + r_loc;
+        const int src_oi = oi - src_row_base;
+        const int gt     = rdma_owned_to_global_row(oi, ch.rank, n_full_macros, q_tail, ch.world);
         uint8_t* st_row = ch.src[ag_slot][ch.rank] + static_cast<size_t>(r_loc) * SMQA_KVIDX_PACK_BYTES;
 
         if (gt < T) {
             const int pos = start_pos + gt;
             if (warp < 4) {
                 int part = warp >> 1, group = warp & 1;
-                const __nv_bfloat16* src = qkv_owned + static_cast<int64_t>(oi) * qkv_stride + kv_col_offset + part * 256 + group * 128;
+                const __nv_bfloat16* src = qkv_owned + static_cast<int64_t>(src_oi) * qkv_stride + kv_col_offset + part * 256 + group * 128;
                 float v0 = __bfloat162float(src[lane]);
                 float v1 = __bfloat162float(src[lane + 32]);
                 float v2 = __bfloat162float(src[lane + 64]);
@@ -3687,7 +3689,7 @@ __global__ void __launch_bounds__(160) rdma_smqa_kv_idx_ag_pack_kernel_cutlass(
                     reinterpret_cast<float*>(st_row + 512)[warp] = sc;
                 }
             } else {
-                const __nv_bfloat16* k_src = idx_k_norm_owned + static_cast<int64_t>(oi) * 128;
+                const __nv_bfloat16* k_src = idx_k_norm_owned + static_cast<int64_t>(src_oi) * 128;
                 float v0 = __bfloat162float(k_src[lane]);
                 float v1 = __bfloat162float(k_src[lane + 32]);
                 float v2 = __bfloat162float(k_src[lane + 64]);
@@ -6295,9 +6297,11 @@ void launch_rdma_smqa_kv_idx_allgather(
     cudaStream_t stream)
 {
     if (T <= 0) return;
-    const int n_full_macros  = T / 512;
-    const int rem_rows       = T % 512;
-    const int q_tail         = (rem_rows > 0) ? ((rem_rows + 3) / 4) : 0;
+    const int eff_world      = (ch.world == 2) ? 2 : 4;
+    const int macro_rows     = eff_world * 128;
+    const int n_full_macros  = T / macro_rows;
+    const int rem_rows       = T % macro_rows;
+    const int q_tail         = (rem_rows > 0) ? ((rem_rows + eff_world - 1) / eff_world) : 0;
     const int n_owned_padded = n_full_macros * 128 + q_tail;
     if (n_owned_padded <= 0) return;
 
@@ -6391,6 +6395,71 @@ void launch_rdma_smqa_kv_idx_allgather_contiguous(
         rdma_smqa_kv_idx_ag_unpack_kernel_cutlass<<<grid, 256, 0, stream>>>(
             ch, kv_cache, idx_cache, page_table,
             c_base[c], c_rows[c], T_eff, start_pos_eff, n_full_macros, q_tail, static_cast<uint32_t>(c), fin);
+    };
+
+    if (n_chunks == 1) {
+        do_pack(0);
+        rdma_pipe_wait_all_1warp_kernel_cutlass<<<1, 32, 0, stream>>>(ch, 0u, c_dual[0]);
+        do_unpack(0, 0);
+    } else {
+        int pre_end = std::min(2, n_chunks - 1);
+        for (int c = 0; c < pre_end; ++c) do_pack(c);
+        for (int c = 0; c < n_chunks; ++c) {
+            rdma_pipe_wait_all_1warp_kernel_cutlass<<<1, 32, 0, stream>>>(ch, static_cast<uint32_t>(c), c_dual[c]);
+            do_unpack(c, (c == n_chunks - 1) ? c : -1);
+            if (c + 2 < n_chunks - 1) {
+                do_pack(c + 2);
+            } else if (c == n_chunks - 2) {
+                do_pack(n_chunks - 1);
+            }
+        }
+    }
+}
+
+void launch_rdma_smqa_kv_idx_allgather_owned_slice(
+    const RdmaDevChannel& ch,
+    const __nv_bfloat16* qkv_owned_slice,
+    int qkv_stride, int kv_col_offset,
+    const __nv_bfloat16* idx_k_norm_owned_slice,
+    uint8_t* kv_cache,
+    uint8_t* idx_cache,
+    const uint32_t* page_table,
+    int slice_base, int slice_rows,
+    int n_full_macros, int q_tail,
+    int T_valid, int start_pos,
+    cudaStream_t stream)
+{
+    if (slice_rows <= 0 || T_valid <= 0) return;
+
+    int max_chunk_rows = static_cast<int>(static_cast<size_t>(ch.cap) / SMQA_KVIDX_PACK_BYTES);
+    if (max_chunk_rows < 1) max_chunk_rows = 1;
+
+    int c_base[16], c_rows[16], c_dual[16];
+    int n_chunks = 0;
+    for (int off = 0; off < slice_rows; ) {
+        int cr = std::min(max_chunk_rows, slice_rows - off);
+        uint32_t nb = static_cast<uint32_t>(static_cast<size_t>(cr) * SMQA_KVIDX_PACK_BYTES);
+        c_base[n_chunks] = slice_base + off;
+        c_rows[n_chunks] = cr;
+        c_dual[n_chunks] = (ch.num_rails >= 2 && nb >= ch.dual_rail_bytes) ? 1 : 0;
+        off += cr;
+        n_chunks++;
+    }
+
+    auto do_pack = [&](int c) {
+        int grid = std::min(c_rows[c], 128);
+        rdma_smqa_kv_idx_ag_pack_kernel_cutlass<<<grid, 160, 0, stream>>>(
+            ch, qkv_owned_slice, qkv_stride, kv_col_offset, idx_k_norm_owned_slice,
+            kv_cache, idx_cache, page_table,
+            c_base[c], c_rows[c], T_valid, start_pos, n_full_macros, q_tail,
+            static_cast<uint32_t>(c), slice_base);
+    };
+    auto do_unpack = [&](int c, int fin) {
+        int grid = std::min(64, std::max(1, (c_rows[c] + 7) / 8));
+        rdma_smqa_kv_idx_ag_unpack_kernel_cutlass<<<grid, 256, 0, stream>>>(
+            ch, kv_cache, idx_cache, page_table,
+            c_base[c], c_rows[c], T_valid, start_pos, n_full_macros, q_tail,
+            static_cast<uint32_t>(c), fin);
     };
 
     if (n_chunks == 1) {
@@ -6528,9 +6597,11 @@ void launch_rdma_gdp_owner_wo_a8_rs(
     cudaStream_t stream)
 {
     if (T <= 0) return;
-    const int n_full_macros  = T / 512;
-    const int rem_rows       = T % 512;
-    const int q_tail         = (rem_rows > 0) ? ((rem_rows + 3) / 4) : 0;
+    const int eff_world      = (ch.world == 2) ? 2 : 4;
+    const int macro_rows     = eff_world * 128;
+    const int n_full_macros  = T / macro_rows;
+    const int rem_rows       = T % macro_rows;
+    const int q_tail         = (rem_rows > 0) ? ((rem_rows + eff_world - 1) / eff_world) : 0;
     const int n_owned_padded = n_full_macros * 128 + q_tail;
     if (n_owned_padded <= 0) return;
 

@@ -4693,38 +4693,35 @@ __global__ void __launch_bounds__(256, 1) fitq_a8_imma_prefill_optc_k128_256x128
         const int nm_sub_k = (lane >> 4) << 3;
         const int khalf_k  = (lane >> 3) & 1;
         #pragma unroll
-        for (int mp = 0; mp < 2; ++mp) {
-            const int m_base = m_warp_off_k + (mp << 5);
+        for (int mp = 0; mp < 4; ++mp) {
+            const int m_base = m_warp_off_k + (mp << 4);
             if (!TAIL_OPT || (m_block + m_base < M)) {
-                int32_t d[4][4][4];
+                int32_t d[4][2][4];
                 #pragma unroll
                 for (int nn = 0; nn < 4; ++nn) {
                     #pragma unroll
-                    for (int nm = 0; nm < 4; ++nm) {
+                    for (int nm = 0; nm < 2; ++nm) {
                         d[nn][nm][0] = d[nn][nm][1] = d[nn][nm][2] = d[nn][nm][3] = 0;
                     }
                 }
                 #pragma unroll
                 for (int kk = 0; kk < 4; ++kk) {
                     const int scol = ((kk << 1) | khalf_k) ^ r_lane_k;
-                    uint32_t b00, b01, b10, b11, b20, b21, b30, b31;
+                    uint32_t b00, b01, b10, b11;
                     ldmatrix_m8n8_x4_b16(b00, b01, b10, b11, &smem.pipe.a[st][m_base + nm_sub_k + r_lane_k][scol]);
-                    ldmatrix_m8n8_x4_b16(b20, b21, b30, b31, &smem.pipe.a[st][m_base + 16 + nm_sub_k + r_lane_k][scol]);
                     #pragma unroll
                     for (int nn = 0; nn < 4; ++nn) {
                         const uint4 wa = smem.pipe.w[st][kk][n_warp_tile0_k + nn][lane];
                         mma_m16n8k32_s8(d[nn][0][0], d[nn][0][1], d[nn][0][2], d[nn][0][3], wa.x, wa.y, wa.z, wa.w, b00, b01);
                         mma_m16n8k32_s8(d[nn][1][0], d[nn][1][1], d[nn][1][2], d[nn][1][3], wa.x, wa.y, wa.z, wa.w, b10, b11);
-                        mma_m16n8k32_s8(d[nn][2][0], d[nn][2][1], d[nn][2][2], d[nn][2][3], wa.x, wa.y, wa.z, wa.w, b20, b21);
-                        mma_m16n8k32_s8(d[nn][3][0], d[nn][3][1], d[nn][3][2], d[nn][3][3], wa.x, wa.y, wa.z, wa.w, b30, b31);
                     }
                 }
                 #pragma unroll
-                for (int nm = 0; nm < 4; ++nm) {
+                for (int nm = 0; nm < 2; ++nm) {
                     const int lm0 = m_base + (nm << 3) + (c_k << 1);
                     const float sc0 = smem.pipe.asc[st][lm0];
                     const float sc1 = smem.pipe.asc[st][lm0 + 1];
-                    const int nm_abs = (mp << 2) + nm;
+                    const int nm_abs = (mp << 1) + nm;
                     #pragma unroll
                     for (int nn = 0; nn < 4; ++nn) {
                         acc[nn][nm_abs][0] = fmaf(static_cast<float>(d[nn][nm][0]), sc0, acc[nn][nm_abs][0]);
@@ -11148,6 +11145,16 @@ __device__ __forceinline__ void fitq_decode_optc_s8_fq2p5_m1(
 }
 
 template <int CODE>
+__device__ __forceinline__ constexpr int fitq_static_w_words() {
+    if constexpr (CODE == 10) return 32;
+    else if constexpr (CODE == 1) return 28;
+    else if constexpr (CODE == 9) return 24;
+    else if constexpr (CODE == 11) return 36;
+    else if constexpr (CODE == 8) return 20;
+    else return 0;
+}
+
+template <int CODE>
 __device__ __forceinline__ void fitq_ragged_m128_decode_k128(
     const uint32_t* __restrict__ raw_warp,
     int dyn_code, int dyn_w_words,
@@ -11190,22 +11197,35 @@ __device__ __forceinline__ void fitq_ragged_m128_decode_k128(
             fitq_decode_optc_s8_fq2p5_m1(raw + 20, g, c, wa[kk][2], wa[kk][3]);
         }
     } else {
-        #pragma unroll
+        #pragma unroll 1
         for (int kk = 0; kk < 4; ++kk) {
             const uint32_t* raw = raw_warp + kk * (dyn_w_words << 1);
-            fitq_decode_optc_s8_dyn(dyn_code, raw,               g, c, wa[kk][0], wa[kk][1]);
-            fitq_decode_optc_s8_dyn(dyn_code, raw + dyn_w_words, g, c, wa[kk][2], wa[kk][3]);
+            uint32_t t0 = 0u, t1 = 0u, t2 = 0u, t3 = 0u;
+            switch (dyn_code) {
+                case 2:  fitq_decode_optc_s8<2>(raw, g, c, t0, t1);  fitq_decode_optc_s8<2>(raw + dyn_w_words, g, c, t2, t3);  break;
+                case 3:  fitq_decode_optc_s8<3>(raw, g, c, t0, t1);  fitq_decode_optc_s8<3>(raw + dyn_w_words, g, c, t2, t3);  break;
+                case 4:  fitq_decode_optc_s8<4>(raw, g, c, t0, t1);  fitq_decode_optc_s8<4>(raw + dyn_w_words, g, c, t2, t3);  break;
+                case 5:  fitq_decode_optc_s8<5>(raw, g, c, t0, t1);  fitq_decode_optc_s8<5>(raw + dyn_w_words, g, c, t2, t3);  break;
+                case 6:  fitq_decode_optc_s8<6>(raw, g, c, t0, t1);  fitq_decode_optc_s8<6>(raw + dyn_w_words, g, c, t2, t3);  break;
+                case 7:  fitq_decode_optc_s8<7>(raw, g, c, t0, t1);  fitq_decode_optc_s8<7>(raw + dyn_w_words, g, c, t2, t3);  break;
+                case 12: fitq_decode_optc_s8<12>(raw, g, c, t0, t1); fitq_decode_optc_s8<12>(raw + dyn_w_words, g, c, t2, t3); break;
+                default: break;
+            }
+            if (kk == 0)      { wa[0][0] = t0; wa[0][1] = t1; wa[0][2] = t2; wa[0][3] = t3; }
+            else if (kk == 1) { wa[1][0] = t0; wa[1][1] = t1; wa[1][2] = t2; wa[1][3] = t3; }
+            else if (kk == 2) { wa[2][0] = t0; wa[2][1] = t1; wa[2][2] = t2; wa[2][3] = t3; }
+            else              { wa[3][0] = t0; wa[3][1] = t1; wa[3][2] = t2; wa[3][3] = t3; }
         }
     }
 }
 
-template <int N_PAIRS>
-__device__ __forceinline__ void fitq_moe_ragged_m128_1x8_ldsm_mma_step(
-    float (&acc)[16][4],
+template <int MAX_PAIRS, int ACC_ROWS, int MIN_BREAK_P = 1>
+__device__ __forceinline__ void fitq_moe_ragged_ldsm_mma_step_t(
+    float (&acc)[ACC_ROWS][4],
     const uint32_t (&wa)[4][4],
     const uint4 (*a_stage)[8],
     const float* __restrict__ asc_stage,
-    int lane, int c)
+    int lane, int c, int n_pairs_act)
 {
     constexpr int32_t D_INIT  = 0x4B400000; // magic float 12582912.0f -> 0 I2F.F32.S32, bit-exact!
     constexpr float   MAGIC_F = 12582912.0f;
@@ -11215,7 +11235,8 @@ __device__ __forceinline__ void fitq_moe_ragged_m128_1x8_ldsm_mma_step(
     const int khalf  = (lane >> 3) & 1;
 
     #pragma unroll
-    for (int p = 0; p < N_PAIRS; ++p) {
+    for (int p = 0; p < MAX_PAIRS; ++p) {
+        if (p >= MIN_BREAK_P && p >= n_pairs_act) break;
         const int nm = p << 1;
         int32_t d[2][4];
         d[0][0] = d[0][1] = d[0][2] = d[0][3] = D_INIT;
@@ -11242,153 +11263,34 @@ __device__ __forceinline__ void fitq_moe_ragged_m128_1x8_ldsm_mma_step(
     }
 }
 
-__device__ __forceinline__ void fitq_ragged_m128_decode_k128_all(
-    const uint32_t* __restrict__ raw_warp,
-    int code, int w_words,
-    int g, int c,
-    uint32_t (&wa)[4][4])
+template <int CODE, int MAX_PAIRS>
+__device__ __forceinline__ void fitq_moe_w1_ragged_m128_kloop(
+    float (&acc)[MAX_PAIRS * 2][4],
+    FitqMoeRaggedM128LdsmSmem& pipe,
+    const uint32_t* __restrict__ x_q,
+    const float* __restrict__ x_sc,
+    const uint32_t* __restrict__ my_tile_row,
+    int cnt, int n_kb, int L, int dyn_code, int dyn_w_words)
 {
-    if (code == 10) {
-        #pragma unroll
-        for (int kk = 0; kk < 4; ++kk) {
-            const uint32_t* raw = raw_warp + kk * 64;
-            fitq_decode_optc_s8_fq4_m1(raw,      g, c, wa[kk][0], wa[kk][1]);
-            fitq_decode_optc_s8_fq4_m1(raw + 32, g, c, wa[kk][2], wa[kk][3]);
-        }
-    } else if (code == 1) {
-        #pragma unroll
-        for (int kk = 0; kk < 4; ++kk) {
-            const uint32_t* raw = raw_warp + kk * 56;
-            fitq_decode_optc_s8_fq3p5_m1(raw,      g, c, wa[kk][0], wa[kk][1]);
-            fitq_decode_optc_s8_fq3p5_m1(raw + 28, g, c, wa[kk][2], wa[kk][3]);
-        }
-    } else if (code == 9) {
-        #pragma unroll
-        for (int kk = 0; kk < 4; ++kk) {
-            const uint32_t* raw = raw_warp + kk * 48;
-            fitq_decode_optc_s8_fq3_m1(raw,      g, c, wa[kk][0], wa[kk][1]);
-            fitq_decode_optc_s8_fq3_m1(raw + 24, g, c, wa[kk][2], wa[kk][3]);
-        }
-    } else if (code == 11) {
-        #pragma unroll
-        for (int kk = 0; kk < 4; ++kk) {
-            const uint32_t* raw = raw_warp + kk * 72;
-            fitq_decode_optc_s8_fq4p5_m1(raw,      g, c, wa[kk][0], wa[kk][1]);
-            fitq_decode_optc_s8_fq4p5_m1(raw + 36, g, c, wa[kk][2], wa[kk][3]);
-        }
-    } else if (code == 8) {
-        #pragma unroll
-        for (int kk = 0; kk < 4; ++kk) {
-            const uint32_t* raw = raw_warp + kk * 40;
-            fitq_decode_optc_s8_fq2p5_m1(raw,      g, c, wa[kk][0], wa[kk][1]);
-            fitq_decode_optc_s8_fq2p5_m1(raw + 20, g, c, wa[kk][2], wa[kk][3]);
-        }
-    } else {
-        #pragma unroll 1
-        for (int kk = 0; kk < 4; ++kk) {
-            const uint32_t* raw = raw_warp + kk * (w_words << 1);
-            uint32_t t0 = 0u, t1 = 0u, t2 = 0u, t3 = 0u;
-            switch (code) {
-                case 2:  fitq_decode_optc_s8<2>(raw, g, c, t0, t1);  fitq_decode_optc_s8<2>(raw + w_words, g, c, t2, t3);  break;
-                case 3:  fitq_decode_optc_s8<3>(raw, g, c, t0, t1);  fitq_decode_optc_s8<3>(raw + w_words, g, c, t2, t3);  break;
-                case 4:  fitq_decode_optc_s8<4>(raw, g, c, t0, t1);  fitq_decode_optc_s8<4>(raw + w_words, g, c, t2, t3);  break;
-                case 5:  fitq_decode_optc_s8<5>(raw, g, c, t0, t1);  fitq_decode_optc_s8<5>(raw + w_words, g, c, t2, t3);  break;
-                case 6:  fitq_decode_optc_s8<6>(raw, g, c, t0, t1);  fitq_decode_optc_s8<6>(raw + w_words, g, c, t2, t3);  break;
-                case 7:  fitq_decode_optc_s8<7>(raw, g, c, t0, t1);  fitq_decode_optc_s8<7>(raw + w_words, g, c, t2, t3);  break;
-                case 12: fitq_decode_optc_s8<12>(raw, g, c, t0, t1); fitq_decode_optc_s8<12>(raw + w_words, g, c, t2, t3); break;
-                default: break;
-            }
-            if (kk == 0)      { wa[0][0] = t0; wa[0][1] = t1; wa[0][2] = t2; wa[0][3] = t3; }
-            else if (kk == 1) { wa[1][0] = t0; wa[1][1] = t1; wa[1][2] = t2; wa[1][3] = t3; }
-            else if (kk == 2) { wa[2][0] = t0; wa[2][1] = t1; wa[2][2] = t2; wa[2][3] = t3; }
-            else              { wa[3][0] = t0; wa[3][1] = t1; wa[3][2] = t2; wa[3][3] = t3; }
-        }
-    }
-}
-
-__global__ void __launch_bounds__(256, 2) fitq_moe_w1_ragged_prefill128_ldsm_kernel_cutlass(
-    const uint32_t* __restrict__ x_q,            // [T, L/4]
-    const float* __restrict__ x_sc,              // [T, L/128]
-    const float* __restrict__ x_sum,             // [T]
-    const int32_t* __restrict__ gather_tok,      // [total_slots]
-    const FitqChunkMeta* __restrict__ chunks,
-    const int32_t* __restrict__ d_num_chunks,
-    const FitqExpertMeta* __restrict__ exp_meta, // [E]
-    const uint32_t* __restrict__ w1_streams,     // flat pool
-    const float* __restrict__ w1_srow,           // flat pool
-    const uint32_t* __restrict__ w1_sign_out,    // flat pool
-    const uint32_t* __restrict__ w2_sign_in,     // flat pool
-    uint32_t* __restrict__ inter_q,              // [total_slots, H_max/4]
-    float* __restrict__ inter_sc,                // [total_slots, H_max/128]
-    float* __restrict__ inter_bsum,              // [total_slots, H_max/128]
-    int H_max, int L, float clamp_scale)
-{
-    const int ch_idx = blockIdx.y;
-    if (ch_idx >= d_num_chunks[0]) return;
-    const FitqChunkMeta cm = chunks[ch_idx];
-    const int eid   = cm.expert_id;
-    const int start = cm.start;
-    const int cnt   = cm.count; // 1..128
-
-    const FitqExpertMeta meta = exp_meta[eid];
-    const int h_e = static_cast<int>(meta.h_local);
-    const int blk = blockIdx.x;
-    if ((blk << 7) >= h_e) return;
-
-    const int w1_code = static_cast<int>(meta.w1_code);
-    const int w_words = fitq_code_words_dev(w1_code);
-    if (w_words <= 0) return;
-
-    const float cr1 = fitq_code_centre_res_dev(w1_code);
-
-    extern __shared__ __align__(16) uint8_t smem_raw[];
-    FitqMoeRaggedM128LdsmSmem& pipe = *reinterpret_cast<FitqMoeRaggedM128LdsmSmem*>(smem_raw);
-    float (*z_smem)[132] = reinterpret_cast<float (*)[132]>(smem_raw);
-
-    const int tid     = threadIdx.x;
-    const int warp_id = tid >> 5;
-    const int lane    = tid & 31;
-    const int g       = lane >> 2;
-    const int c       = lane & 3;
-
-    const int k_tiles    = L >> 4;
-    const int n_kb       = L >> 7;
+    constexpr int STATIC_W  = fitq_static_w_words<CODE>();
+    const int tid        = threadIdx.x;
+    const int warp_id    = tid >> 5;
+    const int lane       = tid & 31;
+    const int g          = lane >> 2;
+    const int c          = lane & 3;
+    const int base_row   = tid >> 3;
+    const int col        = tid & 7;
+    const int a_scol     = col ^ (base_row & 7);
     const int k_q_stride = L >> 2;
-
-    if (tid < 128) {
-        pipe.tok[tid]    = (tid < cnt) ? gather_tok[start + tid] : -1;
-        pipe.asc[0][tid] = 0.0f;
-        pipe.asc[1][tid] = 0.0f;
-    }
-    if (lane < 8) {
-        const uint4 z4 = make_uint4(0u, 0u, 0u, 0u);
-        for (int row = cnt + warp_id; row < 128; row += 8) {
-            pipe.a[0][row][lane] = z4;
-            pipe.a[1][row][lane] = z4;
-        }
-    }
-    __syncthreads();
-
-    const int base_row = tid >> 3;
-    const int col      = tid & 7;
-    const int a_scol   = col ^ (base_row & 7);
-    const int my_nt    = (blk << 3) + warp_id;
-    const uint32_t* my_tile_row = w1_streams + meta.w1_stream_off
-        + static_cast<int64_t>(my_nt) * k_tiles * w_words;
-
-    float acc[16][4];
-    #pragma unroll
-    for (int nm = 0; nm < 16; ++nm) {
-        acc[nm][0] = acc[nm][1] = acc[nm][2] = acc[nm][3] = 0.0f;
-    }
-
-    const int n_act_exact = (cnt + 7) >> 3;
-    const int k128_v4     = w_words << 1;
+    const int w_words    = (STATIC_W > 0) ? STATIC_W : dyn_w_words;
+    const int k128_v4    = w_words << 1;
+    const int n_pairs_act = (cnt + 15) >> 4;
+    const int n_a_iters   = (MAX_PAIRS <= 4) ? 2 : 4;
 
     auto issue_a_asc = [&](int kb, int st) {
         const uint32_t* xq_kb = x_q + (col << 2) + (kb << 5);
-        #pragma unroll 1
-        for (int p = 0; p < 4; ++p) {
+        #pragma unroll
+        for (int p = 0; p < n_a_iters; ++p) {
             const int r = base_row + (p << 5);
             if (r < cnt) {
                 cp_async_cg_l2_256(&pipe.a[st][r][a_scol], xq_kb + static_cast<int64_t>(pipe.tok[r]) * k_q_stride);
@@ -11401,37 +11303,100 @@ __global__ void __launch_bounds__(256, 2) fitq_moe_w1_ragged_prefill128_ldsm_ker
     auto issue_raw = [&](int kb) {
         const uint32_t* wsrc = my_tile_row + static_cast<int64_t>(kb << 3) * w_words;
         uint32_t* wdst = pipe.raw[warp_id];
-        if (lane < k128_v4)      cp_async_cg_l2_256(wdst + (lane << 2),       wsrc + (lane << 2));
-        if (lane + 32 < k128_v4) cp_async_cg_l2_256(wdst + 128 + (lane << 2), wsrc + 128 + (lane << 2));
-        if (lane + 64 < k128_v4) cp_async_cg_l2_256(wdst + 256 + (lane << 2), wsrc + 256 + (lane << 2));
+        if constexpr (STATIC_W > 0) {
+            cp_async_cg_l2_256(wdst + (lane << 2), wsrc + (lane << 2));
+            if (lane + 32 < (STATIC_W << 1)) cp_async_cg_l2_256(wdst + 128 + (lane << 2), wsrc + 128 + (lane << 2));
+            if constexpr ((STATIC_W << 1) > 64) {
+                if (lane + 64 < (STATIC_W << 1)) cp_async_cg_l2_256(wdst + 256 + (lane << 2), wsrc + 256 + (lane << 2));
+            }
+        } else {
+            if (lane < k128_v4)      cp_async_cg_l2_256(wdst + (lane << 2),       wsrc + (lane << 2));
+            if (lane + 32 < k128_v4) cp_async_cg_l2_256(wdst + 128 + (lane << 2), wsrc + 128 + (lane << 2));
+            if (lane + 64 < k128_v4) cp_async_cg_l2_256(wdst + 256 + (lane << 2), wsrc + 256 + (lane << 2));
+        }
     };
 
     issue_a_asc(0, 0);
     issue_raw(0);
     cp_async_commit();
-    int st = 0, nxt = 1;
+    constexpr int MIN_BP = (MAX_PAIRS == 8) ? 5 : 1;
     for (int kb = 0; kb < n_kb; ++kb) {
+        const int st = kb & 1;
         cp_async_wait<0>();
         __syncthreads();
         if (kb + 1 < n_kb) {
-            issue_a_asc(kb + 1, nxt);
+            issue_a_asc(kb + 1, st ^ 1);
         }
 
         uint32_t wa[4][4];
-        fitq_ragged_m128_decode_k128_all(pipe.raw[warp_id], w1_code, w_words, g, c, wa);
+        fitq_ragged_m128_decode_k128<CODE>(pipe.raw[warp_id], dyn_code, dyn_w_words, g, c, wa);
         __syncwarp();
         if (kb + 1 < n_kb) {
             issue_raw(kb + 1);
             cp_async_commit();
         }
 
-        if (cnt > 64) fitq_moe_ragged_m128_1x8_ldsm_mma_step<8>(acc, wa, pipe.a[st], pipe.asc[st], lane, c);
-        else          fitq_moe_ragged_m128_1x8_ldsm_mma_step<4>(acc, wa, pipe.a[st], pipe.asc[st], lane, c);
+        fitq_moe_ragged_ldsm_mma_step_t<MAX_PAIRS, MAX_PAIRS * 2, MIN_BP>(acc, wa, pipe.a[st], pipe.asc[st], lane, c, n_pairs_act);
+    }
+}
 
-        st ^= 1; nxt ^= 1;
+template <int MAX_PAIRS>
+__device__ __forceinline__ void fitq_moe_w1_ragged_m128_body(
+    FitqMoeRaggedM128LdsmSmem& pipe,
+    float (*z_smem)[132],
+    const uint32_t* __restrict__ x_q,
+    const float* __restrict__ x_sc,
+    const float* __restrict__ x_sum,
+    const FitqChunkMeta* __restrict__ chunks,
+    const FitqExpertMeta* __restrict__ exp_meta,
+    const uint32_t* __restrict__ w1_streams,
+    const float* __restrict__ w1_srow,
+    const uint32_t* __restrict__ w1_sign_out,
+    const uint32_t* __restrict__ w2_sign_in,
+    uint32_t* __restrict__ inter_q,
+    float* __restrict__ inter_sc,
+    float* __restrict__ inter_bsum,
+    int cnt, int H_max, int L, float clamp_scale)
+{
+    const int tid     = threadIdx.x;
+    const int warp_id = tid >> 5;
+    const int lane    = tid & 31;
+    const int g       = lane >> 2;
+    const int c       = lane & 3;
+    const int n_kb    = L >> 7;
+
+    float acc[MAX_PAIRS * 2][4];
+    #pragma unroll
+    for (int nm = 0; nm < MAX_PAIRS * 2; ++nm) {
+        acc[nm][0] = acc[nm][1] = acc[nm][2] = acc[nm][3] = 0.0f;
     }
 
-    // Apply x_sum centre residual in registers while pipe.tok & pipe.asc[0] are still valid (0 extra SMEM!)
+    {
+        const FitqChunkMeta cm = chunks[blockIdx.y];
+        const FitqExpertMeta meta = exp_meta[cm.expert_id];
+        const int w1_code = static_cast<int>(meta.w1_code);
+        const int w_words = fitq_code_words_dev(w1_code);
+        const int my_nt   = (static_cast<int>(blockIdx.x) << 3) + warp_id;
+        const uint32_t* my_tile_row = w1_streams + meta.w1_stream_off
+            + static_cast<int64_t>(my_nt) * (L >> 4) * w_words;
+        switch (w1_code) {
+            case 10: fitq_moe_w1_ragged_m128_kloop<10, MAX_PAIRS>(acc, pipe, x_q, x_sc, my_tile_row, cnt, n_kb, L, 10, 32); break;
+            case 1:  fitq_moe_w1_ragged_m128_kloop<1,  MAX_PAIRS>(acc, pipe, x_q, x_sc, my_tile_row, cnt, n_kb, L, 1,  28); break;
+            case 9:  fitq_moe_w1_ragged_m128_kloop<9,  MAX_PAIRS>(acc, pipe, x_q, x_sc, my_tile_row, cnt, n_kb, L, 9,  24); break;
+            case 11: fitq_moe_w1_ragged_m128_kloop<11, MAX_PAIRS>(acc, pipe, x_q, x_sc, my_tile_row, cnt, n_kb, L, 11, 36); break;
+            case 8:  fitq_moe_w1_ragged_m128_kloop<8,  MAX_PAIRS>(acc, pipe, x_q, x_sc, my_tile_row, cnt, n_kb, L, 8,  20); break;
+            default: fitq_moe_w1_ragged_m128_kloop<0,  MAX_PAIRS>(acc, pipe, x_q, x_sc, my_tile_row, cnt, n_kb, L, w1_code, w_words); break;
+        }
+    }
+
+    // Re-read compact chunk/expert metadata after K-loop so none of it occupies hot-loop registers!
+    const FitqChunkMeta cm    = chunks[blockIdx.y];
+    const int start           = cm.start;
+    const FitqExpertMeta meta = exp_meta[cm.expert_id];
+    const int blk             = blockIdx.x;
+    const int n_act_exact     = (cnt + 7) >> 3;
+    const float cr1           = fitq_code_centre_res_dev(static_cast<int>(meta.w1_code));
+
     if (cr1 != 0.0f) {
         __syncthreads();
         if (tid < cnt) {
@@ -11440,7 +11405,7 @@ __global__ void __launch_bounds__(256, 2) fitq_moe_w1_ragged_prefill128_ldsm_ker
         }
         __syncthreads();
         #pragma unroll
-        for (int nm = 0; nm < 16; ++nm) {
+        for (int nm = 0; nm < MAX_PAIRS * 2; ++nm) {
             if (nm >= n_act_exact) break;
             const int lm0 = (nm << 3) + (c << 1);
             const float xs0 = (lm0 < cnt)     ? pipe.asc[0][lm0]     : 0.0f;
@@ -11511,7 +11476,7 @@ __global__ void __launch_bounds__(256, 2) fitq_moe_w1_ragged_prefill128_ldsm_ker
     __syncthreads();
     write_half(0, min(cnt, 64));
 
-    if (cnt > 64) {
+    if constexpr (MAX_PAIRS > 4) {
         __syncthreads();
         const int lim1 = n_act_exact - 8;
         #pragma unroll
@@ -11528,55 +11493,41 @@ __global__ void __launch_bounds__(256, 2) fitq_moe_w1_ragged_prefill128_ldsm_ker
     }
 }
 
-template <bool WRITE_OG>
-__global__ void __launch_bounds__(256, 2) fitq_moe_w2_ragged_prefill128_ldsm_kernel_cutlass(
-    const uint32_t* __restrict__ inter_q,        // [total_slots, H_max/4]
-    const float* __restrict__ inter_sc,          // [total_slots, H_max/128]
-    const float* __restrict__ inter_bsum,        // [total_slots, H_max/128]
+__global__ void __launch_bounds__(256, 2) fitq_moe_w1_ragged_prefill128_ldsm_kernel_cutlass(
+    const uint32_t* __restrict__ x_q,            // [T, L/4]
+    const float* __restrict__ x_sc,              // [T, L/128]
+    const float* __restrict__ x_sum,             // [T]
+    const int32_t* __restrict__ gather_tok,      // [total_slots]
     const FitqChunkMeta* __restrict__ chunks,
     const int32_t* __restrict__ d_num_chunks,
-    const int32_t* __restrict__ gather_tok,
-    const float* __restrict__ gather_wt,
     const FitqExpertMeta* __restrict__ exp_meta, // [E]
-    const uint32_t* __restrict__ w2_streams,     // flat pool
-    const float* __restrict__ w2_srow,           // [E, L]
-    const uint32_t* __restrict__ w2_sign_out,    // [E, L/32]
-    float* __restrict__ out_accum_f32,           // [T, L] (used when !WRITE_OG)
-    __nv_bfloat16* __restrict__ o_grouped,       // [total_slots, L] (used when WRITE_OG)
-    int H_max, int L)
+    const uint32_t* __restrict__ w1_streams,     // flat pool
+    const float* __restrict__ w1_srow,           // flat pool
+    const uint32_t* __restrict__ w1_sign_out,    // flat pool
+    const uint32_t* __restrict__ w2_sign_in,     // flat pool
+    uint32_t* __restrict__ inter_q,              // [total_slots, H_max/4]
+    float* __restrict__ inter_sc,                // [total_slots, H_max/128]
+    float* __restrict__ inter_bsum,              // [total_slots, H_max/128]
+    int H_max, int L, float clamp_scale)
 {
     const int ch_idx = blockIdx.y;
     if (ch_idx >= d_num_chunks[0]) return;
     const FitqChunkMeta cm = chunks[ch_idx];
-    const int eid   = cm.expert_id;
-    const int start = cm.start;
-    const int cnt   = cm.count; // 1..128
-
-    const FitqExpertMeta meta = exp_meta[eid];
-    const int h_e     = static_cast<int>(meta.h_local);
-    const int w2_code = static_cast<int>(meta.w2_code);
-    const int w_words = fitq_code_words_dev(w2_code);
-    if (w_words <= 0) return;
-
-    const float cr2 = fitq_code_centre_res_dev(w2_code);
+    const int cnt = cm.count; // 1..128
+    const FitqExpertMeta meta = exp_meta[cm.expert_id];
+    if ((static_cast<int>(blockIdx.x) << 7) >= static_cast<int>(meta.h_local)) return;
+    if (fitq_code_words_dev(static_cast<int>(meta.w1_code)) <= 0) return;
 
     extern __shared__ __align__(16) uint8_t smem_raw[];
     FitqMoeRaggedM128LdsmSmem& pipe = *reinterpret_cast<FitqMoeRaggedM128LdsmSmem*>(smem_raw);
     float (*z_smem)[132] = reinterpret_cast<float (*)[132]>(smem_raw);
 
-    const int blk     = blockIdx.x;
     const int tid     = threadIdx.x;
     const int warp_id = tid >> 5;
     const int lane    = tid & 31;
-    const int g       = lane >> 2;
-    const int c       = lane & 3;
-
-    const int k_tiles     = h_e >> 4;
-    const int n_kb        = h_e >> 7;
-    const int k_q_stride  = H_max >> 2;
-    const int k_sc_stride = H_max >> 7;
 
     if (tid < 128) {
+        pipe.tok[tid]    = (tid < cnt) ? gather_tok[cm.start + tid] : -1;
         pipe.asc[0][tid] = 0.0f;
         pipe.asc[1][tid] = 0.0f;
     }
@@ -11589,26 +11540,49 @@ __global__ void __launch_bounds__(256, 2) fitq_moe_w2_ragged_prefill128_ldsm_ker
     }
     __syncthreads();
 
-    const int base_row = tid >> 3;
-    const int col      = tid & 7;
-    const int a_scol   = col ^ (base_row & 7);
-    const int my_nt    = (blk << 3) + warp_id;
-    const uint32_t* my_tile_row = w2_streams + meta.w2_stream_off
-        + static_cast<int64_t>(my_nt) * k_tiles * w_words;
-
-    float acc[16][4];
-    #pragma unroll
-    for (int nm = 0; nm < 16; ++nm) {
-        acc[nm][0] = acc[nm][1] = acc[nm][2] = acc[nm][3] = 0.0f;
+    if (cnt <= 64) {
+        fitq_moe_w1_ragged_m128_body<4>(
+            pipe, z_smem, x_q, x_sc, x_sum, chunks, exp_meta,
+            w1_streams, w1_srow, w1_sign_out, w2_sign_in,
+            inter_q, inter_sc, inter_bsum, cnt, H_max, L, clamp_scale);
+    } else {
+        fitq_moe_w1_ragged_m128_body<8>(
+            pipe, z_smem, x_q, x_sc, x_sum, chunks, exp_meta,
+            w1_streams, w1_srow, w1_sign_out, w2_sign_in,
+            inter_q, inter_sc, inter_bsum, cnt, H_max, L, clamp_scale);
     }
+}
 
-    const int n_act_exact = (cnt + 7) >> 3;
+template <int CODE, int MAX_PAIRS>
+__device__ __forceinline__ void fitq_moe_w2_ragged_m128_kloop(
+    float (&acc)[MAX_PAIRS * 2][4],
+    FitqMoeRaggedM128LdsmSmem& pipe,
+    const uint32_t* __restrict__ inter_q,
+    const float* __restrict__ inter_sc,
+    const uint32_t* __restrict__ my_tile_row,
+    int start, int cnt, int n_kb, int H_max, int dyn_code, int dyn_w_words)
+{
+    if (n_kb <= 0) return;
+    constexpr int STATIC_W = fitq_static_w_words<CODE>();
+    const int tid         = threadIdx.x;
+    const int warp_id     = tid >> 5;
+    const int lane        = tid & 31;
+    const int g           = lane >> 2;
+    const int c           = lane & 3;
+    const int base_row    = tid >> 3;
+    const int col         = tid & 7;
+    const int a_scol      = col ^ (base_row & 7);
+    const int k_q_stride  = H_max >> 2;
+    const int k_sc_stride = H_max >> 7;
+    const int w_words     = (STATIC_W > 0) ? STATIC_W : dyn_w_words;
     const int k128_v4     = w_words << 1;
+    const int n_pairs_act = (cnt + 15) >> 4;
+    const int n_a_iters   = (MAX_PAIRS <= 4) ? 2 : 4;
 
     auto issue_a_asc = [&](int kb, int st) {
         const uint32_t* iq_kb = inter_q + (col << 2) + (kb << 5);
-        #pragma unroll 1
-        for (int p = 0; p < 4; ++p) {
+        #pragma unroll
+        for (int p = 0; p < n_a_iters; ++p) {
             const int r = base_row + (p << 5);
             if (r < cnt) {
                 cp_async_cg_l2_256(&pipe.a[st][r][a_scol], iq_kb + static_cast<int64_t>(start + r) * k_q_stride);
@@ -11621,39 +11595,103 @@ __global__ void __launch_bounds__(256, 2) fitq_moe_w2_ragged_prefill128_ldsm_ker
     auto issue_raw = [&](int kb) {
         const uint32_t* wsrc = my_tile_row + static_cast<int64_t>(kb << 3) * w_words;
         uint32_t* wdst = pipe.raw[warp_id];
-        if (lane < k128_v4)      cp_async_cg_l2_256(wdst + (lane << 2),       wsrc + (lane << 2));
-        if (lane + 32 < k128_v4) cp_async_cg_l2_256(wdst + 128 + (lane << 2), wsrc + 128 + (lane << 2));
-        if (lane + 64 < k128_v4) cp_async_cg_l2_256(wdst + 256 + (lane << 2), wsrc + 256 + (lane << 2));
+        if constexpr (STATIC_W > 0) {
+            cp_async_cg_l2_256(wdst + (lane << 2), wsrc + (lane << 2));
+            if (lane + 32 < (STATIC_W << 1)) cp_async_cg_l2_256(wdst + 128 + (lane << 2), wsrc + 128 + (lane << 2));
+            if constexpr ((STATIC_W << 1) > 64) {
+                if (lane + 64 < (STATIC_W << 1)) cp_async_cg_l2_256(wdst + 256 + (lane << 2), wsrc + 256 + (lane << 2));
+            }
+        } else {
+            if (lane < k128_v4)      cp_async_cg_l2_256(wdst + (lane << 2),       wsrc + (lane << 2));
+            if (lane + 32 < k128_v4) cp_async_cg_l2_256(wdst + 128 + (lane << 2), wsrc + 128 + (lane << 2));
+            if (lane + 64 < k128_v4) cp_async_cg_l2_256(wdst + 256 + (lane << 2), wsrc + 256 + (lane << 2));
+        }
     };
 
-    if (n_kb > 0) {
-        issue_a_asc(0, 0);
-        issue_raw(0);
-        cp_async_commit();
-        int st = 0, nxt = 1;
-        for (int kb = 0; kb < n_kb; ++kb) {
-            cp_async_wait<0>();
-            __syncthreads();
-            if (kb + 1 < n_kb) {
-                issue_a_asc(kb + 1, nxt);
-            }
+    issue_a_asc(0, 0);
+    issue_raw(0);
+    cp_async_commit();
+    constexpr int MIN_BP = (MAX_PAIRS == 8) ? 5 : 1;
+    for (int kb = 0; kb < n_kb; ++kb) {
+        const int st = kb & 1;
+        cp_async_wait<0>();
+        __syncthreads();
+        if (kb + 1 < n_kb) {
+            issue_a_asc(kb + 1, st ^ 1);
+        }
 
-            uint32_t wa[4][4];
-            fitq_ragged_m128_decode_k128_all(pipe.raw[warp_id], w2_code, w_words, g, c, wa);
-            __syncwarp();
-            if (kb + 1 < n_kb) {
-                issue_raw(kb + 1);
-                cp_async_commit();
-            }
+        uint32_t wa[4][4];
+        fitq_ragged_m128_decode_k128<CODE>(pipe.raw[warp_id], dyn_code, dyn_w_words, g, c, wa);
+        __syncwarp();
+        if (kb + 1 < n_kb) {
+            issue_raw(kb + 1);
+            cp_async_commit();
+        }
 
-            if (cnt > 64) fitq_moe_ragged_m128_1x8_ldsm_mma_step<8>(acc, wa, pipe.a[st], pipe.asc[st], lane, c);
-            else          fitq_moe_ragged_m128_1x8_ldsm_mma_step<4>(acc, wa, pipe.a[st], pipe.asc[st], lane, c);
+        fitq_moe_ragged_ldsm_mma_step_t<MAX_PAIRS, MAX_PAIRS * 2, MIN_BP>(acc, wa, pipe.a[st], pipe.asc[st], lane, c, n_pairs_act);
+    }
+}
 
-            st ^= 1; nxt ^= 1;
+template <bool WRITE_OG, int MAX_PAIRS>
+__device__ __forceinline__ void fitq_moe_w2_ragged_m128_body(
+    FitqMoeRaggedM128LdsmSmem& pipe,
+    float (*z_smem)[132],
+    const uint32_t* __restrict__ inter_q,
+    const float* __restrict__ inter_sc,
+    const float* __restrict__ inter_bsum,
+    const FitqChunkMeta* __restrict__ chunks,
+    const int32_t* __restrict__ gather_tok,
+    const float* __restrict__ gather_wt,
+    const FitqExpertMeta* __restrict__ exp_meta,
+    const uint32_t* __restrict__ w2_streams,
+    const float* __restrict__ w2_srow,
+    const uint32_t* __restrict__ w2_sign_out,
+    float* __restrict__ out_accum_f32,
+    __nv_bfloat16* __restrict__ o_grouped,
+    int cnt, int H_max, int L)
+{
+    const int tid     = threadIdx.x;
+    const int warp_id = tid >> 5;
+    const int lane    = tid & 31;
+    const int g       = lane >> 2;
+    const int c       = lane & 3;
+
+    float acc[MAX_PAIRS * 2][4];
+    #pragma unroll
+    for (int nm = 0; nm < MAX_PAIRS * 2; ++nm) {
+        acc[nm][0] = acc[nm][1] = acc[nm][2] = acc[nm][3] = 0.0f;
+    }
+
+    {
+        const FitqChunkMeta cm = chunks[blockIdx.y];
+        const FitqExpertMeta meta = exp_meta[cm.expert_id];
+        const int h_e     = static_cast<int>(meta.h_local);
+        const int w2_code = static_cast<int>(meta.w2_code);
+        const int w_words = fitq_code_words_dev(w2_code);
+        const int n_kb    = h_e >> 7;
+        const int my_nt   = (static_cast<int>(blockIdx.x) << 3) + warp_id;
+        const uint32_t* my_tile_row = w2_streams + meta.w2_stream_off
+            + static_cast<int64_t>(my_nt) * (h_e >> 4) * w_words;
+        switch (w2_code) {
+            case 10: fitq_moe_w2_ragged_m128_kloop<10, MAX_PAIRS>(acc, pipe, inter_q, inter_sc, my_tile_row, cm.start, cnt, n_kb, H_max, 10, 32); break;
+            case 1:  fitq_moe_w2_ragged_m128_kloop<1,  MAX_PAIRS>(acc, pipe, inter_q, inter_sc, my_tile_row, cm.start, cnt, n_kb, H_max, 1,  28); break;
+            case 9:  fitq_moe_w2_ragged_m128_kloop<9,  MAX_PAIRS>(acc, pipe, inter_q, inter_sc, my_tile_row, cm.start, cnt, n_kb, H_max, 9,  24); break;
+            case 11: fitq_moe_w2_ragged_m128_kloop<11, MAX_PAIRS>(acc, pipe, inter_q, inter_sc, my_tile_row, cm.start, cnt, n_kb, H_max, 11, 36); break;
+            case 8:  fitq_moe_w2_ragged_m128_kloop<8,  MAX_PAIRS>(acc, pipe, inter_q, inter_sc, my_tile_row, cm.start, cnt, n_kb, H_max, 8,  20); break;
+            default: fitq_moe_w2_ragged_m128_kloop<0,  MAX_PAIRS>(acc, pipe, inter_q, inter_sc, my_tile_row, cm.start, cnt, n_kb, H_max, w2_code, w_words); break;
         }
     }
 
-    // Apply exact sequential inter_bsum centre residual only for the ~14.5% of W2 experts with cr2 != 0 (0 extra SMEM!)
+    const FitqChunkMeta cm    = chunks[blockIdx.y];
+    const int eid             = cm.expert_id;
+    const int start           = cm.start;
+    const FitqExpertMeta meta = exp_meta[eid];
+    const int blk             = blockIdx.x;
+    const int n_kb            = static_cast<int>(meta.h_local) >> 7;
+    const int k_sc_stride     = H_max >> 7;
+    const int n_act_exact     = (cnt + 7) >> 3;
+    const float cr2           = fitq_code_centre_res_dev(static_cast<int>(meta.w2_code));
+
     if (cr2 != 0.0f && n_kb > 0) {
         __syncthreads();
         if (tid < cnt) {
@@ -11664,7 +11702,7 @@ __global__ void __launch_bounds__(256, 2) fitq_moe_w2_ragged_prefill128_ldsm_ker
         }
         __syncthreads();
         #pragma unroll
-        for (int nm = 0; nm < 16; ++nm) {
+        for (int nm = 0; nm < MAX_PAIRS * 2; ++nm) {
             if (nm >= n_act_exact) break;
             const int lm0 = (nm << 3) + (c << 1);
             const float bs0 = (lm0 < cnt)     ? pipe.asc[0][lm0]     : 0.0f;
@@ -11725,7 +11763,7 @@ __global__ void __launch_bounds__(256, 2) fitq_moe_w2_ragged_prefill128_ldsm_ker
     __syncthreads();
     write_rows(0, min(cnt, 64));
 
-    if (cnt > 64) {
+    if constexpr (MAX_PAIRS > 4) {
         __syncthreads();
         const int lim1 = n_act_exact - 8;
         #pragma unroll
@@ -11739,6 +11777,62 @@ __global__ void __launch_bounds__(256, 2) fitq_moe_w2_ragged_prefill128_ldsm_ker
         }
         __syncthreads();
         write_rows(64, cnt - 64);
+    }
+}
+
+template <bool WRITE_OG>
+__global__ void __launch_bounds__(256, 2) fitq_moe_w2_ragged_prefill128_ldsm_kernel_cutlass(
+    const uint32_t* __restrict__ inter_q,        // [total_slots, H_max/4]
+    const float* __restrict__ inter_sc,          // [total_slots, H_max/128]
+    const float* __restrict__ inter_bsum,        // [total_slots, H_max/128]
+    const FitqChunkMeta* __restrict__ chunks,
+    const int32_t* __restrict__ d_num_chunks,
+    const int32_t* __restrict__ gather_tok,
+    const float* __restrict__ gather_wt,
+    const FitqExpertMeta* __restrict__ exp_meta, // [E]
+    const uint32_t* __restrict__ w2_streams,     // flat pool
+    const float* __restrict__ w2_srow,           // [E, L]
+    const uint32_t* __restrict__ w2_sign_out,    // [E, L/32]
+    float* __restrict__ out_accum_f32,           // [T, L] (used when !WRITE_OG)
+    __nv_bfloat16* __restrict__ o_grouped,       // [total_slots, L] (used when WRITE_OG)
+    int H_max, int L)
+{
+    const int ch_idx = blockIdx.y;
+    if (ch_idx >= d_num_chunks[0]) return;
+    const FitqChunkMeta cm = chunks[ch_idx];
+    const int cnt = cm.count; // 1..128
+    const FitqExpertMeta meta = exp_meta[cm.expert_id];
+    if (fitq_code_words_dev(static_cast<int>(meta.w2_code)) <= 0) return;
+
+    extern __shared__ __align__(16) uint8_t smem_raw[];
+    FitqMoeRaggedM128LdsmSmem& pipe = *reinterpret_cast<FitqMoeRaggedM128LdsmSmem*>(smem_raw);
+    float (*z_smem)[132] = reinterpret_cast<float (*)[132]>(smem_raw);
+
+    const int tid     = threadIdx.x;
+    const int warp_id = tid >> 5;
+    const int lane    = tid & 31;
+
+    if (tid < 128) {
+        pipe.asc[0][tid] = 0.0f;
+        pipe.asc[1][tid] = 0.0f;
+    }
+    if (lane < 8) {
+        const uint4 z4 = make_uint4(0u, 0u, 0u, 0u);
+        for (int row = cnt + warp_id; row < 128; row += 8) {
+            pipe.a[0][row][lane] = z4;
+            pipe.a[1][row][lane] = z4;
+        }
+    }
+    __syncthreads();
+
+    if (cnt <= 64) {
+        fitq_moe_w2_ragged_m128_body<WRITE_OG, 4>(
+            pipe, z_smem, inter_q, inter_sc, inter_bsum, chunks, gather_tok, gather_wt,
+            exp_meta, w2_streams, w2_srow, w2_sign_out, out_accum_f32, o_grouped, cnt, H_max, L);
+    } else {
+        fitq_moe_w2_ragged_m128_body<WRITE_OG, 8>(
+            pipe, z_smem, inter_q, inter_sc, inter_bsum, chunks, gather_tok, gather_wt,
+            exp_meta, w2_streams, w2_srow, w2_sign_out, out_accum_f32, o_grouped, cnt, H_max, L);
     }
 }
 
@@ -13618,7 +13712,7 @@ void launch_moe_fitq2_latent(
             : std::min(FITQ_MOE_MAX_CHUNKS, (total_slots >> 6) + experts.num_experts);
         dim3 g_w1(H >> 7, max_cm);
         if (use_ldsm) {
-            // Round 34 P1: Unified true 2-CTA/SM LDSM covers ALL 12 FITQ2 codes in ONE launch!
+            // Round 34 P1 + Round 35 W1: Unified true 2-CTA/SM LDSM (hoisted CODE, 16-row rounding, 0 hot spills, preserves 1+1 GDP co-residency)!
             fitq_moe_w1_ragged_prefill128_ldsm_kernel_cutlass<<<g_w1, 256, FITQ_MOE_RAGGED_M128_LDSM_SMEM_BYTES, stream>>>(
                 ws.a8_q, ws.a8_scale, ws.a8_sum, gather_idx_scratch, ws.d_chunks128, ws.d_num_chunks128,
                 experts.fitq_expert_meta, experts.fitq_w1_streams, experts.fitq_w1_srow,

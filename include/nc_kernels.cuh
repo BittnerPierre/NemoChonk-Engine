@@ -708,7 +708,8 @@ void launch_gdp_fused_conv_wy(
     int macro_chunks_override = 0,
     int persist_l2_override   = -1,  // -1 = auto, 0 = off, 1 = on
     int n_heads               = 24,
-    float decay_lower_bound   = -1e9f);
+    float decay_lower_bound   = -1e9f,
+    bool prefer_2vt_scan      = false);
 
 void launch_gdp_householder3_recurrent(
     const __nv_bfloat16* qkv_conv,     // [T, conv_dim] = [q | k | v]
@@ -869,6 +870,7 @@ void set_gdp_wy_prep_v2_h10(bool enable);
 void set_gdp_wy_prep_v2_opt_override(int mode); // Round 21 Bet 2a: -1=env(default on), 0=off, 1=on
 void set_gdp_wy_prep_pair_override(int mode);   // Round 30 Bet 2B: -1=env(default on for H=20), 0=off, 1=on
 void set_gdp_wy_scan_cpasync_override(int mode); // Round 30 Bet 2A: -1=env(default on for H=20), 0=off, 1=on
+void set_gdp_h20_opt_override(int tf32_mode, int scan2vt_mode); // Round 35 W2: H=20 TF32+TRIM_TRI & 2VT_pipe
 void set_gdp_wy_r2_override(int tf32_mode, int overlap_mode); // Round 2: -1=env(default on), 0=off, 1=on
 void set_gdp_wy_scan_2vt_override(int mode); // Round 3 Astra #5: 512T 2-V-tile shared-B WY scan (-1=env/default on, 0=off, 1=on)
 void set_gdp_wy_scan_pipe_override(int mode); // Round 6 Astra #5: 89.9KB cp.async phase-pipelined scan (-1=env/default on)
@@ -1264,6 +1266,8 @@ void launch_linear_bf16_p12r_dual_kcoop(
     __nv_bfloat16* Y_down_bf16, int N_down,
     int M, int K,
     cudaStream_t stream);
+
+void set_fitq2_p12r_tc_bk128_override(int mode);
 bool launch_linear_bf16_p12_f32_out(
     const __nv_bfloat16* X, const void* W_tiles, const uint8_t* W_meta,
     const __nv_bfloat16* W_raw_fb, float* Y_f32, int M, int N, int K, cudaStream_t stream);

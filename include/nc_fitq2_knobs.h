@@ -107,13 +107,13 @@ inline bool node_prio_count_ok(int n_low, int expected_low) {
 }
 
 // ---------------------------------------------------------------------------
-// TP receive spin policy. `NC_TP_SPIN` defaults to 0 for TP2 (env override)
-// and remains 1 for world 4 (unchanged). The 200 ms idle fallback in
-// src/tp_comm.cpp read_exact() is unchanged.
+// TP receive spin policy. `NC_TP_SPIN` defaults to 1 for both TP2 (Round 35
+// Gate 0A: -0.6..-2.0 ms/step across C=1..4 & greedy) and TP4 (world 4).
+// The 200 ms idle fallback in src/tp_comm.cpp read_exact() preserves 0% idle CPU.
 // ---------------------------------------------------------------------------
 inline int parse_tp_recv_spin_env(const char* env, int tp_world) {
     if (env) return std::atoi(env) != 0 ? 1 : 0;
-    return (tp_world == 4) ? 1 : 0;
+    return (tp_world == 2 || tp_world == 4) ? 1 : 0;
 }
 
 // ---------------------------------------------------------------------------

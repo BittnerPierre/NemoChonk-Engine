@@ -141,7 +141,7 @@ int main() {
 
     // TP spin policy.
     expect("spin default world4", nc::parse_tp_recv_spin_env(nullptr, 4), 1);
-    expect("spin default world2", nc::parse_tp_recv_spin_env(nullptr, 2), 0);
+    expect("spin default world2", nc::parse_tp_recv_spin_env(nullptr, 2), 1);
     expect("spin default world1", nc::parse_tp_recv_spin_env(nullptr, 1), 0);
     expect("spin env0 world4", nc::parse_tp_recv_spin_env("0", 4), 0);
     expect("spin env1 world2", nc::parse_tp_recv_spin_env("1", 2), 1);

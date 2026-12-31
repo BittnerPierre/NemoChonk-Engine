@@ -527,14 +527,29 @@ void TpCommunicator::allgather_i32(const int32_t* d_send, int32_t* d_recv, size_
 
 bool TpCommunicator::send_cmd(const TpCmdHeader& hdr, const void* payload) {
     if (tp_world_ <= 1 || tp_rank_ != 0) return true;
+    const bool has_payload = (hdr.payload_bytes > 0 && payload != nullptr);
+    uint8_t coal_buf[sizeof(TpCmdHeader) + 4096];
+    const bool coalesce = has_payload && (hdr.payload_bytes <= 4096);
+    if (coalesce) {
+        std::memcpy(coal_buf, &hdr, sizeof(hdr));
+        std::memcpy(coal_buf + sizeof(hdr), payload, hdr.payload_bytes);
+    }
     for (size_t w = 0; w < worker_fds_.size(); ++w) {
         int fd = worker_fds_[w];
+        if (coalesce) {
+            if (!write_exact(fd, coal_buf, sizeof(hdr) + hdr.payload_bytes)) {
+                std::fprintf(stderr, "[tp] Fatal: send_cmd(op=%u) coalesced write (%zu B) failed to worker rank %zu.\n",
+                             hdr.op, sizeof(hdr) + hdr.payload_bytes, w + 1);
+                return false;
+            }
+            continue;
+        }
         if (!write_exact(fd, &hdr, sizeof(hdr))) {
             std::fprintf(stderr, "[tp] Fatal: send_cmd(op=%u) header write failed to worker rank %zu.\n",
                          hdr.op, w + 1);
             return false;
         }
-        if (hdr.payload_bytes > 0 && payload != nullptr) {
+        if (has_payload) {
             if (!write_exact(fd, payload, hdr.payload_bytes)) {
                 std::fprintf(stderr, "[tp] Fatal: send_cmd(op=%u) payload write (%u B) failed to worker rank %zu.\n",
                              hdr.op, hdr.payload_bytes, w + 1);

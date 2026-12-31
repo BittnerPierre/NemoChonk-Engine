@@ -247,6 +247,20 @@ void launch_rdma_smqa_kv_idx_allgather_contiguous(
     int T_eff, int start_pos_eff,
     cudaStream_t stream);
 
+// Round 35 W4B: Owned-interleaved macro slice AllGather for TP=2 Block 51 S1 (h50_owned -> MTP cache).
+void launch_rdma_smqa_kv_idx_allgather_owned_slice(
+    const RdmaDevChannel& ch,
+    const __nv_bfloat16* qkv_owned_slice,       // [slice_rows, qkv_stride]
+    int qkv_stride, int kv_col_offset,
+    const __nv_bfloat16* idx_k_norm_owned_slice,// [slice_rows, 128]
+    uint8_t* kv_cache,
+    uint8_t* idx_cache,
+    const uint32_t* page_table,
+    int slice_base, int slice_rows,
+    int n_full_macros, int q_tail,
+    int T_valid, int start_pos,
+    cudaStream_t stream);
+
 // Round 20 Bet 3: Local WideResidual write + Read1 RMSNorm on compact owner rows (ZERO RDMA after QP SMQA wo_full!)
 void launch_wide_write_read1_owned(
     __nv_bfloat16* wide_streams,            // [T, 3, D]

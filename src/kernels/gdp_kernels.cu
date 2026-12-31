@@ -3404,7 +3404,7 @@ __device__ __forceinline__ void gdp_r30_cp_async_wait() {
 
 // Round 30 Bet 2A (FITQ2 TP=2, H=20): 80-CTA Warp-Private 2-Stage cp.async Scan (46,848 B SMEM -> 2 CTAs/SM).
 // Eliminates 2 of 4 CTA barriers/chunk + 24 synchronous staging regs/thr using bank-conflict-free swizzles; 0-bit diff!
-template <int UBAR_MODE, int N_HEADS = 20>
+template <int UBAR_MODE, int N_HEADS = 20, bool TF32_IN = false>
 __launch_bounds__(256, 2)
 __global__ void gdp_wy_scan_chunk16_8w_cpasync_kernel_cutlass(
     const float* __restrict__ d_W,
@@ -3512,6 +3512,11 @@ __global__ void gdp_wy_scan_chunk16_8w_cpasync_kernel_cutlass(
         gdp_r30_cp_async_commit();
         gdp_r30_cp_async_wait<1>();
 
+        auto to_tf32 = [](float v) -> uint32_t {
+            if constexpr (TF32_IN) return __float_as_uint(v);
+            else                   return f32_to_tf32(v);
+        };
+
         float p0 = 0.0f, p1 = 0.0f, p2 = 0.0f, p3 = 0.0f;
         {
             const float* f0 = reinterpret_cast<const float*>(stg0);
@@ -3524,8 +3529,8 @@ __global__ void gdp_wy_scan_chunk16_8w_cpasync_kernel_cutlass(
                 uint32_t a3 = f32_to_tf32(s_S[g + 8][k0 + r + 4]);
                 int c4_0 = (ks << 1) ^ g;
                 int c4_1 = ((ks << 1) | 1) ^ g;
-                uint32_t b0 = f32_to_tf32(f0[(g << 6) + (c4_0 << 2) + r]);
-                uint32_t b1 = f32_to_tf32(f0[(g << 6) + (c4_1 << 2) + r]);
+                uint32_t b0 = to_tf32(f0[(g << 6) + (c4_0 << 2) + r]);
+                uint32_t b1 = to_tf32(f0[(g << 6) + (c4_1 << 2) + r]);
                 mma_m16n8k8_tf32(p0, p1, p2, p3, a0, a1, a2, a3, b0, b1);
             }
         }
@@ -3545,8 +3550,8 @@ __global__ void gdp_wy_scan_chunk16_8w_cpasync_kernel_cutlass(
                 uint32_t a3 = f32_to_tf32(s_S[g + 8][k0 + r + 4]);
                 int c4_0 = (ks << 1) ^ g;
                 int c4_1 = ((ks << 1) | 1) ^ g;
-                uint32_t b0 = f32_to_tf32(f1[(g << 6) + (c4_0 << 2) + r]);
-                uint32_t b1 = f32_to_tf32(f1[(g << 6) + (c4_1 << 2) + r]);
+                uint32_t b0 = to_tf32(f1[(g << 6) + (c4_0 << 2) + r]);
+                uint32_t b1 = to_tf32(f1[(g << 6) + (c4_1 << 2) + r]);
                 mma_m16n8k8_tf32(p0, p1, p2, p3, a0, a1, a2, a3, b0, b1);
             }
         }
@@ -3607,15 +3612,15 @@ __global__ void gdp_wy_scan_chunk16_8w_cpasync_kernel_cutlass(
                 int c4_1 = c4_0 | 1;
                 int s4_0 = (g & 4) ? (c4_0 + 1) : c4_0;
                 int s4_1 = (g & 4) ? ((c4_1 == 5) ? 0 : (c4_1 + 1)) : c4_1;
-                uint32_t b0a = f32_to_tf32(kf0[(g * 6 + s4_0) * 4 + r]);
-                uint32_t b1a = f32_to_tf32(kf0[(g * 6 + s4_1) * 4 + r]);
+                uint32_t b0a = to_tf32(kf0[(g * 6 + s4_0) * 4 + r]);
+                uint32_t b1a = to_tf32(kf0[(g * 6 + s4_1) * 4 + r]);
                 mma_m16n8k8_tf32(ca0, ca1, ca2, ca3, a0, a1, a2, a3, b0a, b1a);
-                uint32_t b0b = f32_to_tf32(kf0[((g + 8) * 6 + s4_0) * 4 + r]);
-                uint32_t b1b = f32_to_tf32(kf0[((g + 8) * 6 + s4_1) * 4 + r]);
+                uint32_t b0b = to_tf32(kf0[((g + 8) * 6 + s4_0) * 4 + r]);
+                uint32_t b1b = to_tf32(kf0[((g + 8) * 6 + s4_1) * 4 + r]);
                 mma_m16n8k8_tf32(cb0, cb1, cb2, cb3, a0, a1, a2, a3, b0b, b1b);
                 if (warp >= 6) {
-                    uint32_t m0 = f32_to_tf32(mf0[(g * 6 + s4_0) * 4 + r]);
-                    uint32_t m1 = f32_to_tf32(mf0[(g * 6 + s4_1) * 4 + r]);
+                    uint32_t m0 = to_tf32(mf0[(g * 6 + s4_0) * 4 + r]);
+                    uint32_t m1 = to_tf32(mf0[(g * 6 + s4_1) * 4 + r]);
                     mma_m16n8k8_tf32(o0, o1, o2, o3, a0, a1, a2, a3, m0, m1);
                 }
             }
@@ -3643,15 +3648,15 @@ __global__ void gdp_wy_scan_chunk16_8w_cpasync_kernel_cutlass(
                 int c4_1 = c4_0 | 1;
                 int s4_0 = (g & 4) ? (c4_0 + 1) : c4_0;
                 int s4_1 = (g & 4) ? ((c4_1 == 5) ? 0 : (c4_1 + 1)) : c4_1;
-                uint32_t b0a = f32_to_tf32(kf1[(g * 6 + s4_0) * 4 + r]);
-                uint32_t b1a = f32_to_tf32(kf1[(g * 6 + s4_1) * 4 + r]);
+                uint32_t b0a = to_tf32(kf1[(g * 6 + s4_0) * 4 + r]);
+                uint32_t b1a = to_tf32(kf1[(g * 6 + s4_1) * 4 + r]);
                 mma_m16n8k8_tf32(ca0, ca1, ca2, ca3, a0, a1, a2, a3, b0a, b1a);
-                uint32_t b0b = f32_to_tf32(kf1[((g + 8) * 6 + s4_0) * 4 + r]);
-                uint32_t b1b = f32_to_tf32(kf1[((g + 8) * 6 + s4_1) * 4 + r]);
+                uint32_t b0b = to_tf32(kf1[((g + 8) * 6 + s4_0) * 4 + r]);
+                uint32_t b1b = to_tf32(kf1[((g + 8) * 6 + s4_1) * 4 + r]);
                 mma_m16n8k8_tf32(cb0, cb1, cb2, cb3, a0, a1, a2, a3, b0b, b1b);
                 if (warp >= 6) {
-                    uint32_t m0 = f32_to_tf32(mf1[(g * 6 + s4_0) * 4 + r]);
-                    uint32_t m1 = f32_to_tf32(mf1[(g * 6 + s4_1) * 4 + r]);
+                    uint32_t m0 = to_tf32(mf1[(g * 6 + s4_0) * 4 + r]);
+                    uint32_t m1 = to_tf32(mf1[(g * 6 + s4_1) * 4 + r]);
                     mma_m16n8k8_tf32(o0, o1, o2, o3, a0, a1, a2, a3, m0, m1);
                 }
             }
@@ -3901,7 +3906,13 @@ struct GdpWyWorkspaceV4 {
             cudaFuncSetAttribute(gdp_wy_scan_chunk16_8w_kernel_cutlass<1, 24>,        cudaFuncAttributePreferredSharedMemoryCarveout, 100);
             cudaFuncSetAttribute(gdp_wy_scan_chunk16_8w_kernel_cutlass<1, 10>,        cudaFuncAttributePreferredSharedMemoryCarveout, 100);
             cudaFuncSetAttribute(gdp_wy_scan_chunk16_8w_kernel_cutlass<1, 20>,        cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+            cudaFuncSetAttribute(gdp_wy_scan_chunk16_8w_kernel_cutlass<1, 20, true>,  cudaFuncAttributePreferredSharedMemoryCarveout, 100);
             cudaFuncSetAttribute(gdp_wy_scan_chunk16_8w_cpasync_kernel_cutlass<1, 20>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+            cudaFuncSetAttribute(gdp_wy_scan_chunk16_8w_cpasync_kernel_cutlass<1, 20, true>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+            cudaFuncSetAttribute(gdp_wy_prep_chunk16_fused_conv_v2_opt_kernel_cutlass<20, true, false, true, true>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+            cudaFuncSetAttribute(gdp_wy_prep_chunk16_fused_conv_v2_opt_kernel_cutlass<20, true, true, true, false>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+            cudaFuncSetAttribute(gdp_wy_scan_chunk16_512t_2vt_pipe_kernel_cutlass<20, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, 92160);
+            cudaFuncSetAttribute(gdp_wy_scan_chunk16_512t_2vt_pipe_kernel_cutlass<20, true>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
             cudaFuncSetAttribute(gdp_wy_scan_chunk16_8w_kernel_cutlass<1, 12>,        cudaFuncAttributePreferredSharedMemoryCarveout, 100);
             cudaFuncSetAttribute(gdp_wy_prep_chunk16_fused_conv_v2_kernel_cutlass<24>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
             cudaFuncSetAttribute(gdp_wy_prep_chunk16_fused_conv_v2_opt_kernel_cutlass<24>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
@@ -3925,6 +3936,8 @@ static bool g_gdp_wy_prep_v2_h10 = false; // Round 16: FITQ2 TP=4 only (native l
 static int  g_gdp_wy_prep_v2_opt_ovr = -1; // Round 21 Bet 2a: -1=env(default on), 0=off, 1=on
 static int  g_gdp_wy_prep_pair_ovr   = -1; // Round 30 Bet 2B: -1=env(default on for H=20), 0=off, 1=on
 static int  g_gdp_wy_scan_cpasync_ovr = -1; // Round 30 Bet 2A: -1=env(default on for H=20), 0=off, 1=on
+static int  g_gdp_h20_tf32_ovr        = -1; // Round 35 W2: H=20 TF32_OUT+TRIM_TRI: -1=env(default on), 0=off, 1=on
+static int  g_gdp_h20_2vt_ovr         = -1; // Round 35 W2: H=20 512t_2vt_pipe: -1=auto(solo layers), 0=off, 1=force on
 static int  g_gdp_wy_tf32_ovr        = -1; // Round 2: -1=env(default on), 0=off, 1=on
 static int  g_gdp_wy_overlap_ovr     = -1; // Round 2: -1=env(default on), 0=off, 1=on
 static int  g_gdp_wy_scan_2vt_ovr    = -1; // Round 3 Astra #5: -1=env(default on), 0=off, 1=on
@@ -3946,6 +3959,11 @@ void set_gdp_wy_prep_pair_override(int mode) {
 
 void set_gdp_wy_scan_cpasync_override(int mode) {
     g_gdp_wy_scan_cpasync_ovr = mode;
+}
+
+void set_gdp_h20_opt_override(int tf32_mode, int scan2vt_mode) {
+    g_gdp_h20_tf32_ovr = tf32_mode;
+    g_gdp_h20_2vt_ovr  = scan2vt_mode;
 }
 
 void set_gdp_wy_r2_override(int tf32_mode, int overlap_mode) {
@@ -4014,7 +4032,8 @@ void launch_gdp_fused_conv_wy(
     int macro_chunks_override,
     int persist_l2_override,
     int n_heads,
-    float decay_lower_bound)
+    float decay_lower_bound,
+    bool prefer_2vt_scan)
 {
     if (T <= 0) return;
     g_wy_v4.ensure();
@@ -4171,35 +4190,69 @@ void launch_gdp_fused_conv_wy(
                 const char* e = std::getenv("NC_GDP_WY_SCAN_CPASYNC");
                 return e ? (std::atoi(e) != 0) : true;
             }();
+            static const bool env_h20_tf32 = []() {
+                const char* e = std::getenv("NC_GDP_H20_TF32");
+                return e ? (std::atoi(e) != 0) : true;
+            }();
+            static const bool env_h20_2vt = []() {
+                const char* e = std::getenv("NC_GDP_H20_2VT");
+                return e ? (std::atoi(e) != 0) : false; // R35 Suite 65 cold-L2: 80-CTA 8w_cpasync beats 40-CTA 512t_2vt by +7.8% on H=20
+            }();
             const bool use_prep_pair = (g_gdp_wy_prep_pair_ovr >= 0) ? (g_gdp_wy_prep_pair_ovr != 0) : env_prep_pair;
             const bool use_scan_cpasync = (g_gdp_wy_scan_cpasync_ovr >= 0) ? (g_gdp_wy_scan_cpasync_ovr != 0) : env_scan_cpasync;
-            if (env_prep_v2) {
-                if (use_prep_v2_opt) {
-                    if (use_prep_pair) {
-                        gdp_wy_prep_chunk16_fused_conv_v2_opt_kernel_cutlass<20, false, false, false, true><<<dim3(n_chunks, 20), 256, 0, stream>>>(
-                            qkv_in, in_row_stride, conv_w, conv_state, t_off,
-                            db_sub, A_log, dt_bias, p_W, p_K, p_U, p_Q, p_M, p_g, t_macro, n_chunks, decay_lower_bound);
+            const bool use_tf32_h20 = env_prep_v2 && use_prep_v2_opt &&
+                ((g_gdp_h20_tf32_ovr >= 0) ? (g_gdp_h20_tf32_ovr != 0) : env_h20_tf32);
+            const bool use_2vt_h20 = use_tf32_h20 && use_scan_cpasync &&
+                ((g_gdp_h20_2vt_ovr >= 0) ? (g_gdp_h20_2vt_ovr != 0) : (env_h20_2vt && prefer_2vt_scan));
+            if (use_tf32_h20) {
+                if (use_prep_pair) {
+                    gdp_wy_prep_chunk16_fused_conv_v2_opt_kernel_cutlass<20, true, false, true, true><<<dim3(n_chunks, 20), 256, 0, stream>>>(
+                        qkv_in, in_row_stride, conv_w, conv_state, t_off,
+                        db_sub, A_log, dt_bias, p_W, p_K, p_U, p_Q, p_M, p_g, t_macro, n_chunks, decay_lower_bound);
+                } else {
+                    gdp_wy_prep_chunk16_fused_conv_v2_opt_kernel_cutlass<20, true, true, true, false><<<dim3(n_chunks, 20), 256, 0, stream>>>(
+                        qkv_in, in_row_stride, conv_w, conv_state, t_off,
+                        db_sub, A_log, dt_bias, p_W, p_K, p_U, p_Q, p_M, p_g, t_macro, n_chunks, decay_lower_bound);
+                }
+                if (use_2vt_h20) {
+                    gdp_wy_scan_chunk16_512t_2vt_pipe_kernel_cutlass<20, true><<<dim3(20, 2), 512, 89856, stream>>>(
+                        p_W, p_K, p_U, p_Q, p_M, p_g, ssm_state, out_sub, t_macro, n_chunks);
+                } else if (use_scan_cpasync) {
+                    gdp_wy_scan_chunk16_8w_cpasync_kernel_cutlass<1, 20, true><<<dim3(20, 4), 256, 0, stream>>>(
+                        p_W, p_K, p_U, p_Q, p_M, p_g, ssm_state, out_sub, t_macro, n_chunks);
+                } else {
+                    gdp_wy_scan_chunk16_8w_kernel_cutlass<1, 20, true><<<dim3(20, 4), 256, 0, stream>>>(
+                        p_W, p_K, p_U, p_Q, p_M, p_g, ssm_state, out_sub, t_macro, n_chunks);
+                }
+            } else {
+                if (env_prep_v2) {
+                    if (use_prep_v2_opt) {
+                        if (use_prep_pair) {
+                            gdp_wy_prep_chunk16_fused_conv_v2_opt_kernel_cutlass<20, false, false, false, true><<<dim3(n_chunks, 20), 256, 0, stream>>>(
+                                qkv_in, in_row_stride, conv_w, conv_state, t_off,
+                                db_sub, A_log, dt_bias, p_W, p_K, p_U, p_Q, p_M, p_g, t_macro, n_chunks, decay_lower_bound);
+                        } else {
+                            gdp_wy_prep_chunk16_fused_conv_v2_opt_kernel_cutlass<20><<<dim3(n_chunks, 20), 256, 0, stream>>>(
+                                qkv_in, in_row_stride, conv_w, conv_state, t_off,
+                                db_sub, A_log, dt_bias, p_W, p_K, p_U, p_Q, p_M, p_g, t_macro, n_chunks, decay_lower_bound);
+                        }
                     } else {
-                        gdp_wy_prep_chunk16_fused_conv_v2_opt_kernel_cutlass<20><<<dim3(n_chunks, 20), 256, 0, stream>>>(
+                        gdp_wy_prep_chunk16_fused_conv_v2_kernel_cutlass<20><<<dim3(n_chunks, 20), 256, 0, stream>>>(
                             qkv_in, in_row_stride, conv_w, conv_state, t_off,
                             db_sub, A_log, dt_bias, p_W, p_K, p_U, p_Q, p_M, p_g, t_macro, n_chunks, decay_lower_bound);
                     }
                 } else {
-                    gdp_wy_prep_chunk16_fused_conv_v2_kernel_cutlass<20><<<dim3(n_chunks, 20), 256, 0, stream>>>(
+                    gdp_wy_prep_chunk16_fused_conv_kernel_cutlass<20><<<dim3(n_chunks, 20), 128, 0, stream>>>(
                         qkv_in, in_row_stride, conv_w, conv_state, t_off,
                         db_sub, A_log, dt_bias, p_W, p_K, p_U, p_Q, p_M, p_g, t_macro, n_chunks, decay_lower_bound);
                 }
-            } else {
-                gdp_wy_prep_chunk16_fused_conv_kernel_cutlass<20><<<dim3(n_chunks, 20), 128, 0, stream>>>(
-                    qkv_in, in_row_stride, conv_w, conv_state, t_off,
-                    db_sub, A_log, dt_bias, p_W, p_K, p_U, p_Q, p_M, p_g, t_macro, n_chunks, decay_lower_bound);
-            }
-            if (use_scan_cpasync) {
-                gdp_wy_scan_chunk16_8w_cpasync_kernel_cutlass<1, 20><<<dim3(20, 4), 256, 0, stream>>>(
-                    p_W, p_K, p_U, p_Q, p_M, p_g, ssm_state, out_sub, t_macro, n_chunks);
-            } else {
-                gdp_wy_scan_chunk16_8w_kernel_cutlass<1, 20><<<dim3(20, 4), 256, 0, stream>>>(
-                    p_W, p_K, p_U, p_Q, p_M, p_g, ssm_state, out_sub, t_macro, n_chunks);
+                if (use_scan_cpasync) {
+                    gdp_wy_scan_chunk16_8w_cpasync_kernel_cutlass<1, 20><<<dim3(20, 4), 256, 0, stream>>>(
+                        p_W, p_K, p_U, p_Q, p_M, p_g, ssm_state, out_sub, t_macro, n_chunks);
+                } else {
+                    gdp_wy_scan_chunk16_8w_kernel_cutlass<1, 20><<<dim3(20, 4), 256, 0, stream>>>(
+                        p_W, p_K, p_U, p_Q, p_M, p_g, ssm_state, out_sub, t_macro, n_chunks);
+                }
             }
         } else if (n_heads == 12) {
             // Nano-95B TP=2: 12 local GDP heads (24/2). Same fused conv + WY + 8-warp scan as TP=1 (24 heads),

@@ -8883,6 +8883,60 @@ void repack_w2_to_kmajor_host(
     }
 }
 
+__global__ void repack_w2_to_kmajor_kernel_cutlass(
+    const uint8_t* __restrict__ w2_src,
+    const uint8_t* __restrict__ s2_src,
+    W2StripeK32* __restrict__ dst,
+    int hidden_dim,
+    int latent_dim)
+{
+    const int ns = blockIdx.x;
+    const int kb = blockIdx.y;
+    const int p  = threadIdx.x; // 0..127
+    const int num_k_blks  = hidden_dim >> 5;
+    const int num_stripes = latent_dim >> 8;
+    const int n0 = ns << 8;
+    const size_t row_bytes = static_cast<size_t>(hidden_dim >> 1);
+
+    W2StripeK32& blk = dst[static_cast<size_t>(kb) * num_stripes + ns];
+    blk.scale[p]       = s2_src[static_cast<size_t>(n0 + p) * num_k_blks + kb];
+    blk.scale[p + 128] = s2_src[static_cast<size_t>(n0 + p + 128) * num_k_blks + kb];
+
+    const int n_lo = n0 + ((p >> 3) << 4) + (p & 7);
+    const int n_hi = n_lo + 8;
+    const size_t kb_byte_off = static_cast<size_t>(kb) * 16;
+    const uint4 lo4 = *reinterpret_cast<const uint4*>(w2_src + static_cast<size_t>(n_lo) * row_bytes + kb_byte_off);
+    const uint4 hi4 = *reinterpret_cast<const uint4*>(w2_src + static_cast<size_t>(n_hi) * row_bytes + kb_byte_off);
+
+    auto emit4 = [&](uint32_t lw, uint32_t hw, int b0) {
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const uint8_t vlo = static_cast<uint8_t>((lw >> (j * 8)) & 0xFFu);
+            const uint8_t vhi = static_cast<uint8_t>((hw >> (j * 8)) & 0xFFu);
+            blk.code[2 * (b0 + j)    ][p] = static_cast<uint8_t>((vlo & 0x0Fu) | ((vhi & 0x0Fu) << 4));
+            blk.code[2 * (b0 + j) + 1][p] = static_cast<uint8_t>((vlo >> 4)    | (vhi & 0xF0u));
+        }
+    };
+    emit4(lo4.x, hi4.x, 0);
+    emit4(lo4.y, hi4.y, 4);
+    emit4(lo4.z, hi4.z, 8);
+    emit4(lo4.w, hi4.w, 12);
+}
+
+void launch_repack_w2_to_kmajor_gpu(
+    const uint8_t* w2_src,
+    const uint8_t* s2_src,
+    W2StripeK32* dst,
+    int hidden_dim,
+    int latent_dim,
+    cudaStream_t stream)
+{
+    if (hidden_dim <= 0 || latent_dim <= 0) return;
+    dim3 grid(latent_dim >> 8, hidden_dim >> 5);
+    repack_w2_to_kmajor_kernel_cutlass<<<grid, 128, 0, stream>>>(
+        w2_src, s2_src, dst, hidden_dim, latent_dim);
+}
+
 int launch_test_w2_kmajor_impulse(cudaStream_t stream) {
     int32_t* d_mm = nullptr;
     NC_CUDA_CHECK(cudaMalloc(&d_mm, sizeof(int32_t)));

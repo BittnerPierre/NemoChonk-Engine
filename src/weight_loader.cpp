@@ -688,6 +688,38 @@ static void wht128_cpu(float* v) {
     for (int i = 0; i < 128; ++i) v[i] *= inv_sqrt128;
 }
 
+static bool env_fitq2_bf16_p12_load() {
+    static const bool v = []() {
+        const char* e = std::getenv("NC_FITQ2_BF16_P12");
+        return e ? (std::atoi(e) != 0) : true;
+    }();
+    return v;
+}
+
+static void build_linear_bf16_p12r_sidecar(
+    ModelWeights& w,
+    LinearWeight& lw,
+    int row0,
+    int rows,
+    cudaStream_t stream)
+{
+    if (lw.mode != WeightQuantMode::BF16 || lw.data == nullptr ||
+        rows <= 0 || row0 < 0 || row0 + rows > lw.N || (lw.K & 127) != 0) {
+        return;
+    }
+    const size_t ms_bytes   = static_cast<size_t>(rows) * static_cast<size_t>(lw.K);
+    const size_t e4_bytes   = static_cast<size_t>(rows) * static_cast<size_t>(lw.K >> 1);
+    const size_t meta_bytes = static_cast<size_t>(rows) * sizeof(Bf16P12Meta);
+    lw.p12r_ms   = static_cast<uint8_t*>(alloc_gpu(w, ms_bytes));
+    lw.p12r_e4   = static_cast<uint8_t*>(alloc_gpu(w, e4_bytes));
+    lw.p12r_meta = static_cast<uint8_t*>(alloc_gpu(w, meta_bytes));
+    lw.p12r_row0 = row0;
+    lw.p12r_rows = rows;
+    const __nv_bfloat16* src = static_cast<const __nv_bfloat16*>(lw.data) +
+                               static_cast<size_t>(row0) * static_cast<size_t>(lw.K);
+    launch_build_bf16_p12r(src, lw.p12r_ms, lw.p12r_e4, lw.p12r_meta, rows, lw.K, stream);
+}
+
 // Load a (possibly row/col sliced & stacked) FITQ 2.0 packed linear matrix [N, K] (supports all 12 trellis codes + plain8!)
 bool load_fitq2_pieces(
     const SafetensorsArchive& arc,
@@ -1346,6 +1378,13 @@ bool load_sparse_mqa_fitq2(
         return false;
     }
 
+    // Round 34 D1: Lossless 12-bit row-contiguous BF16 decode sidecars for FITQ2 TP=2 trunk SMQA
+    if (env_fitq2_bf16_p12_load() && layer_id >= 0 && tp == 2 && D == 5632) {
+        build_linear_bf16_p12r_sidecar(w, smqa.wkv_bf16, 0, smqa.wkv_bf16.N, stream);
+        build_linear_bf16_p12r_sidecar(w, smqa.idx_wq_b, 0, smqa.idx_wq_b.N, stream);
+        build_linear_bf16_p12r_sidecar(w, smqa.idx_wk_wproj, 0, smqa.idx_wk_wproj.N, stream);
+    }
+
     return smqa.idx_q_norm_w && smqa.idx_q_norm_b && smqa.idx_k_norm_w && smqa.idx_k_norm_b;
 }
 
@@ -1447,6 +1486,29 @@ bool load_moe_layer_fitq2(
         moe.shared_w1.fitq_optc_shadow = moe.shared_w1_full.fitq_optc_shadow + w1_slice_u4;
     }
 
+    // Round 34 D1: Rank-local lossless 12-bit row-contiguous BF16 sidecars for FITQ2 TP=2 MoE projections
+    if (env_fitq2_bf16_p12_load() && tp == 2 && D == 5632) {
+        const int E_loc = E / tp;
+        const int L_loc = L / tp;
+        const int D_loc = D / tp;
+        if (moe.gate_weight != nullptr && (E % tp == 0) && ((D & 127) == 0)) {
+            moe.gate_p12r_ms   = static_cast<uint8_t*>(alloc_gpu(w, static_cast<size_t>(E_loc) * D));
+            moe.gate_p12r_e4   = static_cast<uint8_t*>(alloc_gpu(w, static_cast<size_t>(E_loc) * (D >> 1)));
+            moe.gate_p12r_meta = static_cast<uint8_t*>(alloc_gpu(w, static_cast<size_t>(E_loc) * sizeof(Bf16P12Meta)));
+            moe.gate_p12r_row0 = rank * E_loc;
+            moe.gate_p12r_rows = E_loc;
+            launch_build_bf16_p12r(
+                moe.gate_weight + static_cast<size_t>(rank) * static_cast<size_t>(E_loc) * D,
+                moe.gate_p12r_ms, moe.gate_p12r_e4, moe.gate_p12r_meta, E_loc, D, stream);
+        }
+        if (moe.routed_down_proj.mode == WeightQuantMode::BF16 && (L % tp == 0)) {
+            build_linear_bf16_p12r_sidecar(w, moe.routed_down_proj, rank * L_loc, L_loc, stream);
+        }
+        if (moe.routed_up_proj.mode == WeightQuantMode::BF16 && (D % tp == 0)) {
+            build_linear_bf16_p12r_sidecar(w, moe.routed_up_proj, rank * D_loc, D_loc, stream);
+        }
+    }
+
     // Inspect all E experts to detect uniform fq3p5 vs ragged / mixed-code FITQ2!
     struct ExpRaw {
         const uint32_t* w1_st;
@@ -1468,6 +1530,7 @@ bool load_moe_layer_fitq2(
     };
     std::vector<ExpRaw> eraw(E);
     bool all_uniform_fq3p5 = true;
+    bool all_fq6 = true;
     int first_full_nt_w1 = -1;
     for (int e = 0; e < E; ++e) {
         std::string ep = pfx + ".experts." + std::to_string(e);
@@ -1496,6 +1559,7 @@ bool load_moe_layer_fitq2(
         }
         if (first_full_nt_w1 < 0) first_full_nt_w1 = fnt;
         if (fnt != first_full_nt_w1 || w1w != 28 || w2w != 28) all_uniform_fq3p5 = false;
+        if (c1 != FitqCode::FQ6 || c2 != FitqCode::FQ6) all_fq6 = false;
         eraw[e] = {
             reinterpret_cast<const uint32_t*>(arc.ptr(*w1s)),
             reinterpret_cast<const float*>(arc.ptr(*w1r)),
@@ -1510,6 +1574,150 @@ bool load_moe_layer_fitq2(
 
     const int nt_l = L / 16;
     const size_t W2_SO_WORDS = static_cast<size_t>(L / 32);
+
+    // Round 34 M1b: Convert MTP fq6 routed experts -> native MXFP4 + K-major W2 via exact FP32 double-WHT!
+    // Reclaims ~1,184 MiB/rank GPU RAM & eliminates MTP fq6 decode latency (100% TV=0; A/B toggle via env).
+    static const bool env_mtp_exp_mxfp4 = []() {
+        const char* e = std::getenv("NC_FITQ2_MTP_EXPERTS_MXFP4");
+        return e ? (std::atoi(e) != 0) : true;
+    }();
+    if (env_mtp_exp_mxfp4 && moe.is_mtp && tp == 2 && all_fq6 && ((L % 256) == 0)) {
+        int max_h_loc = 0;
+        int n_pruned = 0;
+        for (int e = 0; e < E; ++e) {
+            const int total_b = (eraw[e].full_nt_w1 * 16) / 128;
+            const int base_b  = total_b / tp;
+            const int rem_b   = total_b % tp;
+            int start_b = 0;
+            for (int r = 0; r < rank; ++r) {
+                start_b += base_b + ((((r + e) % tp) < rem_b) ? 1 : 0);
+            }
+            const int count_b = base_b + ((((rank + e) % tp) < rem_b) ? 1 : 0);
+            eraw[e].h_start = start_b * 128;
+            eraw[e].h_local = count_b * 128;
+            if (eraw[e].h_local > max_h_loc) max_h_loc = eraw[e].h_local;
+        }
+        if (max_h_loc > 0 && (max_h_loc % 128) == 0 && max_h_loc <= 4096) {
+            const TensorView* tv_w1si = arc.find(sign_pfx + "experts.gate_up.signs");
+            if (!tv_w1si) {
+                std::fprintf(stderr, "[loader/fitq2] Missing %sexperts.gate_up.signs\n", sign_pfx.c_str());
+                return false;
+            }
+            const int H_pad = max_h_loc;
+            const size_t W1_BYTES = static_cast<size_t>(H_pad) * (L / 2);
+            const size_t S1_BYTES = static_cast<size_t>(H_pad) * (L / 32);
+            const size_t W2K_ELEMS = static_cast<size_t>(H_pad / 32) * static_cast<size_t>(L / 256);
+            const size_t W2K_BYTES = W2K_ELEMS * sizeof(W2StripeK32);
+
+            moe.experts.is_fitq2         = false;
+            moe.experts.num_experts      = E;
+            moe.experts.hidden_dim       = H_pad;
+            moe.experts.latent_dim       = L;
+            moe.experts.w1_data          = static_cast<uint8_t*>(alloc_gpu(w, static_cast<size_t>(E) * W1_BYTES));
+            moe.experts.w1_scale         = static_cast<uint8_t*>(alloc_gpu(w, static_cast<size_t>(E) * S1_BYTES));
+            moe.experts.w2_data          = nullptr;
+            moe.experts.w2_scale         = nullptr;
+            moe.experts.w2_kmajor        = static_cast<W2StripeK32*>(alloc_gpu(w, static_cast<size_t>(E) * W2K_BYTES));
+            moe.experts.w1_sc2_u64       = nullptr;
+            moe.experts.w2_sc4_pk        = nullptr;
+            moe.experts.w2_sc4_meta      = nullptr;
+            moe.experts.fitq_expert_meta = nullptr;
+            moe.experts.fitq_w1_sign_in  = nullptr;
+
+            // Small reusable temporary GPU buffers (~37 MiB total, freed immediately after conversion!)
+            const size_t max_st_words = static_cast<size_t>(H_pad / 16) * static_cast<size_t>(nt_l) * 48ULL;
+            uint32_t* d_tmp_st    = nullptr;
+            float*    d_tmp_sr    = nullptr;
+            uint32_t* d_tmp_w1si  = nullptr;
+            uint32_t* d_tmp_so    = nullptr;
+            uint32_t* d_tmp_si2   = nullptr;
+            float*    d_tmp_f32   = nullptr;
+            __nv_bfloat16* d_tmp_bf16 = nullptr;
+            uint8_t*  d_tmp_w2q   = nullptr;
+            uint8_t*  d_tmp_w2s   = nullptr;
+            NC_CUDA_CHECK(cudaMalloc(&d_tmp_st,   max_st_words * sizeof(uint32_t)));
+            NC_CUDA_CHECK(cudaMalloc(&d_tmp_sr,   static_cast<size_t>(std::max(H_pad, L)) * sizeof(float)));
+            NC_CUDA_CHECK(cudaMalloc(&d_tmp_w1si, static_cast<size_t>(L / 32) * sizeof(uint32_t)));
+            NC_CUDA_CHECK(cudaMalloc(&d_tmp_so,   static_cast<size_t>(std::max(H_pad, L) / 32) * sizeof(uint32_t)));
+            NC_CUDA_CHECK(cudaMalloc(&d_tmp_si2,  static_cast<size_t>(H_pad / 32) * sizeof(uint32_t)));
+            NC_CUDA_CHECK(cudaMalloc(&d_tmp_f32,  static_cast<size_t>(H_pad) * L * sizeof(float)));
+            NC_CUDA_CHECK(cudaMalloc(&d_tmp_bf16, static_cast<size_t>(H_pad) * L * sizeof(__nv_bfloat16)));
+            NC_CUDA_CHECK(cudaMalloc(&d_tmp_w2q,  static_cast<size_t>(L) * (H_pad / 2)));
+            NC_CUDA_CHECK(cudaMalloc(&d_tmp_w2s,  static_cast<size_t>(L) * (H_pad / 32)));
+            NC_CUDA_CHECK(cudaMemcpyAsync(d_tmp_w1si, arc.ptr(*tv_w1si),
+                                          static_cast<size_t>(L / 32) * sizeof(uint32_t), cudaMemcpyHostToDevice, stream));
+
+            std::vector<uint32_t> h_st(max_st_words);
+            std::vector<float>    h_sr(static_cast<size_t>(std::max(H_pad, L)));
+            for (int e = 0; e < E; ++e) {
+                const auto& p = eraw[e];
+                if (p.h_local < H_pad) ++n_pruned;
+                const int nt_h_start = p.h_start / 16;
+                const int nt_h_local = p.h_local / 16;
+                const size_t w1_words_cnt = static_cast<size_t>(nt_h_local) * nt_l * 48ULL;
+
+                // 1. W1 [h_local, L] -> double-WHT -> zero-padded BF16 [H_pad, L] -> MXFP4
+                for (int nt = 0; nt < nt_h_local; ++nt) {
+                    uint32_t* d_row = h_st.data() + static_cast<size_t>(nt) * nt_l * 48ULL;
+                    for (int kt = 0; kt < nt_l; ++kt) {
+                        const uint32_t* s_tile = p.w1_st +
+                            (static_cast<size_t>(kt) * p.full_nt_w1 + static_cast<size_t>(nt_h_start + nt)) * 48ULL;
+                        std::memcpy(d_row + static_cast<size_t>(kt) * 48ULL, s_tile, 48ULL * sizeof(uint32_t));
+                    }
+                }
+                for (int r = 0; r < p.h_local; ++r) h_sr[r] = p.w1_sr[p.h_start + r] * p.w1_unit;
+                NC_CUDA_CHECK(cudaMemcpyAsync(d_tmp_st, h_st.data(), w1_words_cnt * sizeof(uint32_t), cudaMemcpyHostToDevice, stream));
+                NC_CUDA_CHECK(cudaMemcpyAsync(d_tmp_sr, h_sr.data(), static_cast<size_t>(p.h_local) * sizeof(float), cudaMemcpyHostToDevice, stream));
+                NC_CUDA_CHECK(cudaMemcpyAsync(d_tmp_so, p.w1_so + (p.h_start / 32),
+                                              static_cast<size_t>(p.h_local / 32) * sizeof(uint32_t), cudaMemcpyHostToDevice, stream));
+                launch_fitq_fq6_double_wht_to_bf16(
+                    d_tmp_st, d_tmp_sr, d_tmp_w1si, d_tmp_so,
+                    d_tmp_f32, d_tmp_bf16, p.h_local, L, H_pad, L, stream);
+                launch_quantize_bf16_to_mxfp4(
+                    d_tmp_bf16,
+                    moe.experts.w1_data  + static_cast<size_t>(e) * W1_BYTES,
+                    moe.experts.w1_scale + static_cast<size_t>(e) * S1_BYTES,
+                    H_pad, L, stream);
+
+                // 2. W2 [L, h_local] -> double-WHT -> zero-padded BF16 [L, H_pad] -> MXFP4 -> W2StripeK32
+                const size_t w2_words_cnt = static_cast<size_t>(nt_l) * nt_h_local * 48ULL;
+                for (int nt = 0; nt < nt_l; ++nt) {
+                    uint32_t* d_row = h_st.data() + static_cast<size_t>(nt) * nt_h_local * 48ULL;
+                    for (int kt = 0; kt < nt_h_local; ++kt) {
+                        const uint32_t* s_tile = p.w2_st +
+                            (static_cast<size_t>(nt_h_start + kt) * nt_l + static_cast<size_t>(nt)) * 48ULL;
+                        std::memcpy(d_row + static_cast<size_t>(kt) * 48ULL, s_tile, 48ULL * sizeof(uint32_t));
+                    }
+                }
+                for (int r = 0; r < L; ++r) h_sr[r] = p.w2_sr[r] * p.w2_unit;
+                NC_CUDA_CHECK(cudaMemcpyAsync(d_tmp_st,  h_st.data(), w2_words_cnt * sizeof(uint32_t), cudaMemcpyHostToDevice, stream));
+                NC_CUDA_CHECK(cudaMemcpyAsync(d_tmp_sr,  h_sr.data(), static_cast<size_t>(L) * sizeof(float), cudaMemcpyHostToDevice, stream));
+                NC_CUDA_CHECK(cudaMemcpyAsync(d_tmp_si2, p.w2_si + (p.h_start / 32),
+                                              static_cast<size_t>(p.h_local / 32) * sizeof(uint32_t), cudaMemcpyHostToDevice, stream));
+                NC_CUDA_CHECK(cudaMemcpyAsync(d_tmp_so,  p.w2_so, W2_SO_WORDS * sizeof(uint32_t), cudaMemcpyHostToDevice, stream));
+                launch_fitq_fq6_double_wht_to_bf16(
+                    d_tmp_st, d_tmp_sr, d_tmp_si2, d_tmp_so,
+                    d_tmp_f32, d_tmp_bf16, L, p.h_local, L, H_pad, stream);
+                launch_quantize_bf16_to_mxfp4(d_tmp_bf16, d_tmp_w2q, d_tmp_w2s, L, H_pad, stream);
+                launch_repack_w2_to_kmajor_gpu(
+                    d_tmp_w2q, d_tmp_w2s,
+                    moe.experts.w2_kmajor + static_cast<size_t>(e) * W2K_ELEMS,
+                    H_pad, L, stream);
+                NC_CUDA_CHECK(cudaStreamSynchronize(stream));
+            }
+
+            cudaFree(d_tmp_st); cudaFree(d_tmp_sr); cudaFree(d_tmp_w1si);
+            cudaFree(d_tmp_so); cudaFree(d_tmp_si2); cudaFree(d_tmp_f32);
+            cudaFree(d_tmp_bf16); cudaFree(d_tmp_w2q); cudaFree(d_tmp_w2s);
+            if (rank == 0) {
+                std::printf("[loader/fitq2] Converted %d MTP fq6 routed experts -> native MXFP4+W2Kmajor (H_pad=%d, L=%d, pruned=%d, %.1f MiB/rank).\n",
+                            E, H_pad, L, n_pruned,
+                            (static_cast<size_t>(E) * (W1_BYTES + S1_BYTES + W2K_BYTES)) / (1024.0 * 1024.0));
+            }
+            return true;
+        }
+    }
+
     moe.experts.is_fitq2         = true;
     moe.experts.num_experts      = E;
     moe.experts.latent_dim       = L;
@@ -2480,6 +2688,9 @@ bool load_nemochonk_weights(const RuntimeConfig& rt, ModelWeights& w, cudaStream
                 blk.gdp.w_decay_beta.N     = gdp_db_l;
                 blk.gdp.w_decay_beta.data  = static_cast<__nv_bfloat16*>(blk.gdp.w_decay_beta_full.data) +
                                              static_cast<size_t>(rank) * static_cast<size_t>(gdp_db_l) * static_cast<size_t>(D);
+                if (env_fitq2_bf16_p12_load() && tp == 2 && D == 5632) {
+                    build_linear_bf16_p12r_sidecar(w, blk.gdp.w_decay_beta, 0, gdp_db_l, stream);
+                }
             } else {
                 std::vector<LinearPiece> db_pieces = {
                     {mpfx + ".attention.w_decay.weight", "", rank * gdp_h_loc, gdp_h_loc, 0, D},
@@ -2665,9 +2876,14 @@ bool load_nemochonk_weights(const RuntimeConfig& rt, ModelWeights& w, cudaStream
 
         const bool mtp_is_fitq2 = is_fitq2 && (arc.find("mtp_layers.0.attention.wq.weight.streams") != nullptr);
         if (mtp_is_fitq2) {
+            static const bool env_mtp_lin_mx8 = []() {
+                const char* e = std::getenv("NC_FITQ2_MTP_LINEAR_MXFP8");
+                return e ? (std::atoi(e) != 0) : true;
+            }();
+            const WeightQuantMode mtp_lin_mode = env_mtp_lin_mx8 ? WeightQuantMode::MXFP8 : WeightQuantMode::BF16;
             if (!load_linear_stacked(
                     arc, w, {"mtp_linear.weight"}, {"mtp_linear.qscale_weight"},
-                    D, 2 * D, WeightQuantMode::BF16, w.mtp.mtp_linear, staging_bf16, staging_qscale, stream) ||
+                    D, 2 * D, mtp_lin_mode, w.mtp.mtp_linear, staging_bf16, staging_qscale, stream) ||
                 !load_sparse_mqa_fitq2(arc, w, -1, "mtp_layers.0", "MTP.in.layers.0.",
                                        w.mtp.smqa, staging_bf16, staging_qscale, stream) ||
                 !load_moe_layer_fitq2(arc, w, -1, "mtp_layers.0", "MTP.in.layers.0.", false, rt,
@@ -2675,7 +2891,9 @@ bool load_nemochonk_weights(const RuntimeConfig& rt, ModelWeights& w, cudaStream
                 cleanup_staging(); return false;
             }
             if (rank == 0) {
-                std::printf("[loader/fitq2] Loaded native FITQ2 fq6 MTP drafter (BF16 mtp_linear + fq6 SMQA/MoE).\n");
+                std::printf("[loader/fitq2] Loaded native FITQ2 MTP drafter (%s mtp_linear + fq6 SMQA + %s MoE).\n",
+                            env_mtp_lin_mx8 ? "MXFP8" : "BF16",
+                            w.mtp.moe.experts.is_fitq2 ? "fq6" : "MXFP4");
             }
         } else {
             if (!load_linear_stacked(

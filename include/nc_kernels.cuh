@@ -353,6 +353,17 @@ void launch_fitq_dequant_unrotate_rows(
     __nv_bfloat16* dst_bf16,
     cudaStream_t stream);
 
+// Round 34 M1b: Exact FP32 double-WHT unrotate of fq6 expert matrix [N, K] -> zero-padded BF16 [N_pad, K_pad]
+void launch_fitq_fq6_double_wht_to_bf16(
+    const uint32_t* streams,
+    const float* s_row,
+    const uint32_t* sign_in,
+    const uint32_t* sign_out,
+    float* tmp_f32,
+    __nv_bfloat16* dst_bf16,
+    int N, int K, int N_pad, int K_pad,
+    cudaStream_t stream);
+
 void launch_fitq_build_fq6_u8_shadow(
     const LinearWeight& W,  // FITQ2 FQ6 weight [N, K]
     uint8_t* dst_u8,        // [N, K] row-contiguous uint8_t r_i in [0, 240]
@@ -1183,6 +1194,15 @@ void repack_w2_to_kmajor_host(
     int hidden_dim,
     int latent_dim);
 
+// Round 34 M1b: GPU bit-exact counterpart of repack_w2_to_kmajor_host
+void launch_repack_w2_to_kmajor_gpu(
+    const uint8_t* w2_src,
+    const uint8_t* s2_src,
+    W2StripeK32* dst,
+    int hidden_dim,
+    int latent_dim,
+    cudaStream_t stream);
+
 // Round 10 P0-A: Exhaustive single-warp ldmatrix.m16n16.x2.trans.b8 W2StripeK32 impulse test (BF16 + QMMA!)
 int launch_test_w2_kmajor_impulse(cudaStream_t stream);
 
@@ -1230,6 +1250,20 @@ size_t bf16_p12_tiles_bytes(int N, int K);
 size_t bf16_p12_meta_bytes(int N);
 void launch_build_bf16_p12(
     const __nv_bfloat16* W_bf16, void* d_tiles, uint8_t* d_meta, int N, int K, cudaStream_t stream);
+// Round 34 D1: Lossless 12-bit row-contiguous BF16 decode sidecars (arbitrary N, K%128==0, 0-ULP)
+void set_fitq2_bf16_p12_override(int mode); // -1=env/default(1), 0=raw BF16, 1=p12r
+bool fitq2_bf16_p12_enabled();
+void launch_build_bf16_p12r(
+    const __nv_bfloat16* W_bf16, uint8_t* d_ms, uint8_t* d_e4, uint8_t* d_meta,
+    int N, int K, cudaStream_t stream);
+void launch_linear_bf16_p12r_dual_kcoop(
+    const __nv_bfloat16* X,
+    const uint8_t* Wg_ms, const uint8_t* Wg_e4, const uint8_t* Wg_meta, const __nv_bfloat16* Wg_raw,
+    float* Y_gate_f32, int N_gate,
+    const uint8_t* Wd_ms, const uint8_t* Wd_e4, const uint8_t* Wd_meta, const __nv_bfloat16* Wd_raw,
+    __nv_bfloat16* Y_down_bf16, int N_down,
+    int M, int K,
+    cudaStream_t stream);
 bool launch_linear_bf16_p12_f32_out(
     const __nv_bfloat16* X, const void* W_tiles, const uint8_t* W_meta,
     const __nv_bfloat16* W_raw_fb, float* Y_f32, int M, int N, int K, cudaStream_t stream);

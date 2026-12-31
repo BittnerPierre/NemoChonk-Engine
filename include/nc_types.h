@@ -73,6 +73,12 @@ struct LinearWeight {
     // Round 5: Lossless 12-bit BF16 SoA decode sidecars (prefill retains raw BF16)
     void*    bf16_p12_tiles    = nullptr; // Bf16P12Tile [N/32, K/128] (6144 B/tile)
     uint8_t* bf16_p12_meta     = nullptr; // Bf16P12Meta [N] (32 B/row, 0..6 exc, 255=raw fallback)
+    // Round 34 D1: Lossless 12-bit row-contiguous BF16 decode sidecars (arbitrary N, K%128==0, 0-ULP)
+    uint8_t* p12r_ms           = nullptr; // [p12r_rows, K] (sign + 7b mantissa)
+    uint8_t* p12r_e4           = nullptr; // [p12r_rows, K/2] (2x 4b exp delta from base_exp)
+    uint8_t* p12r_meta         = nullptr; // Bf16P12Meta [p12r_rows] (32 B/row, folded tile mask)
+    int      p12r_row0         = 0;       // start row in W covered by p12r (for rank-local TP shards)
+    int      p12r_rows         = 0;       // number of rows covered by p12r (0 = disabled)
 
     // Native FITQ 2.0 fields (active iff mode == WeightQuantMode::FITQ2):
     //   data            : uint32_t* streams repacked to output_major [N/16, K/16, W]
@@ -91,7 +97,7 @@ struct LinearWeight {
         if (mode == WeightQuantMode::BF16)  return static_cast<size_t>(N) * K * 2;
         if (mode == WeightQuantMode::MXFP8) return static_cast<size_t>(N) * K;
         if (mode == WeightQuantMode::FITQ2) {
-            if (fitq_code == FitqCode::PLAIN8) {
+            if (fitq_code == FitqCode::PLAIN8 || (data == nullptr && fitq_optc_shadow != nullptr)) {
                 return static_cast<size_t>(N) * static_cast<size_t>(K);
             }
             return static_cast<size_t>(N / 16) * static_cast<size_t>(K / 16) *
@@ -245,6 +251,11 @@ struct MoeLayerWeights {
     __nv_bfloat16* gate_weight         = nullptr; // [512, 3072] BF16 (compute in FP32)
     void*          gate_p12_tiles      = nullptr; // Round 5: lossless 12-bit BF16 SoA for gate_weight
     uint8_t*       gate_p12_meta       = nullptr;
+    uint8_t*       gate_p12r_ms        = nullptr; // Round 34 D1: lossless 12-bit row-contiguous BF16 for gate_weight shard
+    uint8_t*       gate_p12r_e4        = nullptr;
+    uint8_t*       gate_p12r_meta      = nullptr;
+    int            gate_p12r_row0      = 0;
+    int            gate_p12r_rows      = 0;
     float* router_biases               = nullptr; // [512] FP32
     LinearWeight routed_down_proj;                // [768, 3072]
     __nv_bfloat16* routed_norm         = nullptr; // [768]

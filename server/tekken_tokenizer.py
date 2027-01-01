@@ -519,7 +519,8 @@ class TekkenTokenizer:
     def split_reply(self, ids: list[int]) -> tuple[str | None, str, list[dict[str, Any]]]:
         """`(reasoning, content, tool_calls)` of a reply, split on token ids: only the control tokens mark reasoning
         and calls, so a reply that spells `[TOOL_CALLS]` in its text keeps it as text, and a call token inside
-        reasoning stays reasoning. A control token that marks nothing is dropped, never written out as text.
+        reasoning stays reasoning. Text before a `[/THINK]` that was never opened is reasoning too. A control
+        token that marks nothing is dropped, never written out as text.
         Without any call, the text after the call tokens is content."""
         think, end, calls, args, call_id = (
             self.special_id(t) for t in ("[THINK]", "[/THINK]", "[TOOL_CALLS]", "[ARGS]", "[CALL_ID]")
@@ -536,6 +537,11 @@ class TekkenTokenizer:
                     part = content_ids
                 else:
                     part.append(t)
+            elif t == end and reasoning_ids is None and content_ids and not segs:
+                # thinking off, but the model reasoned anyway: the prompt holds the empty think block, so only the
+                # closing marker is in the reply
+                reasoning_ids, content_ids = content_ids, []
+                part = content_ids
             elif t == calls:
                 segs.append({"name": [], "id": [], "args": [], "has_args": False})
                 part = segs[-1]["name"]

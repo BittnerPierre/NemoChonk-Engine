@@ -97,5 +97,25 @@ class ToolCallIdTest(unittest.TestCase):
         self.assertEqual(max(idx), 1)
 
 
+class OrphanThinkCloseTest(unittest.TestCase):
+    """With thinking off, the prompt ends in an empty think block; a model that reasons anyway only writes [/THINK]."""
+
+    def split(self, *parts):
+        return tokenizer().split_reply(ids(*parts))
+
+    def test_text_before_an_unopened_close_is_reasoning(self):
+        self.assertEqual(self.split("Let me plan.", "[/THINK]", "Answer."), ("Let me plan.", "Answer.", []))
+
+    def test_calls_after_an_unopened_close_are_kept(self):
+        reasoning, content, calls = self.split("Let me plan.", "[/THINK]", *ONE_CALL)
+        self.assertEqual((reasoning, content, len(calls)), ("Let me plan.", "", 1))
+
+    def test_other_replies_are_unchanged(self):
+        self.assertEqual(self.split("Answer."), (None, "Answer.", []))
+        self.assertEqual(self.split("[/THINK]", "Answer."), (None, "Answer.", []))
+        self.assertEqual(self.split("[THINK]", "Plan.", "[/THINK]", "Answer."), ("Plan.", "Answer.", []))
+        self.assertEqual(self.split("[THINK]", "Plan.", "[/THINK]", "A", "[/THINK]", "B"), ("Plan.", "AB", []))
+
+
 if __name__ == "__main__":
     unittest.main()

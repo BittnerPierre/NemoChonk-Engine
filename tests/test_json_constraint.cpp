@@ -370,7 +370,30 @@ static void test_whitespace_cap() {
     assert(!bit_is_set(bits, tok("\n")));
 }
 
+// A token that carries string text and the closing quote (`."`) must be allowed inside a free string.
+static void test_merged_closing_quote_tokens() {
+    nc::JsonVocab v;
+    v.init_synthetic({"{", "}", ":", ",", "\"", "a", "b", "hello", ".", ".\"", "?\"\n", ".\"}", ".\",", ".\"x"}, 4, 2);
+    auto tok = [&](const std::string& p) {
+        for (int i = v.num_special; i < v.vocab_size; ++i)
+            if (v.tok_bytes[i] == p) return i;
+        std::abort();
+    };
+    nc::JsonConstraint jc;
+    assert(jc.init(R"({"type":"object","properties":{"a":{"type":"string"},"b":{"type":"string"}},"required":["a","b"],"additionalProperties":false})", false, 3, 2));
+    std::vector<uint32_t> bits;
+    check_sequence(jc, v, {tok("{"), tok("\""), tok("a"), tok("\""), tok(":"), tok("\""), tok("hello")}, false);
+    jc.fill_allowed_bitset(v, bits);
+    assert(bit_is_set(bits, tok(".\"")));
+    assert(bit_is_set(bits, tok("?\"\n")));
+    assert(bit_is_set(bits, tok(".\",")));
+    assert(!bit_is_set(bits, tok(".\"}")));  // "b" is still required
+    assert(!bit_is_set(bits, tok(".\"x")));
+    check_sequence(jc, v, {tok(".\","), tok("\""), tok("b"), tok("\""), tok(":"), tok("\""), tok("hello"), tok(".\"}")}, true);
+}
+
 int main() {
+    test_merged_closing_quote_tokens();
     test_json_object_synthetic();
     test_json_schema_synthetic();
     test_think_open_once();

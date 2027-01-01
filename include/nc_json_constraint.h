@@ -366,6 +366,7 @@ public:
     std::vector<uint8_t> tok_is_free_str;
     std::vector<uint8_t> tok_has_special; // control token (< num_special)
     std::vector<int> free_str_ids;
+    std::vector<int> str_tail_ids; // start as string text but are not free (e.g. `."`, `?"`, `.\\`): probed per state
     std::array<std::vector<int>, 256> by_first_byte;
     bool loaded = false;
 
@@ -375,6 +376,7 @@ public:
         tok_is_free_str.assign(vocab_size, 0);
         tok_has_special.assign(vocab_size, 0);
         free_str_ids.clear();
+        str_tail_ids.clear();
         for (auto& b : by_first_byte) b.clear();
         for (int id = 0; id < vocab_size; ++id) {
             if (id < num_special) {
@@ -387,6 +389,8 @@ public:
             if (is_free_str_token(s)) {
                 tok_is_free_str[id] = 1;
                 free_str_ids.push_back(id);
+            } else if (s[0] != '"' && s[0] != '\\') {
+                str_tail_ids.push_back(id);
             }
         }
         loaded = true;
@@ -1418,6 +1422,13 @@ public:
                     if (!feed_bytes(states_, vocab.tok_bytes[id]).empty()) {
                         set_bit(id); any_set = true;
                     }
+                }
+            }
+            // Tokens that carry string text and then close or escape it. Without them the model cannot
+            // end a sentence with its usual merged token and keeps writing inside the string.
+            for (int id : vocab.str_tail_ids) {
+                if (!feed_bytes(states_, vocab.tok_bytes[id]).empty()) {
+                    set_bit(id); any_set = true;
                 }
             }
             if (!any_set) set_bit(eos_id_);
